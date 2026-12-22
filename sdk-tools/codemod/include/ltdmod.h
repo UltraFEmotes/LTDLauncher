@@ -1,0 +1,145 @@
+/* ltdmod.h - LTDSDK code mods: change the game's own code while it runs.
+ *
+ * A code mod is a Windows DLL named plugin.dll in the mod's folder, with one export, tomo_mod_init. The port loads the
+ * plugin of every enabled mod before the game starts (mods in name order) and calls tomo_mod_init(api). With the api
+ * a mod can:
+ *   - hook a GAME function by its address: your function runs instead of it, and can call the original;
+ *   - hook a SYSTEM function the game imports (nn::time, nn::hid, nn::fs, ...) by its symbol name;
+ *   - read and write game memory directly (a game pointer is a normal pointer here);
+ *   - call any game function.
+ *
+ * How the game's code looks to a mod. The game is ARM64 code converted to C. Every game function takes one argument, a
+ * context holding the ARM64 registers. Arguments arrive in x[0]..x[7] (integers, pointers) and v[0]..v[7] (floats:
+ * v[n].f[0]); the result goes back in x[0] (or v[0].f[0]); a large struct result is written to the address in x[8].
+ *
+ *   static LtdOrig orig_add;
+ *   static void my_add(LtdCtx *c, void *user) {
+ *       c->x[1] *= 2;                    // double the second argument
+ *       orig_add(c);                     // then let the game do its work
+ *   }
+ *   LTD_EXPORT int tomo_mod_init(const LtdApi *api) {
+ *       if (!api->hook(0x7100123456, my_add, 0, &orig_add)) api->log("my mod: hook refused");
+ *       return 1;
+ *   }
+ *
+ * Make one:   ltdkit code new --mod <folder>        Build it:   ltdkit code build <folder>   (-> <folder>\plugin.dll)
+ * No Visual Studio is needed: the port's own LLVM builds it.
+ *
+ * Code mods are real programs: they run with the same rights as the game. Install them only from people you trust;
+ * LTDLauncher asks before every visit that runs one. */
+#ifndef LTDMOD_H
+#define LTDMOD_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdarg.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define LTD_EXPORT __declspec(dllexport)
+
+typedef union {
+    uint8_t b[16];
+    uint16_t h[8];
+    uint32_t w[4];
+    uint64_t d[2];
+    float f[4];
+    double df[2];
+} LtdV128;
+
+/* The ARM64 registers of the thread running game code. Do not change the layout (it is the port's). */
+typedef struct {
+    uint64_t x[32];          /* x[0]..x[7] arguments, x[0] result, x[8] result address, x[30] return address, x[31] stack */
+    LtdV128 v[32];           /* v[0]..v[7] float arguments, v[0] float result */
+    uint32_t N, Z, C, V;
+    uint64_t tpidr;
+} LtdCtx;
+
+typedef void (*LtdOrig)(LtdCtx *c);                  /* the original of a hooked game function: call it as orig(c) */
+typedef void (*LtdHook)(LtdCtx *c, void *user);      /* your replacement; user is what you passed when hooking */
+
+typedef struct LtdApi {
+    int version;                                     /* 2 or more: everything below is there */
+    uint32_t game_text_size;                         /* 0x25ce6a0 = game 1.0.0, 0x256d250 = 1.0.4 (function addresses differ) */
+    /* Replace the game function at addr (0x71........, as in a disassembly of main.elf). *orig gets the original.
+     * Returns 0 when that function cannot be hooked. */
+    int (*hook)(uint64_t addr, LtdHook repl, void *user, LtdOrig *orig);
+    /* Run the game code at addr with the registers in c: arguments in c->x[0..7], result in c->x[0]. Use the context
+     * your hook was given (it holds the game thread's stack). */
+    void (*call)(LtdCtx *c, uint64_t addr);
+    void (*log)(const char *fmt, ...);                /* printf-style line in the game's log (logs\game_*.log) */
+    const char *mod_dir;                             /* this mod's folder (read your own settings files from it) */
+    /* ---- version 2 ---- */
+    /* Hook a system function the game imports, by its symbol, e.g.
+     * "_ZN2nn4time25AdjustableUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE". The hook takes effect before the game's
+     * first instruction; *orig is filled in then with the previous handler: run it with call(c, *orig). */
+    int (*hook_import)(const char *symbol, LtdHook repl, void *user, uint64_t *orig);
+    uint64_t (*import_address)(const char *symbol);  /* callable with call(); 0 when the game does not import it */
+    int (*format)(char *out, size_t size, const char *fmt, ...);   /* snprintf */
+    const char *game_version;                        /* "1.0.0" or "1.0.4" */
+} LtdApi;
+
+/* Your mod's entry point: install hooks here and return 1 (0 = could not start). Runs once, before the game starts. */
+LTD_EXPORT int tomo_mod_init(const LtdApi *api);
+
+/* ---- game memory: a guest address is a host address ---- */
+static inline uint8_t  ltd_read8 (uint64_t a) { return *(volatile uint8_t *)(uintptr_t)a; }
+static inline uint16_t ltd_read16(uint64_t a) { uint16_t v; __builtin_memcpy(&v, (void *)(uintptr_t)a, 2); return v; }
+static inline uint32_t ltd_read32(uint64_t a) { uint32_t v; __builtin_memcpy(&v, (void *)(uintptr_t)a, 4); return v; }
+static inline uint64_t ltd_read64(uint64_t a) { uint64_t v; __builtin_memcpy(&v, (void *)(uintptr_t)a, 8); return v; }
+static inline float    ltd_readf (uint64_t a) { float v;    __builtin_memcpy(&v, (void *)(uintptr_t)a, 4); return v; }
+static inline void ltd_write8 (uint64_t a, uint8_t v)  { *(volatile uint8_t *)(uintptr_t)a = v; }
+static inline void ltd_write16(uint64_t a, uint16_t v) { __builtin_memcpy((void *)(uintptr_t)a, &v, 2); }
+static inline void ltd_write32(uint64_t a, uint32_t v) { __builtin_memcpy((void *)(uintptr_t)a, &v, 4); }
+static inline void ltd_write64(uint64_t a, uint64_t v) { __builtin_memcpy((void *)(uintptr_t)a, &v, 8); }
+static inline void ltd_writef (uint64_t a, float v)    { __builtin_memcpy((void *)(uintptr_t)a, &v, 4); }
+static inline float ltd_argf(LtdCtx *c, int n) { return c->v[n].f[0]; }
+static inline void ltd_retf(LtdCtx *c, float v) { c->v[0].d[0] = 0; c->v[0].d[1] = 0; c->v[0].f[0] = v; }
+
+/* ---- a few C library and Windows functions (code build links ucrtbase.dll and kernel32.dll; sdk-tools\codemod\lib) ---- */
+void *malloc(size_t n);
+void *calloc(size_t n, size_t size);
+void *realloc(void *p, size_t n);
+void free(void *p);
+void *memcpy(void *d, const void *s, size_t n);
+void *memmove(void *d, const void *s, size_t n);
+void *memset(void *d, int v, size_t n);
+int memcmp(const void *a, const void *b, size_t n);
+size_t strlen(const char *s);
+int strcmp(const char *a, const char *b);
+int strncmp(const char *a, const char *b, size_t n);
+char *strchr(const char *s, int c);
+char *strstr(const char *s, const char *t);
+int atoi(const char *s);
+double atof(const char *s);
+long strtol(const char *s, char **end, int base);
+unsigned long long strtoull(const char *s, char **end, int base);
+float sqrtf(float x); float sinf(float x); float cosf(float x); float floorf(float x); float fabsf(float x);
+double sqrt(double x); double sin(double x); double cos(double x); double floor(double x); double fabs(double x);
+typedef struct _iobuf FILE;
+FILE *fopen(const char *path, const char *mode);
+size_t fread(void *p, size_t size, size_t n, FILE *f);
+size_t fwrite(const void *p, size_t size, size_t n, FILE *f);
+char *fgets(char *s, int n, FILE *f);
+int fclose(FILE *f);
+__declspec(dllimport) void __stdcall Sleep(unsigned long ms);
+__declspec(dllimport) unsigned long __stdcall GetTickCount(void);
+
+/* Read a small text file of your mod's folder (e.g. settings) into buf; returns its length, or -1. */
+static inline int ltd_read_mod_file(const LtdApi *api, const char *name, char *buf, int size) {
+    char path[600];
+    api->format(path, sizeof path, "%s\\%s", api->mod_dir, name);
+    FILE *f = fopen(path, "rb");
+    if (!f || size < 1) return -1;
+    int n = (int)fread(buf, 1, (size_t)size - 1, f);
+    fclose(f);
+    buf[n < 0 ? 0 : n] = 0;
+    return n;
+}
+
+#ifdef __cplusplus
+}
+#endif
+#endif

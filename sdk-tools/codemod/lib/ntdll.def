@@ -1,0 +1,4 @@
+; The stack probe the compiler calls for functions with more than 4 KB of local variables.
+LIBRARY ntdll.dll
+EXPORTS
+    __chkstk

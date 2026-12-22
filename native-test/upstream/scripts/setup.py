@@ -1,0 +1,1116 @@
+#!/usr/bin/env python3
+"""One entry point: from a fresh clone and your own dump to a runnable native build of the game (Windows).
+
+    python scripts/setup.py --dump <folder> [--jobs N] [tool locations ...]
+    python scripts/setup.py --target linux --dump <folder> [--jobs N]      a native Linux build (Vulkan), in <repo>/build-linux
+                                                                            (scripts/linux/install_deps.sh first; then ./play.sh)
+
+<folder> holds what you dumped from YOUR console (README.md says how; scripts/install.py makes it from your game files):
+    <folder>/exefs/    the title's ExeFS files: main  sdk  main.npdm, the update applied if you have it
+    <folder>/romfs/    the title's RomFS, the update applied if you have it
+    optional: <folder>/sysdata/fonts (your console's system fonts; without them the open-source ones of runtime/fonts_open
+              are used)
+The game builds this port runs: 1.0.0 (the base game alone) and 1.0.4 (update v262144).
+
+Nothing of the game is stored in the repository: every step below derives its files from the dump, into <repo>/build
+(ignored by git). Steps run in this order and are resumable (a finished step is skipped; --redo <step> repeats it,
+--from <step> repeats it and everything after it; the compilers themselves only rebuild what changed):
+
+    deps      check the tools and the dump                    stage    lay the sources out in build/work
+    convert   dump -> main.elf / sdk.elf (tools/extract)      tables   every generated header and table
+    lift      lift main (recomp_eh.py)                        sdk      lift the system-library functions (sdklift.py)
+    compile   main game library (clang 9, -O2)                link     host runtime + game library (+ the launcher)
+    prepare   the game's shaders taken out for compiling ahead of play (scripts/shader_store.py), the launcher's logo
+
+Other commands:  --status (what is done)   --steps (list)   --only <step>   --run (print how to start the game)
+Environment variables named RECOMP_* / SSBU_* are removed from the children's environment; tool locations come from the
+options below, from LLVM_ROOT / SDL3_ROOT / VULKAN_HEADERS / SUYU_ROOT, or from <repo>/deps/<name>.
+libopus (the game's Opus sounds) is optional: --opus, OPUS_DLL or <repo>/deps/opus; without it the build ends with a warning.
+
+With a prebuilt runtime package (--runtime <zip or folder>, made by scripts/make_release.py; scripts/install.py downloads
+the one of the GitHub Release) the exe, the launcher and SDL3.dll come from the package and only the parts made from the
+dump are built here, with LLVM/clang 9 alone: no MSVC Build Tools, no Windows SDK (RECOMP_NOCRT, tools/lifter/build.py).
+The package is used only by the tree it was built from (manifest.json). --nocrt builds the game library the same way
+without a package (the exe is then still linked here, with MSVC).
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, 'scripts'))
+import build_location  # noqa: E402  (the install location chosen in the installer window)
+STEPS = ['deps', 'stage', 'convert', 'tables', 'lift', 'sdk', 'compile', 'link', 'prepare']
+# The game builds this port handles, told apart by the size of main's code (the first segment of the converted dump).
+# 1.0.0 is the reference build: the game addresses written in the runtime are 1.0.0 addresses, and tomo.c's tomo_hook()
+# maps them to 1.0.4. sdk is the same module in both builds.
+GAME_BUILDS = {0x25ce6a0: '1.0.0', 0x256d250: '1.0.4'}
+SDK_TEXT_SIZE = 0x661ff0
+EXE = 'tomodachi_native.exe'
+GAME_DLL = 'tomodachi_game.dll'
+LINUX_EXE, LINUX_GAME = 'tomodachi_native', 'tomodachi_game.so'      # --target linux: ELF, beside them ssbu_glslang.so
+LAUNCHER = 'TomodachiLauncher.exe'
+BNTX_PNG = 'bntx_png.exe'                 # tools/extract/bntx_png.c: the launcher's logo out of the game's texture archive
+ROMFS_PROBE = ('Layout', 'Mii', 'Pack')   # folders every RomFS of the game has (a dump cut short lacks some)
+# what step_stage copies into build/work: (repository folder, folder in work, only files ending with)
+STAGE_PLAN = [('runtime', '', None), ('tools/lifter', '', None), ('tools/nro', 'ro_study', '.py'), ('tools/audit', 'tools_audit', '.py'),
+              ('fighter_sdk', 'fighter_sdk', None)]
+# files the build writes that may sit in a source folder of an in-tree build (all ignored by git): not part of the tree
+GENERATED_NAMES = {'sdklift_gen.c', 'sdkdata.c', 'sdklift_install.h', 'zstd_gen.c', 'nro_registry.c', 'fake_whitelist.h', 'fake_openlist.h',
+                   'difftest_gen.c', 'eh_tests.h', 'quad_tests.h', 'sdktest_data.h', 'imports_all.txt', 'sdklift_report.txt'}
+# this game loads no script modules: the module table the runtime links is empty (build_nro.py's format)
+NRO_REGISTRY_EMPTY = ('/* generated by build_nro.py from ro_study/nro_map.json -- do not edit */\n#include <stdint.h>\n\n'
+                      'typedef struct { const char *name; uint64_t base; uint32_t image_size, file_size; uint8_t build_id[20]; } NroInfo;\n\n'
+                      'const NroInfo nro_registry[] = {\n};\nconst int nro_registry_count = 0;\n')
+
+
+# ---------------------------------------------------------------------------------------------- helpers
+class Fail(Exception):
+    pass
+
+
+class TimedOut(Fail):
+    pass
+
+
+def say(msg=''):
+    print(msg.encode('ascii', 'replace').decode('ascii'), flush=True)
+
+
+def fmt(secs):
+    return '%dm%02ds' % divmod(int(secs), 60) if secs >= 60 else '%.1fs' % secs
+
+
+def disk_mb(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total / 1048576.0
+
+
+def default_jobs():
+    """min(24, cpus, one per 1.75 GB of RAM): clang -O2 on the biggest lifted files of this game needs about that much
+    (9 jobs on 16 GB measured fine, 2026-10-28; too many and compiles fail for lack of memory)."""
+    jobs = min(24, os.cpu_count() or 8)
+    try:
+        import precheck
+        ram = precheck._ram_gb()
+        if ram:
+            jobs = max(1, min(jobs, int(ram // 1.75)))
+    except Exception:                            # noqa: BLE001
+        pass
+    return jobs
+
+
+class Ctx:
+    def __init__(self, a):
+        self.a = a
+        self.linux = getattr(a, 'target', 'windows') == 'linux'
+        # --build, else the install location chosen in the installer window (build_location.txt), else <repo>/build;
+        # --target linux: <repo>/build-linux
+        self.build = os.path.abspath(a.build or (os.path.join(REPO, 'build-linux') if self.linux else build_location.get()))
+        self.exe, self.game = (LINUX_EXE, LINUX_GAME) if self.linux else (EXE, GAME_DLL)
+        self.work = os.path.join(self.build, 'work')
+        self.logs = os.path.join(self.build, 'logs')
+        self.state_file = os.path.join(self.build, 'state.json')
+        self.state = {}
+        if os.path.exists(self.state_file):
+            with open(self.state_file) as f:
+                self.state = json.load(f)
+        self.jobs = a.jobs or default_jobs()
+        self.lift_jobs = self.jobs
+        self.tools = {}                          # located tools, filled by deps
+        self.runtime_dir = None                  # the checked runtime package (load_runtime), or None: the exe is built here
+        self.nocrt = bool(a.nocrt or a.runtime)  # the game library with LLVM alone (tools/lifter/build.py RECOMP_NOCRT)
+
+    @property
+    def bin(self):                               # the converted dump of the build found by the convert step
+        return os.path.join(self.build, 'binaries', self.state.get('game_version', '1.0.0'))
+
+    def save(self):
+        os.makedirs(self.build, exist_ok=True)
+        with open(self.state_file, 'w') as f:
+            json.dump(self.state, f, indent=1)
+
+    def env(self, **extra):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('RECOMP_', 'SSBU_'))}
+        env['PYTHONIOENCODING'] = 'utf-8'
+        env['PYTHONUNBUFFERED'] = '1'
+        env['RECOMP_BIN'] = self.bin             # where the tools find main.elf and sdk.elf
+        t = self.tools
+        for key, var in (('clang', 'RECOMP_CLANG'), ('sdl3', 'SDL3_ROOT'), ('vulkan', 'VULKAN_HEADERS'), ('suyu', 'SUYU_ROOT'),
+                         ('imgui', 'IMGUI_ROOT')):
+            if key in t:
+                env[var] = t[key]
+        if self.nocrt:
+            env['RECOMP_NOCRT'] = '1'
+        env.update(extra)
+        return env
+
+    def run(self, step, argv, cwd=None, env=None, log=None, ok=(0,), timeout=None):
+        """Run a child, its output to logs/<log or step>.log; returns this run's output (its last 256 KB). Raises Fail on a
+        bad exit code, TimedOut (a Fail) when it runs longer than timeout seconds (the child is killed)."""
+        os.makedirs(self.logs, exist_ok=True)
+        path = os.path.join(self.logs, (log or step) + '.log')
+        t0 = time.time()
+        with open(path, 'ab') as f:
+            f.write(('\n$ %s\n' % ' '.join(argv)).encode())
+            f.flush()                            # the header goes above the child's output, not after it
+            start = f.tell()                     # the log is appended to: only what this child wrote is returned, or a
+            try:                                 # caller's check reads the result of an earlier, failed run
+                p = subprocess.run(argv, cwd=cwd or self.work, env=env or self.env(), stdout=f, stderr=subprocess.STDOUT, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                raise TimedOut('%s did not finish in %s (stopped); see %s' % (' '.join(argv[:3]), fmt(timeout), path))
+        with open(path, 'rb') as f:
+            f.seek(max(start, os.path.getsize(path) - (256 << 10)))
+            tail = f.read().decode('utf-8', 'replace')
+        if p.returncode not in ok:
+            raise Fail('%s failed (exit %s) after %s; see %s\n%s' % (' '.join(argv[:3]), p.returncode, fmt(time.time() - t0), path, tail[-1500:]))
+        return tail
+
+
+def _tree_rows(only=None):
+    """[(staged folder, sorted repo-relative paths)] of the sources the build stages (STAGE_PLAN).
+    only: a set of repo-relative paths to keep (the files git tracks), or None for every file on disk."""
+    out = []
+    for src, _, ext in STAGE_PLAN:
+        rows = []
+        for root, dirs, files in os.walk(os.path.join(REPO, src)):
+            dirs[:] = [d for d in dirs if d not in ('__pycache__', 'out')]
+            for f in files:
+                if (ext and not f.endswith(ext)) or f in GENERATED_NAMES or f.endswith(('.pyc', '.obj', '.lib', '.dll', '.exe', '.pdb', '.map', '.exp')):
+                    continue
+                rel = os.path.relpath(os.path.join(root, f), REPO).replace(os.sep, '/')
+                if only is None or rel in only:
+                    rows.append(rel)
+        out.append((src, sorted(rows)))
+    return out
+
+
+def _norm_bytes(rel):
+    with open(os.path.join(REPO, rel), 'rb') as fh:
+        return fh.read().replace(b'\r\n', b'\n')
+
+
+def tree_digest(only=None):
+    """SHA-256 over the sources the build stages (STAGE_PLAN), line ends normalised: a runtime package
+    (scripts/make_release.py) records the digest of the tree its exe was built from, and is used only by that tree.
+    (A git checkout and GitHub's "Download ZIP" of the same commit give the same digest.)"""
+    import hashlib
+    h = hashlib.sha256()
+    for _, rows in _tree_rows(only):
+        for rel in rows:
+            h.update(rel.encode() + b'\0' + _norm_bytes(rel) + b'\0')
+    return h.hexdigest()
+
+
+def tree_files(only=None):
+    """{repo-relative path: SHA-256 of its line-end-normalised content} of the same files (manifest 'tree_files'; only:
+    as _tree_rows): setup.py then names the files that differ and ignores files that are only added."""
+    import hashlib
+    return {rel: hashlib.sha256(_norm_bytes(rel)).hexdigest() for _, rows in _tree_rows(only) for rel in rows}
+
+
+def _git_tracked():
+    """The files git tracks in this tree, or None (no git, or not a checkout: a ZIP copy)."""
+    if not os.path.isdir(os.path.join(REPO, '.git')):
+        return None
+    try:
+        r = subprocess.run(['git', '-C', REPO, 'ls-files', '-z'], capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return set(r.stdout.decode('utf-8', 'replace').split('\0')) - {''} if r.returncode == 0 else None
+
+
+def _relation(commit):
+    """'newer' / 'older' / 'other' / None: this tree against the package's source commit (needs git and the commit)."""
+    if not commit or not os.path.isdir(os.path.join(REPO, '.git')):
+        return None
+    try:
+        def anc(a, b):
+            return subprocess.run(['git', '-C', REPO, 'merge-base', '--is-ancestor', a, b], capture_output=True, timeout=60).returncode
+        up = anc(commit, 'HEAD')
+        if up == 0:
+            return 'newer'
+        if up == 1:
+            return 'older' if anc('HEAD', commit) == 0 else 'other'
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def runtime_mismatch(m):
+    """None when the package manifest m fits this tree, else the reason in plain words (for people who are not
+    programmers: what is different and what to do). Reads only, writes nothing."""
+    commit = str(m.get('source_commit') or '')[:7] or '?'
+    made = 'the version of the project of commit %s (%s)' % (commit, m.get('built') or 'date unknown')
+    rel = _relation(m.get('source_commit'))
+    if rel == 'newer':
+        what = ('your copy of the project is NEWER than the prebuilt runtime (made from %s), and the newer runtime is not '
+                'published yet. Use the copy of that version (GitHub: Releases), or wait for the next runtime package' % made)
+    elif rel in ('older', 'other'):
+        what = ('your copy of the project is %s the prebuilt runtime (made from %s). Download the latest release of the project '
+                '(GitHub: Releases): run Tomodachi-Life-PC-Setup.exe and install into a new folder'
+                % ('OLDER than' if rel == 'older' else 'a different version from', made))
+    else:
+        what = ('your copy of the project is older or newer than the prebuilt runtime (made from %s). Download the latest '
+                'release of the project (GitHub: Releases): run Tomodachi-Life-PC-Setup.exe and install into a NEW folder '
+                '(not over the old one)' % made)
+    if m.get('game_data_version') != game_data_version():
+        return 'runtime package refused: %s (game-data interface %s, this copy has %d)' % (what, m.get('game_data_version'), game_data_version())
+    want = m.get('tree_files')
+    if isinstance(want, dict) and want:
+        have = tree_files()
+        missing = sorted(p for p in want if p not in have)
+        changed = sorted(p for p in want if p in have and have[p] != want[p])
+        if not missing and not changed:
+            return None                         # files only added: the prebuilt exe is not affected
+        names = ', '.join((missing + changed)[:4]) + (' ...' if len(missing) + len(changed) > 4 else '')
+        if missing and not changed:
+            return ('runtime package refused: %d file(s) of the project are missing from your copy (%s): the copy is '
+                    'incomplete (an unpacking that stopped, an antivirus, a file deleted by hand). Unpack the release of the '
+                    'project again into a new folder (Tomodachi-Life-PC-Setup.exe) and press INSTALL in its launcher' % (len(missing), names))
+        return 'runtime package refused: %s (%d file(s) differ: %s)' % (what, len(missing) + len(changed), names)
+    if m.get('tree_digest') == tree_digest():
+        return None
+    tracked = _git_tracked()                    # a git checkout with files of your own in the source folders
+    if tracked is not None and m.get('tree_digest') == tree_digest(tracked):
+        return None
+    return ('runtime package refused: %s. (If you added or changed files in runtime, tools\\lifter, tools\\nro, '
+            'tools\\audit or fighter_sdk, take them out.)' % what)
+
+
+def read_manifest(where):
+    """manifest.json of a runtime package (zip or folder) without unpacking anything; None if there is none."""
+    import zipfile
+    try:
+        if os.path.isfile(where):
+            with zipfile.ZipFile(where) as z:
+                return json.loads(z.read('manifest.json').decode('utf-8'))
+        with open(os.path.join(where, 'manifest.json'), encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        return None
+
+
+def game_data_version():
+    import re
+    with open(os.path.join(REPO, 'runtime', 'game_data.h')) as f:
+        return int(re.search(r'#define GAME_DATA_VERSION (\d+)', f.read()).group(1))
+
+
+def sha256_file(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def load_runtime(cx, where):
+    """The runtime package (folder or zip) -> its folder (a zip is unpacked into build/runtime), checked: every file against
+    manifest.json, the tree digest and the game-data interface against this tree. Returns the manifest."""
+    import zipfile
+    where = os.path.abspath(where)
+    if os.path.isfile(where):
+        dst = os.path.join(cx.build, 'runtime')
+        stamp = os.path.join(dst, '.from')
+        key = '%s %d %d' % (where, os.path.getsize(where), int(os.path.getmtime(where)))
+        if not os.path.exists(stamp) or open(stamp).read() != key:
+            shutil.rmtree(dst, ignore_errors=True)
+            try:
+                with zipfile.ZipFile(where) as z:
+                    for n in z.namelist():
+                        if '/' in n or '\\' in n or n.startswith('.') or ':' in n:
+                            raise Fail('runtime package refused: %s holds an unexpected path %r' % (where, n))
+                    z.extractall(dst)
+            except (zipfile.BadZipFile, OSError) as e:
+                raise Fail('runtime package refused: %s cannot be read (%s): the download is broken. Delete it and start '
+                           'the installer again (it downloads it again)' % (where, e))
+            with open(stamp, 'w') as f:
+                f.write(key)
+        where = dst
+    mf = os.path.join(where, 'manifest.json')
+    if not os.path.isfile(mf):
+        raise Fail('runtime package refused: %s is not a runtime package (no manifest.json)' % where)
+    with open(mf) as f:
+        m = json.load(f)
+    for name, info in m.get('files', {}).items():
+        p = os.path.join(where, name)
+        if not os.path.isfile(p) or sha256_file(p) != info['sha256']:
+            raise Fail('runtime package refused: %s is missing or damaged in it (an antivirus may have removed or changed '
+                       'it; allow the project folder in the antivirus and start the installer again)' % name)
+    for need in (EXE, 'SDL3.dll', LAUNCHER):
+        if need not in m.get('files', {}):
+            raise Fail('runtime package refused: %s is not in it' % need)
+    # every refusal below says "runtime package refused:" (scripts/install.py looks for it) and what to do, in plain words
+    why = runtime_mismatch(m)
+    if why and m.get('game_data_version') != game_data_version():
+        raise Fail(why + '. Building everything here instead needs the MSVC Build Tools (--no-runtime)')
+    if why:
+        if not cx.a.runtime_any_tree:
+            raise Fail(why + '. Building everything here instead needs the MSVC Build Tools (--no-runtime); '
+                       '--runtime-any-tree uses the package anyway (only if the runtime sources did not change)')
+        say('  WARNING: the runtime package was built from another version of the sources (--runtime-any-tree)')
+    cx.runtime_dir = where
+    return m
+
+
+def find_first(cands, probe):
+    for c in cands:
+        if c and os.path.isdir(c) and probe(c):
+            return os.path.abspath(c)
+    return None
+
+
+# ---------------------------------------------------------------------------------------------- steps
+def step_deps(cx):
+    a = cx.a
+    say('  python %s' % sys.version.split()[0])
+    if cx.linux:
+        return deps_linux(cx)
+    if a.runtime:
+        m = load_runtime(cx, a.runtime)
+        say('  runtime package: %s (commit %s, built %s): the exe is not built here' % (cx.runtime_dir, str(m.get('source_commit'))[:10], m.get('built')))
+    mode = 'package' if a.runtime else 'nocrt' if cx.nocrt else 'msvc'
+    if cx.state.get('mode', mode) != mode:               # linked another way than this build folder was: link again
+        cx.state.setdefault('done', {}).pop('link', None)
+    cx.state['mode'] = mode
+    if a.runtime:                                         # another package than the one linked last time (an update): link again
+        exe_sha = m.get('files', {}).get(EXE, {}).get('sha256')
+        if cx.state.get('runtime_exe') != exe_sha:
+            cx.state.setdefault('done', {}).pop('link', None)
+        cx.state['runtime_exe'] = exe_sha
+    missing = []
+    # lz4: tools/extract/nso2elf.py (the convert step); Pillow (gen_sdktest.py) is needed only when the exe is built here
+    for mod, pkg in (('zstandard', 'zstandard'), ('lz4', 'lz4')) + ((('PIL', 'Pillow'),) if not a.runtime else ()):
+        try:
+            __import__(mod)
+        except ImportError:
+            missing.append(pkg)
+    if missing:
+        raise Fail('missing Python packages: %s   (pip install %s)' % (', '.join(missing), ' '.join(missing)))
+    say('  python packages: zstandard lz4%s: ok' % ('' if a.runtime else ' Pillow'))
+
+    deps = os.path.join(REPO, 'deps')
+    def is_9(d):                                   # another LLVM version installed on the PC is not used unless asked for
+        if not os.path.exists(os.path.join(d, 'bin', 'clang.exe')):
+            return False
+        if d in (a.llvm, os.environ.get('LLVM_ROOT')):
+            return True
+        try:
+            v = subprocess.run([os.path.join(d, 'bin', 'clang.exe'), '--version'], capture_output=True, text=True, errors='replace').stdout
+        except OSError:
+            return False
+        return 'version 9.' in v or 'version 8.' in v
+    llvm = find_first([a.llvm, os.environ.get('LLVM_ROOT'), os.path.join(deps, 'llvm'), r'C:\llvm-9.0.0', r'C:\Program Files\LLVM'], is_9)
+    if not llvm:
+        raise Fail('LLVM/clang 9.0.0 not found (--llvm <folder with bin\\clang.exe>)')
+    clang = os.path.join(llvm, 'bin', 'clang.exe')
+    ver = subprocess.run([clang, '--version'], capture_output=True, text=True, errors='replace').stdout.splitlines()[0]
+    say('  clang: %s   [%s]' % (ver, clang))
+    if 'version 9.' not in ver and 'version 8.' not in ver:
+        say('  WARNING: the lifted code was only ever compiled with clang 8 and 9; %s is untested' % ver)
+    cx.tools['clang'] = clang
+    probe = os.path.join(cx.build, 'probe')
+    os.makedirs(probe, exist_ok=True)
+    if cx.nocrt:
+        probe_nocrt(clang, probe)
+        say('  clang + lld-link without the C runtime (the game library): ok')
+    cx.tools['msvc'] = probe_msvc(clang, probe)
+    if a.runtime:
+        say('  MSVC Build Tools / Windows SDK: %s (not needed with the runtime package)' % ('found' if cx.tools['msvc'] else 'not found'))
+        # libopus: the package's own copy, else --opus / OPUS_DLL / <repo>/deps/opus (install.py fetches it there)
+        cands = [os.path.join(cx.runtime_dir, n) for n in ('opus.dll', 'libopus-0.dll')]
+        for p in (a.opus, os.environ.get('OPUS_DLL'), os.path.join(REPO, 'deps', 'opus')):
+            if p and os.path.isfile(p):
+                cands.append(p)
+            elif p:
+                cands += [os.path.join(p, n) for n in ('opus.dll', 'libopus-0.dll', os.path.join('bin', 'opus.dll'), os.path.join('bin', 'libopus-0.dll'))]
+        cx.tools['opus'] = next((os.path.abspath(c) for c in cands if os.path.isfile(c)), None)
+        say('  libopus  %s' % (cx.tools['opus'] + ' (copied beside the exe)' if cx.tools['opus'] else
+                               'NOT FOUND: the game\'s Opus sounds will be silent (--opus <opus.dll or its folder>)'))
+        check_dump(cx)
+        cx.state['tools'] = cx.tools
+        return
+    if not cx.tools['msvc']:
+        raise Fail('clang cannot compile and link a Windows program: install the MSVC Build Tools (C++ x64 tools) and a Windows 10/11 SDK, '
+                   'or use a prebuilt runtime package (--runtime, scripts/install.py)')
+    say('  clang + MSVC linker + Windows SDK: ok')
+
+    for key, opt, envv, sub, probe_rel in (
+            ('sdl3', a.sdl3, 'SDL3_ROOT', 'SDL3', os.path.join('include', 'SDL3', 'SDL.h')),
+            ('vulkan', a.vulkan_headers, 'VULKAN_HEADERS', 'Vulkan-Headers', os.path.join('include', 'vulkan', 'vulkan.h')),
+            ('suyu', a.suyu, 'SUYU_ROOT', 'suyu', os.path.join('src', 'core', 'hle', 'service', 'mii', 'types', 'raw_data.cpp'))):
+        found = find_first([opt, os.environ.get(envv), os.path.join(deps, sub)], lambda d, p=probe_rel: os.path.exists(os.path.join(d, p)))
+        if not found:
+            raise Fail('%s not found (--%s <folder containing %s>)' % (sub, {'sdl3': 'sdl3', 'vulkan': 'vulkan-headers', 'suyu': 'suyu'}[key], probe_rel))
+        cx.tools[key] = found
+        say('  %-8s %s' % (sub, found))
+    if not os.path.exists(os.path.join(cx.tools['sdl3'], 'lib', 'x64', 'SDL3.lib')):
+        raise Fail('SDL3 folder lacks lib\\x64\\SDL3.lib (use the "VC" development package)')
+
+    # libopus: nnaudio.c loads it at run time to decode the game's Opus streams. Optional: without it the game runs and
+    # those streams are silent, which is easy to miss, so the deps step says so.
+    def opus_in(p):
+        if p and os.path.isfile(p):
+            return os.path.abspath(p)
+        for rel in ('opus.dll', 'libopus-0.dll', os.path.join('bin', 'opus.dll'), os.path.join('bin', 'libopus-0.dll')):
+            if p and os.path.isfile(os.path.join(p, rel)):
+                return os.path.abspath(os.path.join(p, rel))
+        return None
+    opus = next((f for f in map(opus_in, [a.opus, os.environ.get('OPUS_DLL'), os.path.join(deps, 'opus')]) if f), None)
+    cx.tools['opus'] = opus
+    say('  libopus  %s' % (opus + ' (the link step copies it beside the exe)' if opus else
+                           'NOT FOUND: the game will run, but its Opus sounds will be silent (--opus <opus.dll or its folder>)'))
+
+    # Dear ImGui: the in-game settings menu (F1). Optional: without it the runtime builds with a stub and F1 only logs why.
+    found = find_first([a.imgui, os.environ.get('IMGUI_ROOT'), os.path.join(deps, 'imgui')],
+                       lambda d: os.path.exists(os.path.join(d, 'imgui.h')) and os.path.exists(os.path.join(d, 'imgui.cpp')))
+    if found:
+        cx.tools['imgui'] = found
+        say('  %-8s %s' % ('imgui', found))
+    else:
+        say('  WARNING: Dear ImGui not found: the settings menu (F1) will be left out of the build (--imgui <folder with imgui.h>)')
+    # the launcher is C++17: its standard library (MSVC's) wants a newer clang than the game's clang 9
+    newer = find_first([os.environ.get('LAUNCHER_LLVM'), r'C:\Program Files\LLVM'], lambda d: os.path.exists(os.path.join(d, 'bin', 'clang.exe')))
+    cx.tools['launcher_clang'] = os.path.join(newer, 'bin', 'clang.exe') if newer else clang
+    check_dump(cx)
+    cx.state['tools'] = cx.tools
+
+
+LINUX_PKGS = (('sdl3', 'SDL3'), ('libavformat', 'FFmpeg'), ('libavcodec', 'FFmpeg'),
+              ('libswscale', 'FFmpeg'), ('libswresample', 'FFmpeg'), ('libavutil', 'FFmpeg'))
+GLSLANG_LIBS = (['-lglslang', '-lglslang-default-resource-limits'],          # shared glslang (Arch, Fedora)
+                ['-lglslang', '-lglslang-default-resource-limits', '-lSPIRV', '-lMachineIndependent', '-lGenericCodeGen',
+                 '-lOSDependent', '-lSPIRV-Tools-opt', '-lSPIRV-Tools', '-lstdc++', '-lpthread'],      # static glslang (Debian, Ubuntu)
+                ['-lglslang', '-lglslang-default-resource-limits', '-lSPIRV', '-lMachineIndependent', '-lGenericCodeGen',
+                 '-lOSDependent', '-lHLSL', '-lOGLCompiler', '-lSPIRV-Tools-opt', '-lSPIRV-Tools', '-lstdc++', '-lpthread'])      # older static glslang (Ubuntu 22.04)
+LINUX_HINT = '\n(scripts/linux/install_deps.sh installs everything the Linux build needs; see docs/LINUX.md)'
+
+
+def sdl3_local():
+    """The SDL3 install_deps.sh builds into deps/sdl3-linux when the system has none (Ubuntu before 25.04), or ''. Used by its
+    folders (SDL3_PREFIX for build.py), not through pkg-config, which breaks a path with a space into two words."""
+    local = os.path.join(REPO, 'deps', 'sdl3-linux')
+    return local if os.path.isfile(os.path.join(local, 'include', 'SDL3', 'SDL.h')) else ''
+
+
+def deps_linux(cx):
+    """--target linux: the system's clang and the development packages of SDL3, FFmpeg, glslang, Vulkan and OpenGL;
+    the Opus and Vulkan libraries the game loads at run time. scripts/linux/install_deps.sh installs them."""
+    a = cx.a
+    local = sdl3_local()
+    missing = []
+    for mod, pkg in (('zstandard', 'zstandard'), ('lz4', 'lz4'), ('PIL', 'Pillow')):
+        try:
+            __import__(mod)
+        except ImportError:
+            missing.append(pkg)
+    if missing:
+        raise Fail('missing Python packages: %s (run setup.py with deps/venv/bin/python)%s' % (', '.join(missing), LINUX_HINT))
+    say('  python packages: zstandard lz4 Pillow: ok')
+    clang = os.path.join(a.llvm, 'bin', 'clang') if a.llvm else os.environ.get('RECOMP_CLANG') or shutil.which('clang')
+    if not clang or not os.path.exists(clang):
+        raise Fail('clang not found (install clang, or --llvm <folder with bin/clang>)' + LINUX_HINT)
+    ver = subprocess.run([clang, '--version'], capture_output=True, text=True, errors='replace').stdout.splitlines()[0]
+    say('  clang: %s   [%s]' % (ver, clang))
+    cx.tools['clang'] = clang
+    if not shutil.which('pkg-config'):
+        raise Fail('pkg-config not found' + LINUX_HINT)
+    pkgs = [(pc, name) for pc, name in LINUX_PKGS if not (local and pc == 'sdl3')]
+    if local:
+        say('  %-13s %s' % ('sdl3', local))
+    for pc, name in pkgs:
+        r = subprocess.run(['pkg-config', '--modversion', pc], capture_output=True, text=True, errors='replace')
+        if r.returncode:
+            raise Fail('development files of %s (%s) not found by pkg-config%s' % (name, pc, LINUX_HINT))
+        say('  %-13s %s' % (pc, r.stdout.strip()))
+    for h, name in (('/usr/include/glslang/Include/glslang_c_interface.h', 'glslang'), ('/usr/include/GL/gl.h', 'OpenGL (libGL)')):
+        if not os.path.exists(h):
+            raise Fail('%s headers not found (%s)%s' % (name, h, LINUX_HINT))
+    # one program linked against every library of the build, and run: a missing library shows here, not after an hour
+    probe = os.path.join(cx.build, 'probe')
+    os.makedirs(probe, exist_ok=True)
+    with open(os.path.join(probe, 'p.c'), 'w') as f:
+        f.write('#include <stdio.h>\n#include <SDL3/SDL.h>\n'
+                '#include <libavcodec/avcodec.h>\n#include <glslang/Include/glslang_c_interface.h>\n#include <GL/gl.h>\n'
+                'int main(void) {\n'
+                '    printf("%d %p %p %p\\n", SDL_GetVersion(), (void *)glslang_initialize_process, (void *)glGetString, (void *)avcodec_find_decoder);\n'
+                '    puts("ok");\n    return 0;\n}\n')
+    flags = subprocess.run(['pkg-config', '--cflags', '--libs'] + [p for p, _ in pkgs], capture_output=True, text=True, errors='replace').stdout.split()
+    if local:
+        flags = ['-I', os.path.join(local, 'include'), '-L', os.path.join(local, 'lib'), '-lSDL3', '-Wl,-rpath,' + os.path.join(local, 'lib')] + flags
+    err = ''
+    for libs in GLSLANG_LIBS:
+        r = subprocess.run([clang, os.path.join(probe, 'p.c'), '-o', os.path.join(probe, 'p')] + flags + libs + ['-lGL', '-lm'], capture_output=True, text=True, errors='replace')
+        if not r.returncode:
+            cx.tools['glslang_libs'] = libs
+            break
+        err = r.stderr
+    else:
+        raise Fail('a test program using SDL3, FFmpeg, glslang and OpenGL does not build:\n%s%s' % (err[-1200:], LINUX_HINT))
+    out = subprocess.run([os.path.join(probe, 'p')], capture_output=True, text=True, errors='replace').stdout.strip().splitlines()
+    if not out or out[-1] != 'ok':
+        raise Fail('the test program built against the libraries does not run (output %r)' % out)
+    say('  test program with SDL3, FFmpeg, glslang, OpenGL: builds and runs')
+    import ctypes.util
+    for lib, name in (('vulkan', 'the Vulkan loader (libvulkan.so.1)'), ('opus', 'the Opus library (libopus.so.0)')):
+        if not ctypes.util.find_library(lib):
+            raise Fail('%s not found: the game loads it at run time%s' % (name, LINUX_HINT))
+    say('  run-time libraries: libvulkan, libopus: ok')
+    deps = os.path.join(REPO, 'deps')
+    for key, opt, envv, sub, probe_rel in (
+            ('vulkan', a.vulkan_headers, 'VULKAN_HEADERS', 'Vulkan-Headers', os.path.join('include', 'vulkan', 'vulkan.h')),
+            ('suyu', a.suyu, 'SUYU_ROOT', 'suyu', os.path.join('src', 'core', 'hle', 'service', 'mii', 'types', 'raw_data.cpp'))):
+        found = find_first([opt, os.environ.get(envv), os.path.join(deps, sub), '/usr' if key == 'vulkan' else None], lambda d, p=probe_rel: os.path.exists(os.path.join(d, p)))
+        if not found:
+            raise Fail('%s not found (--%s <folder containing %s>)%s' % (sub, {'vulkan': 'vulkan-headers', 'suyu': 'suyu'}[key], probe_rel, LINUX_HINT))
+        cx.tools[key] = found
+        say('  %-13s %s' % (sub, found))
+    found = find_first([a.imgui, os.environ.get('IMGUI_ROOT'), os.path.join(deps, 'imgui')],
+                       lambda d: os.path.exists(os.path.join(d, 'imgui.h')) and os.path.exists(os.path.join(d, 'imgui.cpp')))
+    if found:
+        cx.tools['imgui'] = found
+        say('  %-13s %s' % ('imgui', found))
+    else:
+        say('  WARNING: Dear ImGui not found: the settings menu will be left out of the build (--imgui <folder with imgui.h>)')
+    check_dump(cx)
+    cx.state['tools'] = cx.tools
+
+
+def probe_msvc(clang, probe):
+    """True when clang can build a Windows program with the MSVC linker and the Windows SDK."""
+    with open(os.path.join(probe, 'p.c'), 'w') as f:
+        f.write('#include <windows.h>\n#include <stdio.h>\nint main(void){puts("ok");return 0;}\n')
+    r = subprocess.run([clang, os.path.join(probe, 'p.c'), '-o', os.path.join(probe, 'p.exe'), '-luser32'], capture_output=True, text=True, errors='replace')
+    return not r.returncode and subprocess.run([os.path.join(probe, 'p.exe')], capture_output=True, text=True, errors='replace').stdout.strip() == 'ok'
+
+
+def probe_nocrt(clang, probe):
+    """The game library's way (build.py RECOMP_NOCRT): the headers of runtime/nocrt, lld-link, ucrtbase.dll / ntdll.dll."""
+    lld = os.path.join(os.path.dirname(clang), 'lld-link.exe')
+    if not os.path.isfile(lld):
+        raise Fail('%s not found: the LLVM 9.0.0 package has it (bin\\lld-link.exe)' % lld)
+    nocrt = os.path.join(REPO, 'runtime', 'nocrt')
+    src = os.path.join(probe, 'nocrt_probe.c')
+    with open(src, 'w') as f:
+        f.write('#include <stdint.h>\n#include <string.h>\n#include <math.h>\n#include <setjmp.h>\nint _fltused;\n'
+                '__declspec(dllexport) double probe(double *d, const double *s, float x) { char big[8192]; memset(big, 1, sizeof big);'
+                ' memcpy(d, s, 8); return sqrt(*d) + fmaf(x, x, x) + trunc(*d) + big[(int)x & 8191]; }\n')
+    obj, dll = os.path.join(probe, 'nocrt_probe.obj'), os.path.join(probe, 'nocrt_probe.dll')
+    r = subprocess.run([clang, '-c', '-O1', '-nostdlibinc', '-isystem', nocrt, '-DGAME_NOCRT', src, '-o', obj], capture_output=True, text=True, errors='replace')
+    if r.returncode:
+        raise Fail('clang cannot compile with the headers of runtime/nocrt:\n' + (r.stdout + r.stderr)[-800:])
+    libs = []
+    for n in ('ucrtbase_min', 'ntdll_min'):
+        lib = os.path.join(probe, n + '.lib')
+        r = subprocess.run([lld, '/machine:x64', '/def:' + os.path.join(nocrt, n + '.def'), '/out:' + lib], capture_output=True, text=True, errors='replace')
+        if r.returncode:
+            raise Fail('lld-link cannot make an import library from %s.def:\n%s' % (n, (r.stdout + r.stderr)[-800:]))
+        libs.append(lib)
+    r = subprocess.run([lld, '/dll', '/noentry', '/nodefaultlib', '/machine:x64', obj, '/out:' + dll] + libs, capture_output=True, text=True, errors='replace')
+    if r.returncode:
+        raise Fail('lld-link cannot link a DLL without the C runtime:\n' + (r.stdout + r.stderr)[-800:])
+
+
+def check_dump(cx):
+    a = cx.a
+    dump = a.dump
+    exefs = a.exefs or (os.path.join(dump, 'exefs') if dump else None)
+    romfs = a.romfs or (os.path.join(dump, 'romfs') if dump else None)
+    if not exefs or not romfs:
+        raise Fail('--dump <folder> is required (or --exefs and --romfs)')
+    for f in ('main', 'sdk', 'main.npdm'):
+        if not os.path.isfile(os.path.join(exefs, f)):
+            raise Fail('%s not found: the ExeFS folder needs the files main, sdk and main.npdm' % os.path.join(exefs, f))
+    lacking = [d for d in ROMFS_PROBE if not os.path.isdir(os.path.join(romfs, d))]
+    if lacking:
+        raise Fail('%s lacks the game\'s folders %s: the game files were not unpacked to the end (a full disk, or the window '
+                   'closed while unpacking). Delete the dump folder and run the installer again, with about 8 GB free.'
+                   % (romfs, ', '.join(lacking)))
+    cx.state['dump'] = {'exefs': os.path.abspath(exefs), 'romfs': os.path.abspath(romfs)}
+    sysdata = a.sysdata or (os.path.join(dump, 'sysdata') if dump else None)
+    if sysdata and os.path.isdir(os.path.join(sysdata, 'fonts')):
+        cx.state['dump']['sysdata'] = os.path.abspath(sysdata)
+        say('  dump: exefs, romfs, sysdata (fonts)')
+    else:
+        say('  dump: exefs, romfs   (no sysdata\\fonts: the open-source fonts of runtime\\fonts_open are used, staged beside the exe)')
+        shipped = os.path.join(REPO, 'runtime', 'fonts_open')
+        if not os.path.isdir(shipped) or sum(n.lower().endswith('.ttf') for n in os.listdir(shipped)) < 7:
+            raise Fail('runtime\\fonts_open lacks its 7 font files and the dump has no sysdata\\fonts: the game would stop at start. '
+                       'Restore the folder (scripts/update.py, git) or make it with tools/extract/open_fonts.py')
+    if a.sdk_roots:
+        if not os.path.isfile(a.sdk_roots):
+            raise Fail('--sdk-roots file not found')
+        cx.state['sdk_roots'] = os.path.abspath(a.sdk_roots)
+    elif not cx.state.get('sdk_roots'):
+        cx.state['sdk_roots'] = os.path.join(REPO, 'tools', 'lifter', 'sdklift_roots.txt')
+
+
+def copy_if_changed(src, dst):
+    if os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(src):
+        with open(src, 'rb') as a, open(dst, 'rb') as b:
+            if a.read() == b.read():
+                return False
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copy2(src, dst)
+    return True
+
+
+def step_stage(cx):
+    """The sources are laid out the way the tools expect them (one folder, ro_study\\, tools_audit\\, fighter_sdk\\),
+    next to binaries\\: the tools address the dump by relative paths."""
+    n = changed = 0
+    for src, dst, ext in STAGE_PLAN:
+        for root, dirs, files in os.walk(os.path.join(REPO, src)):
+            dirs[:] = [d for d in dirs if d != '__pycache__']
+            for f in files:
+                if ext and not f.endswith(ext):
+                    continue
+                rel = os.path.relpath(os.path.join(root, f), os.path.join(REPO, src))
+                n += 1
+                changed += copy_if_changed(os.path.join(root, f), os.path.join(cx.work, dst, rel))
+    os.makedirs(os.path.join(cx.work, 'obj_host'), exist_ok=True)
+    say('  %d source files, %d copied into %s' % (n, changed, cx.work))
+    if changed and getattr(cx, 'state', {}).get('done', {}).get('stage'):     # (make_release.py stages with a bare context)
+        # sources changed since the last build (scripts/update.py, an edit): the incremental steps run again and redo only
+        # what is older than its sources (objects, the links). A changed lifter still needs --from lift.
+        for s in ('compile', 'link', 'prepare'):
+            cx.state['done'].pop(s, None)
+        say('  sources changed: compile, link and prepare run again (only what changed is rebuilt)')
+
+
+def step_convert(cx):
+    d = cx.state['dump']
+    conv = os.path.join(REPO, 'tools', 'extract', 'nso2elf.py')
+    tmp = os.path.join(cx.build, 'binaries', 'converting')
+    os.makedirs(tmp, exist_ok=True)
+    version = None
+    for name in ('main', 'sdk'):
+        out = cx.run('convert', [sys.executable, conv, os.path.join(d['exefs'], name), os.path.join(tmp, name + '.elf')], cwd=REPO, log='convert_' + name)
+        seg0 = next((l for l in out.splitlines() if l.startswith('seg 0')), '')
+        got = int(seg0.split('size ')[1].split()[0], 16) if 'size ' in seg0 else 0
+        known = GAME_BUILDS.get(got) if name == 'main' else got == SDK_TEXT_SIZE
+        if 'MISMATCH' in out or not known:
+            raise Fail('%s is not a build this port knows (code size %#x, or a segment hash mismatch): it handles Tomodachi Life: '
+                       'Living the Dream %s. Your dump is from another version (an update this port does not know yet). '
+                       'Fix: give the installer the base game alone (1.0.0), or the base game AND the 1.0.4 update (v262144)'
+                       % (name, got, ' and '.join(sorted(GAME_BUILDS.values()))))
+        if name == 'main':
+            version = known
+        say('  %s -> %s.elf   code %.1f MB, segment hashes ok' % (name, name, got / 1048576.0))
+    if cx.state.get('game_version', version) != version:      # another build than the one the later steps were made from
+        for s in STEPS[STEPS.index('convert') + 1:]:
+            cx.state.setdefault('done', {}).pop(s, None)
+        say('  the dump is %s, the build folder held %s: every later step runs again' % (version, cx.state['game_version']))
+    cx.state['game_version'] = version
+    os.makedirs(cx.bin, exist_ok=True)
+    for name in os.listdir(tmp):
+        os.replace(os.path.join(tmp, name), os.path.join(cx.bin, name))
+    os.rmdir(tmp)
+    say('  game build %s -> %s' % (version, os.path.relpath(cx.bin, cx.build)))
+    for name in os.listdir(d['exefs']):                 # main.npdm (main thread stack size) and the other ExeFS files sit beside the ELFs
+        if os.path.isfile(os.path.join(d['exefs'], name)):
+            shutil.copy2(os.path.join(d['exefs'], name), os.path.join(cx.bin, name))
+    if d.get('sysdata'):
+        dst = os.path.join(cx.build, 'sysdata', 'fonts')
+        if not os.path.isdir(dst):
+            shutil.copytree(os.path.join(d['sysdata'], 'fonts'), dst)
+
+
+STUB_LIST = '/* no audit data: the strict-mode lists are empty (the port runs the same; SSBU_STRICT then reports nothing) */\nstatic const char *const %s[] = {\n    "",\n};\n'
+
+
+def step_tables(cx):
+    w = cx.work
+    py = sys.executable
+    cx.run('tables', [py, 'gen_imports.py'])
+    cx.run('tables', [py, 'gen_sdkdata.py'])
+    if not cx.runtime_dir:                    # host-only headers (the self-tests' reference data): not needed with a prebuilt exe
+        cx.run('tables', [py, 'gen_sdktest.py'])
+        cx.run('tables', [py, 'gen_quad_tests.py'])
+    cx.run('tables', [py, 'gen_eh_tests.py'])
+    for name, var in (('fake_whitelist.h', 'audit_whitelist'), ('fake_openlist.h', 'audit_openlist')):
+        if not os.path.exists(os.path.join(w, name)):
+            with open(os.path.join(w, name), 'w', newline='\n') as f:
+                f.write(STUB_LIST % var)
+    with open(os.path.join(w, 'nro_registry.c'), 'w', newline='\n') as f:
+        f.write(NRO_REGISTRY_EMPTY)
+    say('  imports_all.txt, sdkdata.c, eh_tests.h, nro_registry.c (no modules), strict-mode lists (empty)')
+
+
+def step_lift(cx):
+    cx.run('lift', [sys.executable, 'recomp_eh.py', 'gen_eh_o2', str(cx.lift_jobs)])
+    n = len([f for f in os.listdir(os.path.join(cx.work, 'gen_eh_o2')) if f.endswith('.c')])
+    say('  main lifted into gen_eh_o2: %d C files (%.0f MB)' % (n, disk_mb(os.path.join(cx.work, 'gen_eh_o2'))))
+
+
+def install_header(roots_text):
+    """sdklift_install.h = the names of the managed block of sdklift_roots.txt (what tools/audit/lift_select.py writes)."""
+    import re
+    blk = re.search(r'# >>> audit block.*?# <<< audit block', roots_text, re.S)
+    names = []
+    if blk:
+        names = [l.strip() for l in blk.group(0).splitlines() if l.strip() and not l.startswith('#') and l.split()[0] not in ('cut', 'lift', 'trap', 'addr')]
+    return ('/* generated by scripts/setup.py from the managed block of sdklift_roots.txt: imports whose handler is the real code lifted from sdk.elf,\n'
+            ' * installed over the host re-implementation by nnsdk2.c */\nstatic const char *const sdk_install_names[] = {\n' +
+            ''.join('    "%s",\n' % n for n in names) + '};\n')
+
+
+def step_sdk(cx):
+    roots = cx.state.get('sdk_roots')
+    if not roots or not os.path.isfile(roots):
+        raise Fail('the list of SDK functions to lift was not found (tools/lifter/sdklift_roots.txt, or --sdk-roots <file>)')
+    shutil.copyfile(roots, os.path.join(cx.work, 'sdklift_roots.txt'))
+    with open(roots, encoding='utf-8', errors='replace') as f:
+        text = f.read()
+    with open(os.path.join(cx.work, 'sdklift_install.h'), 'w', newline='\n') as f:
+        f.write(install_header(text))
+    out = cx.run('sdk', [sys.executable, 'sdklift.py', 'gen'])
+    line = next((l for l in out.splitlines() if l.startswith('functions lifted')), '')
+    say('  ' + (line or 'sdklift_gen.c written'))
+
+
+def build_env(cx):
+    # RECOMP_INLINE off: the inlined helpers were never measured at -O2 on this game (compile time and RAM)
+    if cx.linux:
+        return cx.env(RECOMP_GEN='gen_eh_o2', RECOMP_OBJ='obj_eh_o1', RECOMP_DLL=LINUX_GAME, RECOMP_INLINE='0', RECOMP_TARGET='linux',
+                      RECOMP_LIFT_JOBS=str(cx.lift_jobs), SDL3_PREFIX=sdl3_local())
+    # FFMPEG_ROOT: build.py compiles the movie fallback (mf_ffmpeg.c) with the headers install.py put in deps\ffmpeg
+    return cx.env(RECOMP_GEN='gen_eh_o2', RECOMP_OBJ='obj_eh_o1', RECOMP_DLL=GAME_DLL, RECOMP_INLINE='0',
+                  FFMPEG_ROOT=os.environ.get('FFMPEG_ROOT') or os.path.join(REPO, 'deps', 'ffmpeg'))
+
+
+def copy_ffmpeg(cx):
+    """The movie fallback's FFmpeg DLLs (deps\\ffmpeg\\bin, install.py) beside the exe, where mf_ffmpeg.c loads them from."""
+    src = os.path.join(os.environ.get('FFMPEG_ROOT') or os.path.join(REPO, 'deps', 'ffmpeg'), 'bin')
+    names = [n for n in (os.listdir(src) if os.path.isdir(src) else []) if n.lower().endswith('.dll')]
+    for n in names:
+        shutil.copy2(os.path.join(src, n), os.path.join(cx.work, n))
+    return len(names)
+
+
+def step_compile(cx):
+    cx.run('compile', [sys.executable, 'build_opt.py', 'main', str(cx.jobs)], env=build_env(cx))
+    dll = os.path.join(cx.work, cx.game)
+    say('  %s %.0f MB; objects %.0f MB' % (cx.game, os.path.getsize(dll) / 1048576.0, disk_mb(os.path.join(cx.work, 'obj_eh_o1'))))
+
+
+def copy_opus(cx):
+    src = cx.tools.get('opus')
+    if not src:
+        say('  WARNING: no libopus: the game\'s Opus sounds will be silent (deps step above)')
+        return ''
+    name = os.path.basename(src) if os.path.basename(src).lower() in ('opus.dll', 'libopus-0.dll') else 'opus.dll'
+    if os.path.normcase(os.path.abspath(src)) != os.path.normcase(os.path.join(cx.work, name)):
+        shutil.copy2(src, os.path.join(cx.work, name))
+    return name
+
+
+def link_linux(cx):
+    """The glslang shim (the Vulkan renderer's GLSL -> SPIR-V), the exe linked against the game library, the system's SDL3
+    or the one install_deps.sh built (deps/sdl3-linux) beside them (the exe looks in its own folder first: rpath $ORIGIN)."""
+    cx.run('link', [cx.tools['clang'], '-O2', '-shared', '-fPIC', 'vk_glslang_shim.c', '-o', 'ssbu_glslang.so'] + cx.tools.get('glslang_libs', GLSLANG_LIBS[0]))
+    cx.run('link', [sys.executable, 'build.py', 'link'], env=dict(build_env(cx), RECOMP_EXE=LINUX_EXE))
+    lib = os.path.join(REPO, 'deps', 'sdl3-linux', 'lib')
+    for n in (os.listdir(lib) if os.path.isdir(lib) else []):
+        if n.startswith('libSDL3.so.'):
+            shutil.copy2(os.path.join(lib, n), os.path.join(cx.work, n), follow_symlinks=True)
+    for f in (LINUX_EXE, 'ssbu_glslang.so', LINUX_GAME):
+        if not os.path.exists(os.path.join(cx.work, f)):
+            raise Fail('%s was not produced' % f)
+    say('  %s %.1f MB, ssbu_glslang.so, %s %.0f MB beside it' % (LINUX_EXE, os.path.getsize(os.path.join(cx.work, LINUX_EXE)) / 1048576.0,
+                                                                 LINUX_GAME, os.path.getsize(os.path.join(cx.work, LINUX_GAME)) / 1048576.0))
+
+
+def step_link(cx):
+    cx.state.setdefault('done', {}).pop('prepare', None)       # a new exe: its shaders are prepared again (prepare_shaders)
+    if cx.linux:
+        return link_linux(cx)
+    if cx.runtime_dir:                        # the prebuilt runtime: copied and checked; only the game DLL is linked here
+        cx.run('link', [sys.executable, 'build.py', 'gamedll'], env=build_env(cx))
+        with open(os.path.join(cx.runtime_dir, 'manifest.json')) as f:
+            files = json.load(f)['files']
+        for name in files:
+            if name.lower().endswith(('.exe', '.dll')):
+                dst = os.path.join(cx.work, name)
+                if os.path.exists(dst + '.old'):              # what a running launcher left last time
+                    try:
+                        os.remove(dst + '.old')
+                    except OSError:
+                        pass
+                if os.path.exists(dst) and sha256_file(dst) == files[name]['sha256']:
+                    continue                                  # already this one (the launcher that runs this install, its SDL3.dll)
+                try:
+                    shutil.copy2(os.path.join(cx.runtime_dir, name), dst)
+                except PermissionError:                       # in use (the launcher runs the install): a running file can be renamed
+                    os.replace(dst, dst + '.old')
+                    shutil.copy2(os.path.join(cx.runtime_dir, name), dst)
+                if sha256_file(dst) != files[name]['sha256']:
+                    raise Fail('%s does not match the runtime package after copying' % name)
+        how = 'from the runtime package'
+    else:
+        cx.run('link', [sys.executable, 'build.py', 'link'], env=dict(build_env(cx), RECOMP_EXE=EXE))
+        build_launcher(cx)
+        how = 'built here'
+    for f in (EXE, 'SDL3.dll', GAME_DLL):
+        if not os.path.exists(os.path.join(cx.work, f)):
+            raise Fail('%s was not produced' % f)
+    launcher_game(cx)
+    if os.path.exists(os.path.join(cx.work, 'title-logo.png')):    # the logo for the shortcuts and the game window (the exes stay as they came)
+        import launcher_art
+        try:
+            launcher_art.make_icon(cx.work)
+        except ImportError:                                         # no Pillow: no icon
+            pass
+    opus = copy_opus(cx)
+    ff = copy_ffmpeg(cx)
+    say('  %s, SDL3.dll%s %s%s; %s %.0f MB linked here%s' % (
+        EXE, ', ' + LAUNCHER if os.path.exists(os.path.join(cx.work, LAUNCHER)) else '', how, ', ' + opus if opus else '',
+        GAME_DLL, os.path.getsize(os.path.join(cx.work, GAME_DLL)) / 1048576.0, '; FFmpeg %d DLLs' % ff if ff else ''))
+
+
+def launcher_game(cx):
+    """build/config/launcher.ini game = the folder of the dump this build is made from, when it is not <build>/dump (the
+    launcher's default): a dump folder of the player's own is used where it is, and the launcher asked for it again."""
+    game = os.path.dirname(cx.state['dump']['romfs'])
+    ini = os.path.join(cx.build, 'config', 'launcher.ini')
+    if os.path.normcase(game) == os.path.normcase(os.path.join(cx.build, 'dump')) and not os.path.exists(ini):
+        return
+    lines = []
+    if os.path.exists(ini):
+        with open(ini, encoding='utf-8', errors='replace') as f:
+            lines = [l for l in f.read().splitlines() if l.split('=', 1)[0].strip().lower() != 'game']
+    os.makedirs(os.path.dirname(ini), exist_ok=True)
+    with open(ini, 'w', encoding='utf-8', newline='\r\n') as f:
+        f.write('\n'.join(['game = ' + game] + lines) + '\n')
+
+
+def build_launcher(cx):
+    """TomodachiLauncher.exe and bntx_png.exe (the launcher's logo) when the exe is built here; scripts/make_release.py ships
+    them in the runtime package. Optional: without the launcher the game still starts (scripts/run.py)."""
+    clang = cx.tools.get('launcher_clang') or cx.tools['clang']
+    sdl = cx.tools['sdl3']
+    obj = os.path.join(cx.work, 'obj_launcher')
+    os.makedirs(obj, exist_ok=True)
+    try:
+        cx.run('link', [clang, '-x', 'c++', '-std=c++17', '-O2', '-w', '-D_CRT_SECURE_NO_WARNINGS', '-DLAUNCHER_VERSION="%s"' % version(),
+                        '-I' + os.path.join(REPO, 'launcher'), '-I' + os.path.join(REPO, 'third_party', 'stb'),
+                        '-I' + os.path.join(sdl, 'include'), '-c', os.path.join(REPO, 'launcher', 'launcher.cpp'), '-o', os.path.join(obj, 'launcher.o')],
+               log='launcher')
+        cx.run('link', [clang, os.path.join(obj, 'launcher.o'), os.path.join(sdl, 'lib', 'x64', 'SDL3.lib'), '-luser32', '-lshell32', '-lole32',
+                        '-lgdi32', '-ladvapi32', '-Wl,/SUBSYSTEM:WINDOWS', '-Wl,/ENTRY:mainCRTStartup', '-o', os.path.join(cx.work, LAUNCHER)], log='launcher')
+    except Fail as e:
+        say('  WARNING: the launcher was not built (it needs a clang with C++17 for the MSVC library: LAUNCHER_LLVM or '
+            'C:\\Program Files\\LLVM): %s' % str(e).splitlines()[0])
+    try:
+        cx.run('link', [cx.tools['clang'], '-O2', '-w', '-D_CRT_SECURE_NO_WARNINGS', os.path.join(REPO, 'tools', 'extract', 'bntx_png.c'),
+                        os.path.join(REPO, 'runtime', 'tex_decode.c'), '-I' + os.path.join(REPO, 'runtime'), '-o', os.path.join(cx.work, BNTX_PNG)],
+               log='launcher')
+    except Fail as e:
+        say('  WARNING: %s was not built: %s' % (BNTX_PNG, str(e).splitlines()[0]))
+
+
+def version():
+    """The port's version: version.txt at the repository root (one line)."""
+    try:
+        with open(os.path.join(REPO, 'version.txt')) as f:
+            return f.read().strip() or 'dev'
+    except OSError:
+        return 'dev'
+
+
+def step_prepare(cx):
+    """Every shader container of the game, taken out of its files into build/cache/shader_store, then compiled for this
+    PC's graphics card (prepare_shaders), so neither the first start nor play waits for them. And the launcher's logo,
+    from the game's own files."""
+    d = cx.state['dump']
+    game = os.path.dirname(d['romfs'])
+    cx.run('prepare', [sys.executable, os.path.join(REPO, 'scripts', 'shader_store.py'), game, cx.build, os.path.join(cx.bin, 'main.elf')], cwd=REPO)
+    say('  shader store: %s' % os.path.join(cx.build, 'cache', 'shader_store'))
+    if cx.linux:                              # Vulkan: every stage of the store translated to SPIR-V now (no window, no GPU needed)
+        cx.run('prepare', [sys.executable, os.path.join(REPO, 'scripts', 'launcher_art.py'), game, cx.build, '--fonts'], cwd=REPO)
+        t0 = time.time()
+        out = cx.run('prepare', ['./' + LINUX_EXE, '--prepare-shaders', '../cache/shader_store'], log='prepare_shaders')
+        say('  shaders: %s (%s)' % (next((l.strip() for l in reversed(out.splitlines()) if l.strip()), 'prepared'), fmt(time.time() - t0)))
+        return
+    try:
+        cx.run('prepare', [sys.executable, os.path.join(REPO, 'scripts', 'launcher_art.py'), game, cx.build], cwd=REPO)
+        say('  launcher logo and icon: %s' % os.path.join(cx.work, 'title-logo.png'))
+    except Fail as e:                         # the launcher then writes the name in text
+        say('  WARNING: the launcher\'s logo could not be made: %s' % str(e).splitlines()[0])
+    try:
+        prepare_shaders(cx)
+    except Exception as e:                    # the game then prepares them at its first start, as before
+        say('  WARNING: the shaders could not be prepared now (%s): the game prepares them at its first start' % str(e).splitlines()[0])
+
+
+def prepare_shaders(cx):
+    """Every shader of the store compiled for this PC's graphics driver now, by the game itself (TOMO_PREPARE_ONLY:
+    runtime/boot.c prepares and quits without starting the game), so its first start has nothing left to prepare. Before,
+    a first start sat on "preparing shaders" for 12 minutes on a fast PC, longer on others, and players took it for a hang
+    (issues #10, #14, #19). It runs as tomodachi_play.exe, the launcher's copy of the exe: the driver's cache and ours are
+    kept per exe name, and the copy keeps the exe's time, as the launcher's CopyFile does, so the start finds them ready."""
+    exe, play = os.path.join(cx.work, EXE), os.path.join(cx.work, 'tomodachi_play.exe')
+    main_elf = os.path.join(cx.bin, 'main.elf')
+    if not (os.path.isfile(exe) and os.path.isfile(main_elf)):
+        say('  shaders: not prepared now (no game exe or main.elf yet): the game prepares them at its first start')
+        return
+    shutil.copy2(exe, play)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('RECOMP_', 'SSBU_', 'TOMO_'))}
+    env.update(SSBU_ROMFS=cx.state['dump']['romfs'], SSBU_USERDATA=os.path.join(cx.build, 'userdata'),
+               SSBU_SHOW='0', SSBU_VOLUME='0', TOMO_PREPARE_ONLY='1')
+    os.makedirs(env['SSBU_USERDATA'], exist_ok=True)
+    say('  shaders: compiling every shader of the game for your graphics card now (10-30 minutes, once), so the game starts quickly')
+    # OpenGL on NVIDIA cards, Vulkan on the others (the exe's own choice): Vulkan's stages are translated first, on all processors, without the GPU
+    r = subprocess.run([play, '--renderer'], cwd=cx.work, env=env, capture_output=True, text=True, errors='replace')
+    if r.returncode == 0 and r.stdout.strip().splitlines()[-1:] == ['vk']:
+        out = cx.run('prepare', [play, '--prepare-shaders', '../cache/shader_store'], log='prepare_shaders')
+        say('  shaders: %s' % next((l.strip() for l in reversed(out.splitlines()) if l.strip()), 'translated'))
+    os.makedirs(cx.logs, exist_ok=True)
+    t0, last = time.time(), 0.0
+    moved = [time.time(), '']                 # the last time the "N of M ready" count changed, and that line
+    with open(os.path.join(cx.logs, 'prepare_shaders.log'), 'ab') as f:
+        p = subprocess.Popen([play, main_elf], cwd=cx.work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+        def watchdog():                       # a driver that stops answering must not hold the installer: the game prepares at its start
+            while p.poll() is None:
+                if time.time() - moved[0] > 900:
+                    p.kill()
+                    return
+                time.sleep(5)
+        threading.Thread(target=watchdog, daemon=True).start()
+        for line in p.stdout:
+            f.write(line)
+            s = line.decode('utf-8', 'replace').strip()
+            if s.startswith('shaders: '):
+                count = s.split(' ready')[0]
+                if count != moved[1]:
+                    moved[0], moved[1] = time.time(), count
+                if time.time() - last >= 30 or 'prepared' in s:
+                    say('  ' + s)
+                    last = time.time()
+        rc = p.wait()
+    if rc:
+        raise Fail('the game\'s shader preparation ended with exit %d after %s (see logs\\prepare_shaders.log)' % (rc, fmt(time.time() - t0)))
+    say('  shaders: ready (%s)' % fmt(time.time() - t0))
+
+
+RUNNERS = {'deps': step_deps, 'stage': step_stage, 'convert': step_convert, 'tables': step_tables, 'lift': step_lift,
+           'sdk': step_sdk, 'compile': step_compile, 'link': step_link, 'prepare': step_prepare}
+ALWAYS = {'deps', 'stage'}               # cheap, and they fill the in-memory context
+
+
+def how_to_run(cx):
+    say('')
+    if cx.linux:
+        say('Start the game: ./play.sh   (scripts/linux/install_desktop.sh adds it to your application menu)')
+        return
+    say('Start the game: %s in %s (or the "Tomodachi Life" shortcut the installer makes).' % (LAUNCHER, cx.work))
+    say('The shaders are compiled: the game starts in seconds (after a graphics driver update it prepares them once more).')
+    say('Without the launcher:  python scripts/run.py')
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--target', choices=('windows', 'linux'), default='windows', help='linux: a native Linux build in <repo>/build-linux')
+    ap.add_argument('--dump', help='folder with exefs\\ and romfs\\ (and optionally sysdata\\) dumped from your console')
+    ap.add_argument('--exefs'), ap.add_argument('--romfs'), ap.add_argument('--sysdata')
+    ap.add_argument('--build', help='build folder (default: the install location of build_location.txt, else <repo>/build)')
+    ap.add_argument('--jobs', type=int, help='parallel compiler jobs (default min(24, cpus, one per 1.75 GB of RAM))')
+    ap.add_argument('--llvm', help='LLVM 9.0.0 folder (bin\\clang.exe)')
+    ap.add_argument('--sdl3', help='SDL3 development package (VC) folder: include\\, lib\\x64\\')
+    ap.add_argument('--vulkan-headers', help='Khronos Vulkan-Headers folder (include\\vulkan\\)')
+    ap.add_argument('--glslang', help=argparse.SUPPRESS)       # not used by this game (OpenGL); accepted for older command lines
+    ap.add_argument('--suyu', help='source checkout of a yuzu-family emulator (only src\\core\\hle\\service\\mii is read)')
+    ap.add_argument('--opus', help='libopus DLL (opus.dll or libopus-0.dll) or the folder holding it (optional)')
+    ap.add_argument('--imgui', help='Dear ImGui v1.91.9b source folder (imgui.h, imgui.cpp): the in-game settings menu (optional)')
+    ap.add_argument('--sdk-roots', help='another list of SDK functions to lift (default: tools/lifter/sdklift_roots.txt)')
+    ap.add_argument('--runtime', help='prebuilt runtime package (zip or folder, scripts/make_release.py): the exe is not built here, '
+                                      'and neither MSVC, the Windows SDK, SDL3, Vulkan-Headers nor suyu is needed')
+    ap.add_argument('--runtime-any-tree', action='store_true', help='use a runtime package made from another version of the sources')
+    ap.add_argument('--nocrt', action='store_true', help='build the game library with LLVM alone (the exe is still built here)')
+    ap.add_argument('--redo', help='repeat this step')
+    ap.add_argument('--from', dest='from_step', help='repeat this step and all after it')
+    ap.add_argument('--only', help='run only this step')
+    ap.add_argument('--dry-run', action='store_true', help='check the tools and the dump (step deps), then list what would run')
+    ap.add_argument('--status', action='store_true'), ap.add_argument('--steps', action='store_true'), ap.add_argument('--run', action='store_true')
+    a = ap.parse_args()
+    if a.steps:
+        say(' '.join(STEPS))
+        return 0
+    cx = Ctx(a)
+    if a.status:
+        for s in STEPS:
+            r = cx.state.get('done', {}).get(s)
+            say('%-8s %s' % (s, ('done  %s' % fmt(r['secs'])) if r else '-'))
+        return 0
+    if a.run:
+        how_to_run(cx)
+        return 0
+    todo = STEPS
+    done = cx.state.setdefault('done', {})
+    force = set()
+    for opt in (a.redo, a.from_step, a.only):
+        if opt and opt not in STEPS:
+            say('unknown step %s (steps: %s)' % (opt, ' '.join(STEPS)))
+            return 2
+    if a.redo:
+        force.add(a.redo)
+    if a.from_step:
+        force |= set(STEPS[STEPS.index(a.from_step):])
+    if a.only:
+        todo = sorted({'deps', 'stage', a.only}, key=STEPS.index)
+        force.add(a.only)
+    # a finished build whose game files have gone since (an antivirus quarantines the 250 MB unsigned game DLL, or a
+    # copy was interrupted): compile (the objects are kept, so only the DLL is linked again) and link run again
+    if 'link' in done and not a.dry_run:
+        gone = [f for f in ((LINUX_EXE, LINUX_GAME) if cx.linux else (EXE, GAME_DLL, 'SDL3.dll')) if not os.path.exists(os.path.join(cx.work, f))]
+        if gone:
+            say('%s missing from %s although the build was finished (an antivirus may have removed it: Windows Security > '
+                'Protection history): it is made again' % (', '.join(gone), cx.work))
+            for s in ('compile', 'link'):
+                done.pop(s, None)
+    t_all = time.time()
+    for i, s in enumerate(STEPS):
+        if s not in todo:
+            continue
+        if s in done and s not in force and s not in ALWAYS:
+            say('[%d/%d] %s: done earlier (%s), skipped' % (i + 1, len(STEPS), s, fmt(done[s]['secs'])))
+            continue
+        if a.dry_run and s != 'deps':
+            say('[%d/%d] %s: would run' % (i + 1, len(STEPS), s))
+            continue
+        say('[%d/%d] %s ...' % (i + 1, len(STEPS), s))
+        t0 = time.time()
+        try:
+            RUNNERS[s](cx)
+        except Fail as e:
+            say('FAILED at step %s: %s' % (s, e))
+            say('fix the problem and run the same command again: finished steps are skipped.')
+            cx.save()
+            return 1
+        secs = time.time() - t0
+        if s not in ALWAYS or s not in done:
+            done[s] = {'secs': secs, 'at': time.strftime('%Y-%m-%d %H:%M')}
+        cx.save()
+        say('[%d/%d] %s: ok  %s' % (i + 1, len(STEPS), s, fmt(secs)))
+    say('')
+    say('all steps finished in %s; build folder %.0f MB' % (fmt(time.time() - t_all), disk_mb(cx.build)))
+    how_to_run(cx)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

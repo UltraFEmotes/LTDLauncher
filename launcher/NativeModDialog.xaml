@@ -1,0 +1,30 @@
+<Window x:Class="LTDLauncher.NativeModDialog"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ Title="Confirm native code mods" Width="560" MaxHeight="540" SizeToContent="Height"
+ WindowStartupLocation="CenterOwner" WindowStyle="None" AllowsTransparency="True"
+ ResizeMode="NoResize" ShowInTaskbar="False" Background="Transparent"
+ Foreground="{StaticResource Ink}" FontFamily="{DynamicResource MenuFont}" FontSize="16">
+ <Grid Margin="7,6,7,11">
+  <Border CornerRadius="36" Background="#99322210" Margin="0,5,0,0"/>
+  <Border CornerRadius="36" Background="{StaticResource Paper}" BorderBrush="#DDA138" BorderThickness="2"/>
+  <Border CornerRadius="36" Background="{StaticResource PaperMarks}" Opacity="0.28" IsHitTestVisible="False"/>
+  <StackPanel Margin="24,18,24,20">
+   <Border Background="#FFD34B" Width="39" Height="38" CornerRadius="15" HorizontalAlignment="Center" Margin="0,0,0,6">
+    <TextBlock Text="!" FontSize="24" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+   </Border>
+   <TextBlock Text="Let these mods run?" TextAlignment="Center" FontSize="26" FontWeight="Bold" Margin="0,0,0,6"/>
+   <TextBlock Text="Native mods are programs. They can use your Windows permissions." TextWrapping="Wrap"
+     TextAlignment="Center" FontSize="16" Margin="6,1,6,9"/>
+   <Border Background="#FFF9E3" CornerRadius="13" BorderBrush="#E0AC51" BorderThickness="1" Padding="9" Margin="8,0,8,10">
+    <ScrollViewer MaxHeight="136" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+     <TextBlock x:Name="Packages" TextAlignment="Center" TextWrapping="Wrap" FontWeight="Bold" Foreground="#8C3D02"/>
+    </ScrollViewer>
+   </Border>
+   <UniformGrid Columns="2" Margin="13,0,13,0">
+    <Button x:Name="Decline" Content="No" Click="Decline_Click" Background="#FFD94D" IsCancel="True" IsDefault="True" Margin="0,0,5,0" Height="50" FontSize="19"/>
+    <Button x:Name="ApproveNative" Content="Yes" Click="Accept_Click" Margin="5,0,0,0" Height="50" FontSize="19"/>
+   </UniformGrid>
+  </StackPanel>
+ </Grid>
+</Window>

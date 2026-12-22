@@ -1,0 +1,329 @@
+<Window x:Class="LTDLauncher.MainWindow"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ Title="LTDLauncher (unofficial)" Width="1100" Height="820" MinWidth="690" MinHeight="545"
+ WindowStartupLocation="CenterScreen" FontFamily="{DynamicResource MenuFont}" FontSize="16"
+ Foreground="{StaticResource Ink}" Background="#FFC300" WindowStyle="None" ResizeMode="CanResize"
+ Cursor="{DynamicResource PointerCursor}" StateChanged="Window_StateChanged">
+ <WindowChrome.WindowChrome>
+  <WindowChrome CaptionHeight="52" ResizeBorderThickness="6" GlassFrameThickness="0" CornerRadius="0" UseAeroCaptionButtons="False"/>
+ </WindowChrome.WindowChrome>
+ <Grid x:Name="Frame" ClipToBounds="True" Background="#FFC300">
+  <Border Background="{StaticResource PaperMarks}" Opacity="0.38" IsHitTestVisible="False"/>
+  <Image x:Name="Wallpaper" Stretch="UniformToFill" Visibility="Collapsed" IsHitTestVisible="False"
+       RenderOptions.BitmapScalingMode="HighQuality"/>
+  <!-- v0.6.2: the title bar, in the game's style (the orange wave of its OK button); the window's own frame is hidden -->
+  <Grid x:Name="TitleBar" VerticalAlignment="Top" Height="52" Margin="22,4,14,0" Panel.ZIndex="5">
+   <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+    <TextBlock x:Name="VersionLabel" Text="Unofficial" Foreground="{StaticResource Muted}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center" Margin="0,0,12,0"/>
+    <Button Style="{StaticResource CaptionButton}" Content="&#xE921;" Click="Minimize_Click" ToolTip="Minimise" AutomationProperties.Name="Minimise"/>
+    <Button x:Name="MaxButton" Style="{StaticResource CaptionButton}" Content="&#xE922;" Click="Maximize_Click" ToolTip="Maximise" AutomationProperties.Name="Maximise"/>
+    <Button Style="{StaticResource CaptionButton}" Content="&#xE8BB;" Click="Close_Click" ToolTip="Close" AutomationProperties.Name="Close" Tag="close"/>
+   </StackPanel>
+   <TextBlock Text="LTDLauncher" FontSize="25" FontWeight="Bold" Foreground="{StaticResource Ink}" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+  </Grid>  <Grid Margin="22,54,22,13">
+   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+
+   <Border Grid.Row="1" CornerRadius="18" Background="#DFFFF1BA" BorderBrush="#D58D13" BorderThickness="1.5"
+        MaxWidth="880" Margin="0,8,0,5" Padding="7,5" >
+    <UniformGrid Columns="5">
+     <Button x:Name="TabPlay" Content="Play" Click="Nav_Click" CommandParameter="play" Height="45" Margin="3,0"/>
+     <Button x:Name="TabVersions" Content="Versions" Click="Nav_Click" CommandParameter="versions" Height="45" Margin="3,0"/>
+     <Button x:Name="TabMods" Content="Mods" Click="Nav_Click" CommandParameter="mods" Height="45" Margin="3,0"/>
+     <Button x:Name="TabMiis" Content="Miis" Click="Nav_Click" CommandParameter="miis" Height="45" Margin="3,0"/>
+     <Button x:Name="TabSettings" Content="Settings" Click="Nav_Click" CommandParameter="settings" Height="45" Margin="3,0"/>
+    </UniformGrid>
+   </Border>
+
+   <ScrollViewer x:Name="HomeView" Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" VerticalContentAlignment="Center">
+    <Grid Margin="0,5,0,7">
+     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="420"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+     <StackPanel Grid.Column="1" VerticalAlignment="Center">
+      <Grid Height="170" Margin="0,0,0,5">
+       <Ellipse Fill="#CFFFEB93" Width="192" Height="150" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+       <Image x:Name="GameLogo" Visibility="Collapsed" Height="159" Width="210"
+        Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"
+        AutomationProperties.Name="Tomodachi Life Living the Dream"/>
+       <StackPanel x:Name="FallbackLogo" VerticalAlignment="Center">
+        <TextBlock Text="Tomodachi Life" FontWeight="Bold" FontSize="34" HorizontalAlignment="Center"/>
+        <TextBlock Text="Living the Dream" FontWeight="Bold" FontSize="23" HorizontalAlignment="Center"/>
+       </StackPanel>
+      </Grid>
+      <Border CornerRadius="23" Background="#EFFFF4C6" BorderBrush="#E7A621" BorderThickness="1.5" Padding="15,9" Margin="11,2,11,14">
+       <StackPanel>
+        <TextBlock x:Name="PlayBuild" Text="Project build" FontSize="21" FontWeight="Bold" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap"/>
+        <TextBlock x:Name="PlayGate" Text="No build selected" FontSize="14" HorizontalAlignment="Center" TextAlignment="Center"
+           Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,3,0,0"/>
+       </StackPanel>
+      </Border>
+      <DockPanel x:Name="ProfileRow" Visibility="Collapsed" Margin="11,0,11,10">
+       <TextBlock Text="Profile" FontWeight="Bold" FontSize="15" VerticalAlignment="Center" Margin="4,0,8,0"/>
+       <Button DockPanel.Dock="Right" Content="Manage..." Click="ManageProfile_Click" Width="100" Height="36" Margin="5,0,0,0"
+          ToolTip="New or imported profiles, 'no mods on this profile', and the profile's backups (Restore)."/>
+       <ComboBox x:Name="ProfileChoice" Height="36" FontSize="15" VerticalContentAlignment="Center" SelectionChanged="Profile_Changed"
+          AutomationProperties.Name="Profile" ToolTip="The island save every visit uses, with or without mods."/>
+      </DockPanel>
+      <Button x:Name="Visit" Content="Visit Island" Style="{StaticResource MenuButton}" Height="72" Background="{StaticResource Gold}"
+         Tag="wave" Click="Visit_Click" AutomationProperties.HelpText="Starts the selected game build with the displayed profile"/>
+      <WrapPanel HorizontalAlignment="Center" Margin="0,5,0,4">
+       <Border Background="#D9FFF2C0" CornerRadius="16" Padding="15,5" Margin="3,0">
+        <TextBlock x:Name="ModeBadge" Text="Mods off" FontWeight="Bold" FontSize="14"/>
+       </Border>
+       <Border x:Name="FixesBadge" Visibility="Collapsed" Background="#FFE6F4DC" BorderBrush="#5E9A3C" BorderThickness="1.2" CornerRadius="16" Padding="13,5" Margin="3,0"
+           ToolTip="The experimental AMD fixes are on (Settings).">
+        <TextBlock Text="AMD fixes on" FontWeight="Bold" FontSize="14" Foreground="#24561A"/>
+       </Border>
+      </WrapPanel>
+      <Border x:Name="LastSessionCard" Visibility="Collapsed" CornerRadius="19" Background="#EFFFF8DD" BorderBrush="#D9A23A" BorderThickness="1.5"
+          Padding="14,9" Margin="11,8,11,2">
+       <StackPanel>
+        <DockPanel>
+         <Border x:Name="LastSessionDot" DockPanel.Dock="Left" Width="13" Height="13" CornerRadius="7" Background="#5E9A3C" Margin="0,1,8,0" VerticalAlignment="Center"/>
+         <TextBlock x:Name="LastSessionTitle" Text="Last session" FontWeight="Bold" FontSize="16" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+        </DockPanel>
+        <TextBlock x:Name="LastSessionDetails" FontSize="13" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="21,3,0,0"/>
+        <WrapPanel Margin="17,6,0,0">
+         <Button x:Name="OpenLastLog" Content="Open log" Click="OpenLastLog_Click" FontSize="13" MinHeight="34" Width="112" Padding="10,5" Margin="0,0,6,0"/>
+         <Button Content="Logs folder" Click="OpenLogs_Click" FontSize="13" MinHeight="34" Width="124" Padding="10,5"/>
+        </WrapPanel>
+       </StackPanel>
+      </Border>
+     </StackPanel>
+    </Grid>
+   </ScrollViewer>
+
+   <ScrollViewer x:Name="VersionsView" Grid.Row="2" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <Grid Margin="12,10,12,14" MaxWidth="730" VerticalAlignment="Center">
+     <Border CornerRadius="36" Background="#85774715" Margin="1,5,0,0"/>
+     <Border CornerRadius="36" Background="{StaticResource Paper}" BorderBrush="#E5AD35" BorderThickness="2"/>
+     <Border CornerRadius="36" Background="{StaticResource PaperMarks}" Opacity="0.24" IsHitTestVisible="False"/>
+     <StackPanel Margin="23,19,23,23">
+      <TextBlock Text="Versions" FontSize="28" FontWeight="Bold" HorizontalAlignment="Center"/>
+      <TextBlock Text="Choose a native build already on this PC." HorizontalAlignment="Center" TextAlignment="Center"
+          TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="3,4,3,13"/>
+      <Border x:Name="ProjectVersionCard" CornerRadius="17" BorderBrush="#DBA13D" BorderThickness="1.5" Background="#FFFAE7" Padding="13,9" Margin="0,0,0,8">
+       <DockPanel>
+        <Button x:Name="UseProject" DockPanel.Dock="Right" Content="Use project build" Click="UseProject_Click"
+           Width="154" Height="40" Background="#FFDF65" Margin="9,0,0,0" VerticalAlignment="Center"/>
+        <StackPanel>
+         <TextBlock Text="Project build" FontSize="18" FontWeight="Bold"/>
+         <TextBlock x:Name="ProjectVersionInfo" Foreground="{StaticResource Muted}" TextWrapping="Wrap" FontSize="13" Margin="0,3,0,0"/>
+        </StackPanel>
+       </DockPanel>
+      </Border>
+      <Border x:Name="ExternalVersionCard" CornerRadius="17" BorderBrush="#DBA13D" BorderThickness="1.5" Background="#FFFAE7" Padding="13,9">
+       <StackPanel>
+        <TextBlock Text="Another local build" FontSize="18" FontWeight="Bold"/>
+        <TextBlock x:Name="ExternalVersionInfo" Foreground="{StaticResource Muted}" TextWrapping="Wrap" FontSize="13" Margin="0,3,0,0"/>
+        <WrapPanel Margin="0,7,0,0">
+         <Button x:Name="ChooseExe" Content="Choose game EXE" Width="158" Height="40" Click="Choose_Click" Margin="0,0,7,3"/>
+         <Button x:Name="UseExternal" Content="Use this build" Width="146" Height="40" Click="UseExternal_Click" Background="#FFDF65" Margin="0,0,0,3"/>
+        </WrapPanel>
+       </StackPanel>
+      </Border>
+      <TextBlock Text="Game files and updates are not included." Foreground="{StaticResource Muted}" FontSize="12" Margin="3,9,0,0"/>
+     </StackPanel>
+    </Grid>
+   </ScrollViewer>
+
+   <ScrollViewer x:Name="ModsView" Grid.Row="2" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <Grid Margin="13,10,13,13" MaxWidth="730" VerticalAlignment="Center">
+     <Border CornerRadius="37" Background="#85774715" Margin="1,5,0,0"/>
+     <Border CornerRadius="37" Background="{StaticResource Paper}" BorderBrush="#E5AD35" BorderThickness="2"/>
+     <Border CornerRadius="37" Background="{StaticResource PaperMarks}" Opacity="0.24" IsHitTestVisible="False"/>
+     <StackPanel Margin="25,21,25,24">
+      <DockPanel Margin="0,0,0,4">
+       <Button x:Name="InstallModFile" DockPanel.Dock="Left" Content="Install" Click="InstallModFile_Click" Width="92" Height="42"
+          ToolTip="Install a .ltdlmod file (you can also drop one on this window)"/>
+       <Button DockPanel.Dock="Right" Content="Refresh" Click="Refresh_Click" Width="92" Height="42"/>
+       <TextBlock Text="Mods" FontSize="29" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      </DockPanel>
+      <TextBlock x:Name="ModIntro" Text="Choose which postcards to bring to your island." TextAlignment="Center"
+         Foreground="{StaticResource Muted}" FontSize="15" TextWrapping="Wrap" Margin="4,5,4,14"/>
+      <Border x:Name="ProjectModControls" Visibility="Collapsed" Background="#FFDF72" BorderBrush="#E8B84A" BorderThickness="1.5"
+         CornerRadius="18" Padding="13,9" Margin="0,0,0,10">
+       <DockPanel>
+        <Button x:Name="ClearMods" DockPanel.Dock="Right" Width="114" Height="42" Content="Clear all" Click="ClearMods_Click" Margin="10,0,0,0" VerticalAlignment="Center"/>
+        <StackPanel>
+         <TextBlock x:Name="ModPickSummary" Text="No mods enabled" FontWeight="Bold" FontSize="17" AutomationProperties.LiveSetting="Polite"/>
+         <TextBlock Text="Tick a mod below to enable it for this session. Native code still asks before launch."
+           Foreground="{StaticResource Muted}" TextWrapping="Wrap" FontSize="13" Margin="0,2,0,0"/>
+        </StackPanel>
+       </DockPanel>
+      </Border>
+      <TextBlock x:Name="ModStatus" Margin="4,2,4,2" Foreground="{StaticResource Muted}" TextWrapping="Wrap" FontSize="13"/>
+      <Expander x:Name="ModIssues" Visibility="Collapsed" Header="Why packages were skipped" FontSize="14" Margin="4,3,4,2">
+       <TextBlock x:Name="IssueText" FontSize="13" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="5,5,0,5"/>
+      </Expander>
+      <ItemsControl x:Name="Cards">
+       <ItemsControl.ItemTemplate>
+        <DataTemplate>
+         <Border x:Name="ModRow" Background="#FFFAE7" BorderBrush="#D6A448" BorderThickness="1.5" CornerRadius="17" Margin="0,4,0,0" Padding="13,8">
+          <DockPanel>
+           <CheckBox x:Name="Pick" DockPanel.Dock="Right" IsChecked="{Binding Selected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+             IsEnabled="{Binding Compatible}" Visibility="{Binding ChoiceVisibility}" Margin="10,0,2,0"
+             AutomationProperties.Name="{Binding ToggleName}">
+            <CheckBox.Style>
+             <Style TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}">
+              <Setter Property="Content" Value="Enable"/>
+              <Style.Triggers><Trigger Property="IsChecked" Value="True"><Setter Property="Content" Value="Enabled"/></Trigger></Style.Triggers>
+             </Style>
+            </CheckBox.Style>
+           </CheckBox>
+           <StackPanel>
+            <TextBlock Text="{Binding Name}" FontSize="17" FontWeight="Bold" TextWrapping="Wrap"/>
+            <TextBlock Text="{Binding Contents}" FontSize="12" Margin="0,2,0,0" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+           </StackPanel>
+          </DockPanel>
+         </Border>
+         <DataTemplate.Triggers>
+          <DataTrigger Binding="{Binding IsChecked, ElementName=Pick}" Value="True">
+           <Setter TargetName="ModRow" Property="Background" Value="#FFF0AC"/><Setter TargetName="ModRow" Property="BorderBrush" Value="#CF6C00"/>
+          </DataTrigger>
+         </DataTemplate.Triggers>
+        </DataTemplate>
+       </ItemsControl.ItemTemplate>
+      </ItemsControl>
+     </StackPanel>
+    </Grid>
+   </ScrollViewer>
+
+   <!-- v0.7: the island's Miis (Mii.sav through LTDSDK's ltdkit) -->
+   <ScrollViewer x:Name="MiisView" Grid.Row="2" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <StackPanel MaxWidth="880" Margin="0,6,0,8">
+     <Border Style="{StaticResource SettingsCard}">
+      <StackPanel>
+       <TextBlock Text="Miis" Style="{StaticResource CardTitle}"/>
+       <TextBlock Style="{StaticResource CardHint}" Text="The residents of an island save. Export a Mii to a file to keep or share it. The launcher never changes a save while the game is running, and backs up the save before every change (Open backups)."/>
+       <DockPanel Margin="0,10,0,0">
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+         <Button Content="Refresh" Click="MiiRefresh_Click" Width="110" Margin="8,0,0,0"/>
+         <Button x:Name="MiiImportButton" Content="Import Mii…" Click="MiiImport_Click" Width="140" Margin="8,0,0,0"/>
+         <Button Content="Open backups" Click="MiiBackups_Click" Width="150" Margin="8,0,0,0"/>
+        </StackPanel>
+        <ComboBox x:Name="MiiSaveChoice" SelectionChanged="MiiSave_Changed" DisplayMemberPath="Label" MinWidth="240" VerticalAlignment="Center"/>
+       </DockPanel>
+       <TextBlock x:Name="MiiStatus" Style="{StaticResource CardHint}" Margin="0,8,0,0" TextWrapping="Wrap"/>
+      </StackPanel>
+     </Border>
+     <ItemsControl x:Name="MiiList">
+      <ItemsControl.ItemTemplate>
+       <DataTemplate>
+        <Border Style="{StaticResource SettingsCard}" Padding="16,10">
+         <DockPanel>
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+           <Button Content="Edit look…" Click="MiiEditLook_Click" Tag="{Binding}" Width="130" Margin="8,0,0,0" Visibility="{Binding EditVisibility}"
+                   ToolTip="The Mii editor: the game's parts and icons, colours and sliders. Saved into the island save (backed up first)."/>
+           <Button Content="Export…" Click="MiiExport_Click" Tag="{Binding}" Width="120" Margin="8,0,0,0"/>
+           <Button Content="Duplicate" Click="MiiDuplicate_Click" Tag="{Binding}" Width="130" Margin="8,0,0,0"
+                   IsEnabled="{Binding WritesOn}" ToolTip="{Binding WriteHint}" ToolTipService.ShowOnDisabled="True"/>
+          </StackPanel>
+          <Border Width="44" Height="44" CornerRadius="22" Background="#FFD94D" BorderBrush="#D49B3F" BorderThickness="1.5" Margin="0,0,14,0">
+           <TextBlock Text="{Binding Initial}" FontSize="20" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <StackPanel VerticalAlignment="Center">
+           <TextBlock Text="{Binding Name}" FontSize="19" FontWeight="Bold"/>
+           <TextBlock Text="{Binding Detail}" Style="{StaticResource CardHint}"/>
+          </StackPanel>
+         </DockPanel>
+        </Border>
+       </DataTemplate>
+      </ItemsControl.ItemTemplate>
+     </ItemsControl>
+    </StackPanel>
+   </ScrollViewer>
+
+   <ScrollViewer x:Name="SettingsView" Grid.Row="2" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <Grid Margin="13,10,13,13" MaxWidth="730" VerticalAlignment="Center">
+     <Border CornerRadius="37" Background="#85774715" Margin="1,5,0,0"/>
+     <Border CornerRadius="37" Background="{StaticResource Paper}" BorderBrush="#E5AD35" BorderThickness="2"/>
+     <Border CornerRadius="37" Background="{StaticResource PaperMarks}" Opacity="0.24" IsHitTestVisible="False"/>
+     <StackPanel Margin="25,21,25,25">
+      <DockPanel Margin="0,0,0,10">
+       <Border DockPanel.Dock="Left" Width="74"/>
+       <TextBlock Text="Settings" FontSize="27" FontWeight="Bold" Margin="0,2,70,0" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      </DockPanel>
+      <Border x:Name="HeroCaption" Visibility="Collapsed" CornerRadius="14" BorderBrush="#D79A2D" BorderThickness="1.5" ClipToBounds="True"
+          Height="120" Margin="0,0,0,12">
+       <Image x:Name="HeroImage" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"
+        AutomationProperties.Name="Island scenery from the local game"/>
+      </Border>
+
+      <!-- Jump links to each group -->
+      <UniformGrid x:Name="SettingsJump" Columns="3" Margin="0,0,0,8"/>
+
+      <!-- The game's PC settings (config\graphics.ini), one card per group, built from GameSettings.All -->
+      <Border Style="{StaticResource SettingsCard}">
+       <DockPanel>
+        <WrapPanel DockPanel.Dock="Right" VerticalAlignment="Center">
+         <Button x:Name="OpenSettingsFile" Content="Open file" Click="OpenSettingsFile_Click" FontSize="13" MinHeight="34" Width="108" Padding="10,5" Margin="6,0,0,0"/>
+         <Button x:Name="RestoreDefaults" Content="Restore defaults" Click="RestoreDefaults_Click" FontSize="13" MinHeight="34" Width="158" Padding="10,5" Margin="6,0,0,0"/>
+        </WrapPanel>
+        <StackPanel>
+         <TextBlock Text="Game settings" Style="{StaticResource CardTitle}"/>
+         <TextBlock x:Name="GameSettingsNote" Style="{StaticResource CardHint}"
+            Text="The game's PC settings. They are saved at once and apply the next time the game starts."/>
+        </StackPanel>
+       </DockPanel>
+      </Border>
+      <StackPanel x:Name="GameSettingsPanel"/>
+
+      <!-- Experimental fixes for this PC -->
+      <Border x:Name="FixesCard" Style="{StaticResource SettingsCard}">
+       <StackPanel>
+        <TextBlock Text="AMD fixes (experimental)" Style="{StaticResource CardTitle}"/>
+        <TextBlock Style="{StaticResource CardHint}" Text="For AMD Radeon graphics where the game froze after creating a Mii and Mii portraits stayed empty. Starts the same game and save with the project's renderer fixes. Off by default; turn it off again if anything looks worse."/>
+        <CheckBox x:Name="AmdFixesToggle" Content="Use the AMD fixes when visiting the island" Margin="0,9,0,0"
+           Checked="AmdFixes_Changed" Unchecked="AmdFixes_Changed"/>
+        <TextBlock x:Name="AmdFixesStatus" Style="{StaticResource CardHint}" Margin="36,3,0,0"/>
+       </StackPanel>
+      </Border>
+
+      <!-- Controls -->
+      <Border Style="{StaticResource SettingsCard}">
+       <DockPanel>
+        <Button DockPanel.Dock="Right" Content="Open controllers.ini" Click="OpenControllers_Click" FontSize="13" MinHeight="34" Width="182" Padding="10,5" Margin="10,0,0,0" VerticalAlignment="Center"/>
+        <StackPanel>
+         <TextBlock Text="Controls" Style="{StaticResource CardTitle}"/>
+         <TextBlock Style="{StaticResource CardHint}" Text="Every PC setting lives here; the game starts without its F1 page. Buttons are remapped by pressing them, which happens in the game: tick the box below, start, then F1 > Controls. The mapping is saved in controllers.ini."/>
+         <CheckBox x:Name="RemapNextStart" Margin="0,8,0,0" Content="Next start only: allow the in-game F1 page (to remap buttons)"/>
+        </StackPanel>
+       </DockPanel>
+      </Border>
+
+      <!-- Launcher -->
+      <Border Style="{StaticResource SettingsCard}">
+       <StackPanel>
+        <TextBlock Text="Launcher" Style="{StaticResource CardTitle}"/>
+        <TextBlock x:Name="GamePath" FontSize="15" FontWeight="Bold" TextWrapping="Wrap" Margin="0,5,0,0"/>
+        <TextBlock x:Name="ModsPath" Style="{StaticResource CardHint}" Margin="0,3,0,8"/>
+        <WrapPanel>
+         <Button x:Name="ExternalModsFolder" Content="External mods folder" Width="199" Height="41" Click="ChooseMods_Click" Margin="0,0,0,5"/>
+         <Button x:Name="ResetModsFolder" Content="Reset folder" Width="125" Height="41" Click="ResetModsFolder_Click" Margin="5,0,0,5"/>
+        </WrapPanel>
+        <TextBlock x:Name="ExternalModsHint" Text="No external build configured." Style="{StaticResource CardHint}" Margin="1,2,0,0"/>
+       </StackPanel>
+      </Border>
+
+      <!-- Diagnostics -->
+      <Border Style="{StaticResource SettingsCard}">
+       <StackPanel>
+        <DockPanel>
+         <Button DockPanel.Dock="Right" Content="Logs folder" Click="OpenLogs_Click" FontSize="13" MinHeight="34" Width="124" Padding="10,5" VerticalAlignment="Center"/>
+         <TextBlock Text="Diagnostics" Style="{StaticResource CardTitle}" VerticalAlignment="Center"/>
+        </DockPanel>
+        <TextBlock x:Name="DiagnosticsLast" Style="{StaticResource CardHint}" Text="No session yet in this launcher window." Margin="0,4,0,0"/>
+        <Expander Header="Session activity" Margin="0,8,0,0" FontSize="14">
+         <ListBox x:Name="SessionLog" Margin="0,6,0,0" Padding="5" MaxHeight="130" BorderThickness="0" Background="#FFF9E3" Foreground="{StaticResource Ink}"/>
+        </Expander>
+       </StackPanel>
+      </Border>
+     </StackPanel>
+    </Grid>
+   </ScrollViewer>
+
+   <TextBlock Grid.Row="3" x:Name="Status" AutomationProperties.LiveSetting="Polite"
+      FontWeight="Bold" FontSize="13" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" Margin="6,2,6,0"/>
+  </Grid>
+ </Grid>
+</Window>

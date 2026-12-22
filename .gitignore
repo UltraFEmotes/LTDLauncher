@@ -1,0 +1,32 @@
+# never commit the game, keys, saves, or anything built from them
+*.nsp
+*.nsz
+*.xci
+*.nca
+*.keys
+*.sav
+*.bntx
+*.zs
+*.elf
+*.nso
+*.ltdlmod
+native-test/build/
+native-test/profiles/
+native-test/save-backups/
+native-test/upstream/deps/
+native-test/upstream/build_location.txt
+mod-kit/
+ltdlmod-samples/
+# built files
+*.exe
+*.dll
+*.pdb
+*.obj
+*.log
+bin/
+obj/
+.build/
+__pycache__/
+launcher/local-data/
+launcher/local-theme/
+launcher/release/

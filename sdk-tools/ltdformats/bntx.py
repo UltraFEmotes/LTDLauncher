@@ -1,0 +1,208 @@
+"""BNTX texture containers (Tex/*.bntx.zs, and timg/__Combined.bntx inside the layout archives Layout/*.blarc.zs).
+
+Layout: header (BNTX, version, byte order, file alignment as log2 at 0x0E, relocation table offset 0x18, file size 0x1C),
+"NX  " block (texture count, pointer array of BRTI blocks, the BRTD data block), the BRTI texture infos (nn::gfx format,
+size, mip count, block height in the layout field, data size, channel mapping, pointer to the mip offsets), the BRTD block
+holding every texture's block-linear data, then the relocation table (_RLT), whose second section spans the data block.
+
+image() decodes mip 0 with the port's own decoders (ltdtex) and applies the texture's channel mapping, so the PNG looks
+like what the game samples. replace() encodes a new image in the texture's own format (texenc), generating the mip chain
+and inverting the channel mapping, so sizes and layout stay the game's. (Storing RGBA8 in place of the original format was
+tried first: the game's UI did not show it.) build() rebuilds the data block and the tables.
+"""
+import struct
+
+from . import ltdtex
+
+UNORM, SNORM, UINT, SINT, FLOAT, SRGB, UFLOAT = 1, 2, 3, 4, 5, 6, 0x0A
+_PLAIN = {0x02: {UNORM: 0x01, SNORM: 0x02, UINT: 0x03, SINT: 0x04},
+          0x09: {UNORM: 0x0D, SNORM: 0x0E, UINT: 0x0F, SINT: 0x10},
+          0x0B: {UNORM: 0x25, SNORM: 0x26, UINT: 0x27, SINT: 0x28, SRGB: 0x38},
+          0x0C: {UNORM: 0x9A, SRGB: 0x9C},
+          0x1A: {UNORM: 0x42, SRGB: 0x46}, 0x1B: {UNORM: 0x43, SRGB: 0x47}, 0x1C: {UNORM: 0x44, SRGB: 0x48},
+          0x1D: {UNORM: 0x49, SNORM: 0x4A}, 0x1E: {UNORM: 0x4B, SNORM: 0x4C}, 0x1F: {FLOAT: 0x4F, UFLOAT: 0x50},
+          0x20: {UNORM: 0x4D, SRGB: 0x4E}}
+GFX_NAMES = {0x02: "R8", 0x09: "RG8", 0x0B: "RGBA8", 0x0C: "BGRA8", 0x1A: "BC1", 0x1B: "BC2", 0x1C: "BC3", 0x1D: "BC4", 0x1E: "BC5",
+             0x1F: "BC6H", 0x20: "BC7"}
+_ASTC = ["4x4", "5x4", "5x5", "6x5", "6x6", "8x5", "8x6", "8x8", "10x5", "10x6", "10x8", "10x10", "12x10", "12x12"]
+KIND_NAMES = {UNORM: "UNORM", SNORM: "SNORM", UINT: "UINT", SINT: "SINT", FLOAT: "FLOAT", SRGB: "SRGB", UFLOAT: "UFLOAT"}
+
+
+def nvn_of(gfx):
+    t, k = gfx >> 8, gfx & 0xFF
+    if 0x2D <= t <= 0x3A:
+        base = {UNORM: 0x79, SRGB: 0x87}.get(k)
+        return None if base is None else base + (t - 0x2D)
+    return _PLAIN.get(t, {}).get(k)
+
+
+def gfx_name(gfx):
+    t, k = gfx >> 8, gfx & 0xFF
+    base = "ASTC_" + _ASTC[t - 0x2D] if 0x2D <= t <= 0x3A else GFX_NAMES.get(t, "type%02x" % t)
+    return "%s_%s" % (base, KIND_NAMES.get(k, "%02x" % k))
+
+
+# channel sources in the BRTI channel mapping (one byte per output channel R, G, B, A)
+ZERO, ONE, SRC_R, SRC_G, SRC_B, SRC_A = 0, 1, 2, 3, 4, 5
+
+
+class Texture:
+    def __init__(self, bntx, info_off):
+        d = bntx.data
+        self.info_off = info_off
+        self.mips = struct.unpack_from("<H", d, info_off + 0x16)[0]
+        self.gfx, _, self.width, self.height, self.depth, self.array, self.layout = struct.unpack_from("<IIiiiii", d, info_off + 0x1C)
+        self.size, self.align, self.mapping, self.dim = struct.unpack_from("<IIIB", d, info_off + 0x50)
+        name_off, _, self.ptrs_off = struct.unpack_from("<QQQ", d, info_off + 0x60)
+        n = struct.unpack_from("<H", d, name_off)[0]
+        self.name = d[name_off + 2:name_off + 2 + n].decode("utf-8")
+        self.mip_offsets = list(struct.unpack_from("<%dQ" % self.mips, d, self.ptrs_off))
+        self.blob = d[self.mip_offsets[0]:self.mip_offsets[0] + self.size]
+        self.replaced = False
+
+    @property
+    def nvn(self):
+        return nvn_of(self.gfx)
+
+    @property
+    def channels(self):
+        """Output channel -> source, e.g. (ONE, ONE, ONE, SRC_R) for a white icon whose alpha is the R channel."""
+        return tuple((self.mapping >> (8 * i)) & 0xFF for i in range(4))
+
+    def describe(self):
+        return "%-40s %4dx%-4d %-18s mips %2d%s" % (self.name, self.width, self.height, gfx_name(self.gfx), self.mips,
+                                                  "" if self.supported() else "  (not exportable: %s)" % self.why_not())
+
+    def why_not(self):
+        if self.nvn is None:
+            return "format %s" % gfx_name(self.gfx)
+        if self.depth != 1 or self.array != 1 or self.dim not in (1, 2):
+            return "not a plain 2D texture (depth %d, layers %d, dim %d)" % (self.depth, self.array, self.dim)
+        f = ltdtex.fmt(self.nvn)
+        if f.is_float or f.is_int:
+            return "float or integer texels"
+        return ""
+
+    def supported(self):
+        return not self.why_not()
+
+    def _layout(self):
+        L = ltdtex.layout(self.nvn, self.width, self.height, self.mips, self.layout & 7)
+        rel = [o - self.mip_offsets[0] for o in self.mip_offsets]
+        if [L.lvl_offset[i] for i in range(self.mips)] != rel:
+            raise ValueError("%s: mip layout differs from the port's rules" % self.name)
+        return L
+
+    def raw_rgba(self, level=0):
+        """Decoded stored channels (no mapping) of a level as RGBA8 bytes, with its size."""
+        L = self._layout()
+        lin = ltdtex.deswizzle(L, level, self.blob[L.lvl_offset[level]:L.lvl_offset[level] + L.lvl_size[level]])
+        w, h = L.lvl_w[level], L.lvl_h[level]
+        return ltdtex.to_rgba8(self.nvn, lin, w, h), w, h
+
+    def image(self):
+        """Mip 0 as a PIL RGBA image, as the game samples it (channel mapping applied)."""
+        from PIL import Image
+        raw, w, h = self.raw_rgba(0)
+        return Image.frombytes("RGBA", (w, h), apply_mapping(raw, self.channels))
+
+    def replace(self, img):
+        """Store img (PIL image, the texture's size) in the texture's own format, with a generated mip chain."""
+        from PIL import Image
+        from . import texenc
+        if img.size != (self.width, self.height):
+            raise ValueError("%s is %dx%d; the image is %dx%d" % (self.name, self.width, self.height, img.size[0], img.size[1]))
+        if not self.supported():
+            raise ValueError("%s cannot be replaced: %s" % (self.name, self.why_not()))
+        img = img.convert("RGBA")
+        L = self._layout()
+        out = bytearray(len(self.blob))
+        for level in range(self.mips):
+            w, h = L.lvl_w[level], L.lvl_h[level]
+            im = img if level == 0 else img.resize((w, h), Image.BOX)
+            linear = texenc.encode(self.nvn, unapply_mapping(im.tobytes(), self.channels), w, h)
+            if len(linear) != L.lvl_linear_size[level]:
+                raise ValueError("%s level %d: encoded %d bytes, the layout needs %d" % (self.name, level, len(linear), L.lvl_linear_size[level]))
+            sw = ltdtex.swizzle(L, level, linear)
+            out[L.lvl_offset[level]:L.lvl_offset[level] + len(sw)] = sw
+        self.blob = bytes(out)
+        self._new_rel = [L.lvl_offset[i] for i in range(self.mips)]
+        self.replaced = True
+
+def apply_mapping(raw, ch):
+    if ch == (SRC_R, SRC_G, SRC_B, SRC_A):
+        return raw
+    n = len(raw) // 4
+    planes = [raw[i::4] for i in range(4)]
+    const = {ZERO: b"\0" * n, ONE: b"\xff" * n}
+    out = bytearray(len(raw))
+    for i, s in enumerate(ch):
+        out[i::4] = const[s] if s in const else planes[s - SRC_R] if SRC_R <= s <= SRC_A else const[ZERO]
+    return bytes(out)
+
+
+def unapply_mapping(rgba, ch):
+    """The stored channels that make the game sample rgba through mapping ch: each stored channel from the first output that
+    reads it; a stored channel nothing reads keeps the image's own channel of that position, so the texture also looks right
+    to anything that samples it without the mapping."""
+    if ch == (SRC_R, SRC_G, SRC_B, SRC_A):
+        return rgba
+    planes = [rgba[i::4] for i in range(4)]
+    out = bytearray(len(rgba))
+    for s in range(4):
+        src = next((i for i, c in enumerate(ch) if c == SRC_R + s), None)
+        out[s::4] = planes[src if src is not None else s]
+    return bytes(out)
+
+
+class Bntx:
+    def __init__(self, data: bytes):
+        if data[:4] != b"BNTX":
+            raise ValueError("not a BNTX file")
+        self.data = data
+        self.file_align = 1 << data[0x0E]
+        self.rlt_off = struct.unpack_from("<I", data, 0x18)[0]
+        if data[0x20:0x24] != b"NX  ":
+            raise ValueError("BNTX without an NX block")
+        count, infos, self.brtd_off = struct.unpack_from("<IQQ", data, 0x24)
+        self.textures = [Texture(self, struct.unpack_from("<Q", data, infos + 8 * i)[0]) for i in range(count)]
+
+    @classmethod
+    def parse(cls, data):
+        return cls(data)
+
+    def get(self, name):
+        for t in self.textures:
+            if t.name == name:
+                return t
+        raise KeyError(name)
+
+    def build(self) -> bytes:
+        d = self.data
+        head = bytearray(d[:self.brtd_off + 0x10])
+        body = bytearray()
+        pos = self.brtd_off + 0x10
+        for t in sorted(self.textures, key=lambda t: t.mip_offsets[0]):
+            pad = -pos % max(t.align, 1)
+            body += b"\0" * pad
+            pos += pad
+            rel = t._new_rel if t.replaced else [o - t.mip_offsets[0] for o in t.mip_offsets]
+            struct.pack_into("<%dQ" % t.mips, head, t.ptrs_off, *[pos + r for r in rel])
+            struct.pack_into("<I", head, t.info_off + 0x1C, t.gfx)
+            struct.pack_into("<i", head, t.info_off + 0x34, t.layout)
+            struct.pack_into("<I", head, t.info_off + 0x50, t.size)
+            body += t.blob
+            pos += len(t.blob)
+        body += b"\0" * (-pos % self.file_align)
+        rlt_off = pos + (-pos % self.file_align)
+        rlt = bytearray(d[self.rlt_off:])
+        struct.pack_into("<I", rlt, 4, rlt_off)
+        nsec = struct.unpack_from("<I", rlt, 8)[0]
+        for s in range(nsec):                                   # the section that spans the data block
+            spos = struct.unpack_from("<I", rlt, 16 + 24 * s + 8)[0]
+            if spos == self.brtd_off:
+                struct.pack_into("<I", rlt, 16 + 24 * s + 12, rlt_off - self.brtd_off)
+        struct.pack_into("<I", head, self.brtd_off + 8, rlt_off - self.brtd_off)
+        struct.pack_into("<I", head, 0x18, rlt_off)
+        struct.pack_into("<I", head, 0x1C, rlt_off + len(rlt))
+        return bytes(head) + bytes(body) + bytes(rlt)

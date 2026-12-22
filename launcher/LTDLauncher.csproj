@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <DefaultItemExcludes>$(DefaultItemExcludes);release\**;local-data\**;local-theme\**</DefaultItemExcludes>
+    <AssemblyName>LTDLauncher</AssemblyName>
+    <Version>0.1.0</Version>
+    <!-- the builder's own folders stay out of the released files -->
+    <PathMap>$(MSBuildProjectDirectory)=/launcher</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="tests\**\*.cs" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,577 @@
+using System.Diagnostics;
+using LTDLauncher;
+
+if (args is ["--mod-fixture"])
+{
+    var target = Environment.GetEnvironmentVariable("TOMO_MODS")!;
+    File.WriteAllText(Environment.GetEnvironmentVariable("LTD_TEST_MARKER")!,
+        string.Join(",", Directory.GetDirectories(target).Select(Path.GetFileName).Order()));
+    return;
+}
+if (args is ["--test-child"])
+{
+    File.WriteAllText(Environment.GetEnvironmentVariable("LTD_TEST_MARKER")!, Environment.CurrentDirectory);
+    return;
+}
+var root = Path.Combine(AppContext.BaseDirectory, "smoke-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(root);
+var settings = Path.Combine(root, "config", "profile.json");
+var mods = Path.Combine(root, "mods");
+Directory.CreateDirectory(Path.Combine(mods, "hello-island", "romfs"));
+Directory.CreateDirectory(Path.Combine(mods, "code-example"));
+File.WriteAllText(Path.Combine(mods, "code-example", "plugin.dll"), "not executable, fixture only");
+
+void Require(bool condition, string label)
+{
+    if (!condition) throw new InvalidOperationException("FAIL: " + label);
+    Console.WriteLine("PASS: " + label);
+}
+
+var profile = new LaunchProfile(Environment.ProcessPath, mods);
+Require(LauncherCore.ReadProfile(settings) == new LaunchProfile(), "empty profile");
+LauncherCore.WriteProfile(settings, profile);
+Require(LauncherCore.ReadProfile(settings) == profile, "saved profile round trip");
+LauncherCore.WriteProfile(settings, profile with { ModsFolder = null });
+Require(LauncherCore.ReadProfile(settings) == (profile with { ModsFolder = null }), "atomic profile replacement");
+Require(LauncherCore.GetModsPath(new LaunchProfile(profile.Executable)) ==
+    Path.Combine(Path.GetDirectoryName(profile.Executable!)!, "mods"), "default mods path beside executable");
+Require(LauncherCore.GetModsPath(new LaunchProfile(Path.Combine(root, "Tomodachi Life.exe"))) ==
+    Path.Combine(root, "build", "mods"), "native release mods path");
+Require(!LauncherCore.CanLaunch(new LaunchProfile(Path.Combine(root, "missing.exe"))), "missing executable blocked");
+Require(!LauncherCore.CanLaunch(new LaunchProfile("relative.exe")), "relative executable blocked");
+Require(!LauncherCore.CanLaunch(new LaunchProfile(@"\\example.invalid\test.exe")), "UNC rejected without access");
+var cards = LauncherCore.ScanMods(mods);
+Require(cards.Count == 2 && cards[0] == new ModCard("code-example", "Code plugin") &&
+    cards[1] == new ModCard("hello-island", "Asset files"), "mod folders discovered read-only in sorted order");
+var launch = LauncherCore.BuildLaunch(profile);
+Require(!launch.UseShellExecute && launch.FileName == profile.Executable &&
+    launch.WorkingDirectory == Path.GetDirectoryName(profile.Executable!), "exact EXE and working directory");
+var marker = Path.Combine(root, "child.txt");
+launch.Environment["LTD_TEST_MARKER"] = marker;
+launch.ArgumentList.Add("--test-child");
+using var child = Process.Start(launch) ?? throw new InvalidOperationException("child not started");
+Require(child.WaitForExit(10000) && child.ExitCode == 0 &&
+    File.ReadAllText(marker).Equals(launch.WorkingDirectory, StringComparison.OrdinalIgnoreCase), "real fixture process launched successfully");
+
+var projectRoot = Path.Combine(root, "Project with spaces");
+var nativeRoot = Path.Combine(projectRoot, "native-test");
+var launcherBin = Path.Combine(projectRoot, "launcher", "bin", "Release");
+Directory.CreateDirectory(launcherBin);
+Directory.CreateDirectory(nativeRoot);
+var native = NativeProject.Discover(launcherBin);
+Require(native is not null && native.Root == nativeRoot, "find project from built launcher location");
+Require(native!.ReadyVersion() is null && native.Inspect().Detail.Contains("tools are missing"),
+    "native runtime readiness explains missing tools");
+foreach (var file in new[] { native.Interpreter, native.Script, native.GameExecutable,
+    Path.Combine(native.Work, "tomodachi_game.dll"), Path.Combine(native.Work, "SDL3.dll"),
+    Path.Combine(native.Build, "binaries", "1.0.0", "main.elf") })
+{
+    Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+    File.WriteAllText(file, "placeholder");
+}
+File.WriteAllText(Path.Combine(native.Build,"state.json"), "{\"game_version\":\"1.0.0\"}");
+Require(native.ReadyVersion() == "1.0.0", "native runtime readiness accepts exact fixture contract");
+var statePath = Path.Combine(native.Build,"state.json");
+File.WriteAllText(statePath, "{\"game_version\":\"1.0.9\"}");
+Require(native.Inspect() is { Version: null } unsupported && unsupported.Detail.Contains("not supported"),
+    "unsupported project version names its blocker instead of silently guessing");
+File.WriteAllText(statePath, "{bad json");
+Require(native.Inspect() is { Version: null } broken && broken.Detail.Contains("Could not read"),
+    "malformed project version record gives a readable blocker");
+File.WriteAllText(statePath, "{\"game_version\":\"1.0.0\"}");
+var nativeStart = native.BuildStartInfo();
+Require(nativeStart.FileName == native.Interpreter && !nativeStart.UseShellExecute &&
+    nativeStart.ArgumentList.SequenceEqual(new[] { native.Script, "--direct", "--build", native.Build,
+        "--userdata", native.Profile, "--seconds", "0", "--env", "SSBU_RENDERER=vk", "--env", "SSBU_PREPARE=0", "--env", "SSBU_SHOW=1", "--env", "SSBU_MENU=0" }),
+    "native wrapper uses exact argv and isolated profile with spaces");
+Require(nativeStart.Environment["TOMO_MODS"] == native.EmptyMods &&
+    native.EmptyMods.StartsWith(native.Root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase),
+    "native wrapper explicitly disables default game mod folder");
+
+var manager = new ProjectMods(projectRoot);
+Require(manager.ReadSelection().Length == 0, "new project has no saved mod choices");
+void Package(string dir, string id, string game, string kind, string entry)
+{
+    var path = Path.Combine(manager.Source, dir);
+    Directory.CreateDirectory(path);
+    File.WriteAllText(Path.Combine(path, "mod.json"),
+        System.Text.Json.JsonSerializer.Serialize(new {id, name = dir, version = "0.1.0", gameVersion = game, kind, entryPoint = entry}));
+    if (kind == "native") File.WriteAllText(Path.Combine(path, "plugin.dll"), "fake DLL for fixture only");
+    else
+    {
+        Directory.CreateDirectory(Path.Combine(path, "romfs", "npc"));
+        File.WriteAllText(Path.Combine(path, "romfs", "npc", "fixture.dat"), "fictional game file");
+    }
+}
+void Reject(Action action, string label)
+{
+    try { action(); }
+    catch (InvalidOperationException) { Require(true,label); return; }
+    throw new InvalidOperationException("FAIL: " + label);
+}
+Package("Code fixture","demo.code","1.0.0","native","plugin.dll");
+Package("Asset fixture","demo.assets","1.0.0","romfs","romfs");
+Package("Other version","demo.incompatible","1.0.4","native","plugin.dll");
+Package("Unsafe id","../bad","1.0.0","native","plugin.dll");
+Require(manager.Scan() is { Available.Count: 3, Rejected: 1 } catalog &&
+        catalog.Issues[0].Package == "Unsafe id", "unsafe manifest is identified without printing its local path");
+manager.WriteSelection(["demo.code","demo.assets"]);
+Require(manager.ReadSelection().SequenceEqual(new[] {"demo.assets","demo.code"}), "per-project mod choices persist");
+File.WriteAllText(manager.Selection, "{bad json");
+var recovery = manager.RestoreSelection();
+Require(recovery.Unreadable && recovery.Ids.Length == 0 && manager.Scan().Available.Count == 3,
+    "corrupt saved choices recover safely without hiding valid packages");
+manager.WriteSelection(["demo.code","demo.assets"]);
+string fixtureStage;
+string fixtureSave;
+using (var stage = manager.Stage(["demo.code","demo.assets"],"1.0.0"))
+{
+    fixtureStage = stage.Mods;
+    fixtureSave = stage.Save;
+    Require(!Directory.Exists(stage.Save), "staging before consent does not create a modded save directory");
+    Directory.CreateDirectory(stage.Save); // the native wrapper does this after confirmation
+    Require(Directory.GetDirectories(stage.Mods).Length == 2 &&
+        File.Exists(Path.Combine(stage.Mods,"demo.code","plugin.dll")) &&
+        File.Exists(Path.Combine(stage.Mods,"demo.assets","romfs","npc","fixture.dat")) &&
+        !File.Exists(Path.Combine(stage.Mods,"demo.code","mod.json")), "only selected runtime payload staged");
+    var modLaunch = native.BuildStartInfo(stage.Mods,stage.Save);
+    Require(modLaunch.Environment["TOMO_MODS"] == stage.Mods &&
+        modLaunch.ArgumentList[5] == stage.Save && stage.Save != native.Profile, "modded launch args use isolated set and a separate save");
+    Require(manager.SaveFolder("1.0.0", stage.Packages.Reverse()) == stage.Save, "the UI finds the same modded save as staging, in any order");
+    {
+        var profiles = new Profiles(native);
+        Require(profiles.Names().Count == 0 && native.Profile == profiles.Legacy, "with no profiles the pre-profile island folder is used");
+        var legacySave = Path.Combine(profiles.Legacy, "save");
+        Directory.CreateDirectory(legacySave);
+        foreach (var f in new[] { "Map.sav", "Mii.sav", "Player.sav" }) File.WriteAllText(Path.Combine(legacySave, f), "old " + f);
+        profiles.EnsureOne();
+        Require(profiles.Names().SequenceEqual(new[] { "Island" }) && native.Profile == profiles.PathOf("Island")
+            && File.ReadAllText(Path.Combine(native.Profile, "save", "Mii.sav")) == "old Mii.sav" && File.Exists(Path.Combine(legacySave, "Mii.sav")),
+            "first start: the old island becomes the profile Island (a copy; the old folder stays)");
+        var import = Path.Combine(root, "import-fixture", "save");
+        Directory.CreateDirectory(Path.Combine(import, "Ugc"));
+        foreach (var f in new[] { "Map.sav", "Mii.sav", "Player.sav", Path.Combine("Ugc", "UgcFood000.canvas.zs") }) File.WriteAllText(Path.Combine(import, f), f);
+        Require(Profiles.FindSave(Path.Combine(root, "launcher")) is null, "a folder without the three save files is not a save");
+        profiles.Import("SecondIsland", Path.Combine(root, "import-fixture"));
+        Require(File.ReadAllText(Path.Combine(profiles.PathOf("SecondIsland"), "save", "Ugc", "UgcFood000.canvas.zs")) == Path.Combine("Ugc", "UgcFood000.canvas.zs")
+            && native.Profile == profiles.PathOf("Island"), "importing copies the whole save (Ugc too) into a new profile, without switching by itself");
+        profiles.SetActive("secondisland");
+        Require(native.Profile == profiles.PathOf("SecondIsland") && native.BuildStartInfo().ArgumentList[5] == profiles.PathOf("SecondIsland"),
+            "the chosen profile is the save every visit uses");
+        bool refused(Action a) { try { a(); return false; } catch (InvalidOperationException) { return true; } }
+        Require(refused(() => profiles.Create("SECONDISLAND")) && refused(() => profiles.Create("../x")) && refused(() => profiles.Create("a.")) && refused(() => profiles.Import("Other", Path.Combine(root, "launcher"))),
+            "duplicate or unsafe profile names and folders without a save are refused");
+        profiles.Create("Fresh");
+        Require(Directory.Exists(Path.Combine(profiles.PathOf("Fresh"), "save")) && !Profiles.HasIsland(profiles.PathOf("Fresh")), "a new profile is empty: the game starts a new island");
+        string? last = null;
+        for (int i = 0; i < 7; i++)
+        {
+            var b = Path.Combine(profiles.PathOf("SecondIsland"), "save-backups", $"before-mods-2026010{i}-000000");
+            Directory.CreateDirectory(b);
+        }
+        last = profiles.BackupBeforeMods(profiles.PathOf("SecondIsland"));
+        var kept = Directory.GetDirectories(Path.Combine(profiles.PathOf("SecondIsland"), "save-backups"), "before-mods-*");
+        Require(last is not null && File.ReadAllText(Path.Combine(last, "Mii.sav")) == "Mii.sav" && kept.Length == 5 && kept.Contains(last),
+            "a visit with mods backs the profile up first and keeps the last 5 backups");
+        Require(profiles.BackupBeforeMods(profiles.PathOf("Fresh")) is null, "an empty profile has nothing to back up");
+    }
+    // Exercise the real process hop with the same environment, using our own fixture only.
+    modLaunch.FileName = Environment.ProcessPath!;
+    modLaunch.WorkingDirectory = root;
+    modLaunch.ArgumentList.Clear();
+    modLaunch.ArgumentList.Add("--mod-fixture");
+    var report = Path.Combine(root,"mod-fixture.txt");
+    modLaunch.Environment["LTD_TEST_MARKER"] = report;
+    using var fixture = Process.Start(modLaunch) ?? throw new InvalidOperationException("No fixture process");
+    Require(fixture.WaitForExit(10000) && fixture.ExitCode == 0 && File.ReadAllText(report) == "demo.assets,demo.code",
+        "actual child process sees only selected TOMO_MODS folders");
+}
+Require(!Directory.Exists(fixtureStage) && Directory.Exists(fixtureSave), "session payload released without deleting save");
+using (var next = manager.Stage(["demo.assets","demo.code"],"1.0.0"))
+    Require(next.Save == fixtureSave, "same ordered mod set reuses only its isolated save");
+Reject(() => manager.Stage(["demo.incompatible"],"1.0.0"),"wrong game version cannot stage");
+Reject(() => manager.Stage(["../bad"],"1.0.0"),"traversal choice cannot stage");
+Package("Clashing asset","demo.clash","1.0.0","romfs","romfs");
+Reject(() => manager.Stage(["demo.assets","demo.clash"],"1.0.0"),"overlapping ROMFS files cannot stage silently");
+
+Require(LauncherCore.UsesProject(new LaunchProfile()) &&
+        !LauncherCore.UsesProject(new LaunchProfile(Environment.ProcessPath)),
+    "existing single-executable profiles retain their old default behavior");
+var selectedProject = new LaunchProfile(Environment.ProcessPath, SelectedBuild: "project");
+LauncherCore.WriteProfile(settings, selectedProject);
+Require(LauncherCore.ReadProfile(settings) == selectedProject && LauncherCore.UsesProject(selectedProject),
+    "explicit project selection persists without discarding the external build");
+Require(!LauncherCore.UsesProject(selectedProject with { SelectedBuild = "external" }),
+    "external selection is explicit and reversible");
+
+Package("Empty source","demo.empty","1.0.0","romfs","romfs");
+File.Delete(Path.Combine(manager.Source,"Empty source","romfs","npc","fixture.dat"));
+Reject(() => manager.Stage(["demo.empty"],"1.0.0"),"empty ROMFS package cannot create a misleading modded launch");
+Package("Empty native","demo.emptycode","1.0.0","native","plugin.dll");
+File.WriteAllBytes(Path.Combine(manager.Source,"Empty native","plugin.dll"),[]);
+Require(manager.Scan().Issues.Any(x => x.Package=="Empty native" && x.Issue.Contains("empty")),
+    "zero-length native plug-in diagnosed at discovery");
+
+var hookFolder = NativeBridgeGate.PackageDirectory(projectRoot);
+Directory.CreateDirectory(hookFolder);
+var hookManifest = Path.Combine(hookFolder,"mod.json");
+var hookDll = Path.Combine(hookFolder,"plugin.dll");
+File.WriteAllText(hookManifest,"""{"id":"LTDSDKMenuFocus","name":"LTDSDK Menu Focus Observer","version":"0.1.0","gameVersion":"1.0.0","kind":"native","entryPoint":"plugin.dll"}""");
+File.WriteAllText(hookDll,"no executable hook bytes, synthetic QA only");
+string Sha(string p) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(p))).ToLowerInvariant();
+var fixtureHead = "b7ba15075e7303f79b2f941f09d30003f49aa80c";
+var git = Path.Combine(native.Upstream,".git");
+Directory.CreateDirectory(git);
+File.WriteAllText(Path.Combine(git,"HEAD"), fixtureHead);
+var trustFolder = Path.Combine(projectRoot,"sdk-native");
+Directory.CreateDirectory(trustFolder);
+var trustPath = Path.Combine(trustFolder,"local-trust.json");
+var gameDll = Path.Combine(native.Work,"tomodachi_game.dll");
+const string GK = "LTDSDK_PREFLIGHT_GAME_SHA256";
+const string RK = "LTDSDK_PREFLIGHT_RUNTIME_SHA256";
+var pin = new NativeBridgeGate.ReviewPin(Sha(hookManifest),Sha(hookDll),Sha(gameDll),
+    Sha(native.GameExecutable),fixtureHead,"1.0.0");
+void Trust(string rev) => File.WriteAllText(trustPath,System.Text.Json.JsonSerializer.Serialize(new {
+    schema=1,version="1.0.0",runtime_commit=rev,game_sha256=pin.GameHash,runtime_sha256=pin.RuntimeHash }));
+Trust(fixtureHead);
+Dictionary<string,string?> Inherited() => new() { ["ltDsdk_preflight_game_sha256"]="stale", [RK]="stale", ["UNRELATED"]="keep" };
+var stripped = Inherited();
+NativeBridgeGate.RemoveInherited(stripped);
+Require(stripped.Count == 1 && stripped["UNRELATED"] == "keep", "preflight keys are stripped case-insensitively, without removing unrelated vars");
+Environment.SetEnvironmentVariable(GK,"fixture-inherited");
+Environment.SetEnvironmentVariable(RK,"fixture-inherited");
+try
+{
+    var stockBridge = native.BuildStartInfo();
+    var externalBridge = LauncherCore.BuildLaunch(profile);
+    Require(!stockBridge.Environment.ContainsKey(GK) && !stockBridge.Environment.ContainsKey(RK) &&
+            !externalBridge.Environment.ContainsKey(GK) && !externalBridge.Environment.ContainsKey(RK),
+        "stock and external child builders strip inherited preflight keys");
+}
+finally
+{
+    Environment.SetEnvironmentVariable(GK,null);
+    Environment.SetEnvironmentVariable(RK,null);
+}
+using (var unrelated = manager.Stage(["demo.code"],"1.0.0"))
+{
+    var unrelatedEnv=Inherited();
+    NativeBridgeGate.ApplyPinned(native,unrelated,unrelatedEnv,pin);
+    Require(unrelatedEnv.Count==1 && unrelatedEnv.ContainsKey("UNRELATED"),"unreviewed native mod receives no preflight values");
+}
+using (var one = manager.Stage(["LTDSDKMenuFocus"],"1.0.0"))
+{
+    Require(one.NativeTitles.SequenceEqual(new[]{"LTDSDK Menu Focus Observer"}),
+        "reviewed menu hook is a native mod requiring explicit consent");
+    var env = Inherited();
+    NativeBridgeGate.ApplyPinned(native,one,env,pin);
+    Require(env.Count==3 && env[GK]==pin.GameHash && env[RK]==pin.RuntimeHash,
+        "only the exact synthetic reviewed package gets the two verified digest values");
+    File.WriteAllText(gameDll,"modified fixture DLL");
+    Reject(() => NativeBridgeGate.ApplyPinned(native,one,env,pin),"changed compiled game DLL blocks the hook");
+    Require(!env.ContainsKey(GK) && !env.ContainsKey(RK),"gate failure leaves no stale preflight values");
+    File.WriteAllText(gameDll,"placeholder");
+    Trust(new string('0',40));
+    Reject(() => NativeBridgeGate.ApplyPinned(native,one,env,pin),"wrong local trust revision blocks the hook");
+    Trust(fixtureHead);
+    File.WriteAllText(Path.Combine(git,"HEAD"),"ref: refs/heads/other");
+    Reject(() => NativeBridgeGate.ApplyPinned(native,one,env,pin),"unknown source revision blocks the hook");
+    File.WriteAllText(Path.Combine(git,"HEAD"),fixtureHead);
+    File.AppendAllText(Path.Combine(one.Mods,"LTDSDKMenuFocus","plugin.dll"),"modified after staging");
+    Reject(() => NativeBridgeGate.ApplyPinned(native,one,env,pin),"tampered staged hook DLL cannot run");
+}
+using (var multiple = manager.Stage(["LTDSDKMenuFocus","demo.code"],"1.0.0"))
+    Reject(() => NativeBridgeGate.ApplyPinned(native,multiple,Inherited(),pin),"preflight is never shared with another native plugin");
+
+using(var staged = manager.Stage(["LTDSDKMenuFocus"],"1.0.0"))
+using(var alternateStage = manager.Stage(["LTDSDKMenuFocus"],"1.0.0"))
+{
+    Dictionary<string,string?> EnvFor(ModStage s) => new() {["TOMO_MODS"]=s.Mods};
+    var no = new NativeConsentAttempt(native,staged);
+    Require(!no.RecordDialog(NativeConsentClick.No,false,false), "explicit No cannot authorize native launch");
+    Reject(() => no.AuthorizeFixture(native,staged,EnvFor(staged),pin), "spawn guard blocks No");
+    var closed = new NativeConsentAttempt(native,staged);
+    Require(!closed.RecordDialog(NativeConsentClick.None,false,null), "closed or missing dialog cannot authorize native launch");
+    Reject(() => closed.AuthorizeFixture(native,staged,EnvFor(staged),pin), "spawn guard blocks closed dialog");
+    var offscreen = new NativeConsentAttempt(native,staged);
+    Require(!offscreen.RecordDialog(NativeConsentClick.Yes,false,null), "hidden affirmative callback cannot authorize native launch");
+    Reject(() => offscreen.AuthorizeFixture(native,staged,EnvFor(staged),pin), "spawn guard blocks unverified affirmative callback");
+    var approved = new NativeConsentAttempt(native,staged);
+    Require(approved.RecordDialog(NativeConsentClick.Yes,true,true), "fresh active Yes and true modal result authorize the original attempt");
+    Reject(() => approved.AuthorizeFixture(native,alternateStage,EnvFor(alternateStage),pin), "approval cannot be reused for a different staged payload");
+    var badEnvironment = EnvFor(alternateStage);
+    Reject(() => approved.AuthorizeFixture(native,staged,badEnvironment,pin), "different runtime mod folder cannot use the approval");
+    var verifiedEnv = EnvFor(staged);
+    approved.AuthorizeFixture(native,staged,verifiedEnv,pin);
+    Require(verifiedEnv[GK]==pin.GameHash && verifiedEnv[RK]==pin.RuntimeHash,
+        "exact fresh approval plus matching synthetic preflight reaches the spawn boundary");
+    Reject(() => approved.AuthorizeFixture(native,staged,EnvFor(staged),pin), "single-use approval cannot dispatch twice");
+    var journal = Directory.GetFiles(Path.Combine(manager.Data,"native-consent"),"*.json")
+        .Select(File.ReadAllText).ToArray();
+    Require(journal.Length==4 && journal.Any(s=>s.Contains("\"decision\":\"explicit-no\"")) &&
+        journal.Any(s=>s.Contains("\"decision\":\"not-confirmed\"")) &&
+        journal.Any(s=>s.Contains("\"decision\":\"explicit-yes\"") && s.Contains("\"dispatchAuthorized\":true") &&
+            s.Contains("\"preflight\":\"matched\"")) &&
+        journal.All(s=>!s.Contains("LTDSDKMenuFocus") && !s.Contains("fixture.dll")),
+        "local approval records capture denied and allowed attempts without package names or paths");
+}
+
+var framingFolder = NativeBridgeGate.PackageDirectory(projectRoot, NativeBridgeGate.FramingId);
+Directory.CreateDirectory(framingFolder);
+var framingManifest = Path.Combine(framingFolder,"mod.json");
+var framingDll = Path.Combine(framingFolder,"plugin.dll");
+File.WriteAllText(framingManifest,"""{"id":"LTDSDKMenuFramingDemo","name":"LTDSDK Early Menu Layout Framing Demo","version":"0.1.0","gameVersion":"1.0.0","kind":"native","entryPoint":"plugin.dll"}""");
+File.WriteAllText(framingDll,"synthetic framing module; not executable");
+var framingPin = pin with {ManifestHash=Sha(framingManifest),PackageHash=Sha(framingDll)};
+var flag = NativeBridgeGate.FramingKey;
+Environment.SetEnvironmentVariable(flag,"1");
+try
+{
+    Require(!native.BuildStartInfo().Environment.ContainsKey(flag) &&
+        !LauncherCore.BuildLaunch(profile).Environment.ContainsKey(flag),
+        "stock and external builders strip inherited framing opt-in");
+}
+finally { Environment.SetEnvironmentVariable(flag,null); }
+using (var focus = manager.Stage(["LTDSDKMenuFocus"],"1.0.0"))
+{
+    var env = Inherited();
+    env[flag.ToLowerInvariant()] = "1";
+    NativeBridgeGate.ApplyPinned(native,focus,env,pin);
+    Require(!env.Keys.Any(k=>k.Equals(flag,StringComparison.OrdinalIgnoreCase)),"focus never receives framing opt-in");
+}
+Reject(() => manager.Stage([NativeBridgeGate.FramingId],"1.0.4"),"framing is not selectable for an incompatible game version");
+foreach (var other in new[]{"LTDSDKMenuFocus","demo.code","demo.assets"})
+using (var combo = manager.Stage([NativeBridgeGate.FramingId,other],"1.0.0"))
+{
+    var env = Inherited();
+    env[flag] = "1";
+    Reject(() => NativeBridgeGate.ApplyPinned(native,combo,env,framingPin),"framing combo blocked: "+other);
+    Require(env.Count==1 && env.ContainsKey("UNRELATED"),"blocked combo gets neither preflight nor opt-in");
+}
+using (var framing = manager.Stage([NativeBridgeGate.FramingId],"1.0.0"))
+{
+    Dictionary<string,string?> Env() => new() {["TOMO_MODS"]=framing.Mods,[flag]="inherited"};
+    var denied = new NativeConsentAttempt(native,framing);
+    denied.RecordDialog(NativeConsentClick.No,false,false);
+    var refused = Env();
+    Reject(() => denied.AuthorizeFixture(native,framing,refused,framingPin),"No blocks framing before dispatch");
+    Require(!refused.ContainsKey(flag) && !refused.ContainsKey(GK),"denied framing gets no opt-in");
+    var approved = new NativeConsentAttempt(native,framing);
+    approved.RecordDialog(NativeConsentClick.Yes,true,true);
+    var exact = Env();
+    approved.AuthorizeFixture(native,framing,exact,framingPin);
+    Require(exact[flag]=="1" && exact[GK]==pin.GameHash && exact[RK]==pin.RuntimeHash,
+        "fresh Yes plus exact synthetic framing preflight is the only route to opt-in");
+    var tampered = new NativeConsentAttempt(native,framing);
+    tampered.RecordDialog(NativeConsentClick.Yes,true,true);
+    File.AppendAllText(framingManifest," ");
+    var bad = Env();
+    Reject(() => tampered.AuthorizeFixture(native,framing,bad,framingPin),"changed framing manifest blocks dispatch after fresh Yes");
+    Require(!bad.ContainsKey(flag) && !bad.ContainsKey(GK),"tampered framing gets no opt-in");
+}
+
+// ---------------------------------------------------------------- v0.6.0: game settings, session report, fixed host
+{
+    var ini = Path.Combine(root, "cfg", "graphics.ini");
+    Directory.CreateDirectory(Path.GetDirectoryName(ini)!);
+    File.WriteAllText(ini, "; comment kept\r\nwindow = windowed\r\n\r\n; vsync = auto | clock\r\nvsync = auto\r\n");
+    var gs = new GameSettings(ini);
+    Require(gs.Get("window") == "windowed" && gs.Get("vsync") == "auto" && gs.Get("menu") is null, "graphics.ini values read, commented lines ignored");
+    gs.Set("vsync", "clock"); gs.Set("menu", "off"); gs.SetSize("1920x1080");
+    var text = File.ReadAllText(ini);
+    Require(text.Contains("; comment kept") && text.Contains("; vsync = auto | clock") && text.Contains("vsync = clock") && text.Contains("menu = off")
+        && text.Contains("width = 1920") && text.Contains("height = 1080") && !text.Contains("vsync = auto\r\n"),
+        "graphics.ini edited in place: comments kept, values replaced, new keys appended");
+    Require(new GameSettings(ini).GetSize() == "1920x1080", "window size round trip");
+    bool threw = false;
+    try { gs.Set("evil", "a\nb"); } catch (ArgumentException) { threw = true; }
+    Require(threw && !File.ReadAllText(ini).Contains("evil"), "a value with a line break is refused and nothing is written");
+    Require(GameSettings.All.Select(d => d.Key).Distinct().Count() == GameSettings.All.Count
+        && GameSettings.All.All(d => d.Kind != "choice" || d.Choices.Any(c => c.Value == d.Default)),
+        "every setting has its own key and a default among its choices");
+    foreach (var key in new[] { "window", "resolution_scale", "widescreen", "frame_rate", "vsync", "renderer", "volume", "language", "fast_forward", "mouse", "fast_menus" })
+        Require(GameSettings.All.Any(d => d.Key == key), "the game's F1 setting is in the launcher: " + key);
+
+    var logs = Path.Combine(root, "logs");
+    Directory.CreateDirectory(logs);
+    var t0 = DateTime.Now.AddMinutes(-3);
+    var clean = Path.Combine(logs, "game_clean.log");
+    File.WriteAllLines(clean, new[] { "display: 5000 frames presented", "window closed by the user after 5000 frames", "nvn_vk: shutdown clean: done" });
+    var r = SessionReport.Analyze(clean, 0, t0, DateTime.Now, null);
+    Require(r.Outcome == SessionOutcome.Clean && r.Details.Any(d => d.Contains("frames shown")), "a clean session is reported as closed normally");
+    var froze = Path.Combine(logs, "game_froze.log");
+    File.WriteAllLines(froze, new[] { "nvn_vk_watchdog: ======== NO FRAME PRESENTED FOR 1.0 s ========", "nvn_vk_watchdog: ======== NO FRAME PRESENTED FOR 80.3 s ========", "window closed by the user after 100 frames" });
+    Require(SessionReport.Analyze(froze, 0, t0, DateTime.Now, null).Outcome == SessionOutcome.Froze, "a stall that never recovered is reported as a freeze");
+    var stall = Path.Combine(logs, "game_stall.log");
+    File.WriteAllLines(stall, new[] { "nvn_vk_watchdog: ======== NO FRAME PRESENTED FOR 5.0 s ========", "nvn_vk_watchdog: frames reach the window again (the stall lasted between 5.0 and 6.2 s)", "window closed by the user after 100 frames" });
+    Require(SessionReport.Analyze(stall, 0, t0, DateTime.Now, null).Outcome == SessionOutcome.Stalls, "a long stall the game recovered from is not called a freeze");
+    var rescue = Path.Combine(logs, "game_rescue.log");
+    File.WriteAllLines(rescue, new[] { "ltd_vk: pipeline rescue: 0 pipelines sent to the workers from a draw, 0 not ready in time (0 of them finished later), 1 not compiled (this driver's list), 27 draws left out", "window closed by the user after 10 frames" });
+    Require(SessionReport.Analyze(rescue, 0, t0, DateTime.Now, null).Details.Any(d => d.StartsWith("AMD fix: 1 known-stuck")), "the AMD fix's work is named in the report");
+    var work = Path.Combine(root, "work");
+    Directory.CreateDirectory(work);
+    File.WriteAllText(Path.Combine(work, "tomodachi_play_crash.txt"), "=== 2026-12-18 06:36:16  HOST EXCEPTION 0xc0000005 at X\r\n");
+    var crashed = SessionReport.Analyze(clean, 4, t0, DateTime.Now, work);
+    Require(crashed.Outcome == SessionOutcome.Crashed && crashed.Details[0].Contains("HOST EXCEPTION"), "a crash report written during the session is reported as a crash");
+    Require(SessionReport.FindLog(logs, t0) is not null && SessionReport.FindLog(logs, DateTime.Now.AddMinutes(5)) is null, "the session's own log is found by its time");
+}
+{
+    var fixes = new FixesHost(native);
+    Require(!fixes.Available, "no fixed host: the AMD fixes are offered only where it is built");
+    Directory.CreateDirectory(Path.GetDirectoryName(fixes.Source)!);
+    File.WriteAllBytes(fixes.Source, new byte[1_100_000]);      // a placeholder of the fixed host (never started)
+    var stockBefore = File.ReadAllText(native.GameExecutable);
+    fixes.Deploy();
+    Require(File.Exists(fixes.Deployed) && File.ReadAllText(native.GameExecutable) == stockBefore && fixes.Deployed != native.GameExecutable,
+        "deploying the fixed host adds tomodachi_fixes.exe beside the stock exe and never touches it");
+    if (fixes.Available)
+    {
+        var (fx, log) = fixes.BuildStartInfo();
+        Require(fx.Environment["LTD_VK_PIPE_RESCUE"] == "1" && fx.Environment["LTD_VK_BC3_SUBST"] == "1" && fx.Environment["SSBU_RENDERER"] == "vk"
+            && fx.Environment["TOMO_MODS"] == native.EmptyMods && fx.WorkingDirectory == native.Work && fx.Arguments.Contains(FixesHost.ExeName)
+            && log.StartsWith(Path.Combine(native.Build, "logs")), "fixed-host start: fixes on, same work folder and stock mods folder, its own log (nothing launched)");
+        Require(!fx.Environment.ContainsKey("LTD_QA_REPLAY_TAIL") && !fx.Environment.ContainsKey("SSBU_SEQ"), "the fixed-host start carries no test input");
+        Require(fx.Environment["SSBU_MENU"] == "0", "the fixed-host start turns the in-game F1 page and its start-up card off");
+        NativeProject.AllowInGameMenu(fx);
+        Require(fx.Environment["SSBU_MENU"] == "1", "the one-off remap start allows the F1 page on the fixed host");
+        Require(fx.Arguments.Contains("\"" + fixes.Deployed + "\"") && fx.Arguments.StartsWith("/d /s /c \"\""), "the fixed-host command line quotes a project path with spaces for cmd.exe");
+    }
+    else Console.WriteLine("SKIP: the fixed host is not built on this PC");
+    var stock = native.BuildStartInfo();
+    var remap = native.BuildStartInfo();
+    NativeProject.AllowInGameMenu(remap);
+    Require(remap.ArgumentList.Contains("SSBU_MENU=1") && !remap.ArgumentList.Contains("SSBU_MENU=0") && stock.ArgumentList.Contains("SSBU_MENU=0"),
+        "normal starts turn the F1 page off; the one-off remap start turns it on");
+    Require(!stock.Environment.ContainsKey("LTD_VK_PIPE_RESCUE") && !stock.Environment.ContainsKey("LTD_VK_BC3_SUBST"), "a normal start never carries the fixes");
+}
+{
+    // v0.6.1: resource size tables of several mods are merged (largest entry wins) instead of refusing the shared path.
+    byte[] Table(params (uint Crc, uint Size)[] entries)
+    {
+        var ms = new MemoryStream(); var w = new BinaryWriter(ms);
+        w.Write(System.Text.Encoding.ASCII.GetBytes("RESTBL")); w.Write(1u); w.Write(160u); w.Write((uint)entries.Length); w.Write(1u);
+        foreach (var (c, s) in entries.OrderBy(e => e.Crc)) { w.Write(c); w.Write(s); }
+        var name = new byte[160]; System.Text.Encoding.UTF8.GetBytes("Collide/Name.bin").CopyTo(name, 0); w.Write(name); w.Write(entries.Length == 3 ? 900u : 500u);
+        w.Flush(); return SizeTable.WriteRawZstd(ms.ToArray());
+    }
+    void TablePackage(string id, string file, byte[] table)
+    {
+        Package(id, id, "1.0.0", "romfs", "romfs");
+        var romfs = Path.Combine(manager.Source, id, "romfs");
+        File.Move(Path.Combine(romfs, "npc", "fixture.dat"), Path.Combine(romfs, "npc", file));
+        var t = Path.Combine(romfs, SizeTable.RomfsPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(t)!);
+        File.WriteAllBytes(t, table);
+    }
+    TablePackage("demo.tableA", "a.dat", Table((1, 100), (2, 700), (3, 50)));
+    TablePackage("demo.tableB", "b.dat", Table((1, 300), (2, 200)));
+    Require(SizeTable.ReadRawZstd(SizeTable.WriteRawZstd(new byte[300_000])).Length == 300_000 && SizeTable.ReadRawZstd(SizeTable.WriteRawZstd([])).Length == 0,
+        "uncompressed zstd frames round-trip, over several blocks and empty");
+    using (var both = manager.Stage(["demo.tableA", "demo.tableB"], "1.0.0"))
+    {
+        var a = SizeTable.ReadRawZstd(File.ReadAllBytes(Path.Combine(both.Mods, "demo.tableA", "romfs", SizeTable.RomfsPath)));
+        var b = File.ReadAllBytes(Path.Combine(both.Mods, "demo.tableB", "romfs", SizeTable.RomfsPath));
+        uint U(int at) => BitConverter.ToUInt32(a, at);
+        Require(U(14) == 3 && U(22) == 1 && U(26) == 300 && U(30) == 2 && U(34) == 700 && U(38) == 3 && U(42) == 50 && U(46 + 160) == 900
+            && SizeTable.ReadRawZstd(b).SequenceEqual(a), "two mods' size tables merge: every entry takes the largest size, both copies identical");
+        Require(File.Exists(Path.Combine(both.Mods, "demo.tableA", "romfs", "npc", "a.dat")) && File.Exists(Path.Combine(both.Mods, "demo.tableB", "romfs", "npc", "b.dat")),
+            "mods sharing only the size table still stage all their own files");
+    }
+    using (var one = manager.Stage(["demo.tableB"], "1.0.0"))
+        Require(File.ReadAllBytes(Path.Combine(one.Mods, "demo.tableB", "romfs", SizeTable.RomfsPath)).SequenceEqual(Table((1, 300), (2, 200))),
+            "a single mod's size table is staged unchanged");
+    var compressed = Table((1, 1));
+    compressed[9] = (byte)(compressed[9] | 4);                    // block type 2: compressed
+    File.WriteAllBytes(Path.Combine(manager.Source, "demo.tableB", "romfs", SizeTable.RomfsPath), compressed);
+    Reject(() => manager.Stage(["demo.tableA", "demo.tableB"], "1.0.0"), "a compressed size table that would need merging is refused with a hint");
+    Reject(() => manager.Stage(["demo.tableA", "demo.clash", "demo.assets"], "1.0.0"), "other overlapping files are still refused");
+    var fixtures = Environment.GetEnvironmentVariable("LTD_TABLE_FIXTURES");
+    if (!string.IsNullOrEmpty(fixtures))
+    {
+        var parts = fixtures.Split('|');
+        File.WriteAllBytes(parts[^1], SizeTable.Merge(parts[..^1].Select(File.ReadAllBytes).ToArray()));
+        Console.WriteLine("PASS: merged " + (parts.Length - 1) + " real size tables into " + parts[^1]);
+    }
+    foreach (var id in new[] { "demo.tableA", "demo.tableB" }) Directory.Delete(Path.Combine(manager.Source, id), true);
+}
+{   // v0.9: mods declare unlocks; profiles refuse mods on request, list backups and restore them
+    var dir = Path.Combine(manager.Source, "demo.unlocks");
+    Directory.CreateDirectory(Path.Combine(dir, "romfs"));
+    File.WriteAllText(Path.Combine(dir, "romfs", "u.dat"), "fixture");
+    string M(string unlocks) => "{\"id\":\"demo.unlocks\",\"name\":\"Unlocks fixture\",\"version\":\"0.1.0\",\"gameVersion\":\"1.0.0\",\"kind\":\"romfs\",\"entryPoint\":\"romfs\"" + unlocks + "}";
+    File.WriteAllText(Path.Combine(dir, "mod.json"), M(",\"unlocks\":[{\"key\":\"ObjMine\",\"like\":\"ObjDrinkingFountain\"}]"));
+    var mine = manager.Scan().Available.Single(m => m.Manifest.Id == "demo.unlocks");
+    Require(mine.Manifest.Unlocks is [{ Key: "ObjMine", Like: "ObjDrinkingFountain" }] && ProjectMods.UnlocksOf([mine]).Count == 1, "a mod's unlocks are read from mod.json");
+    File.WriteAllText(Path.Combine(dir, "mod.json"), M(",\"unlocks\":[{\"key\":\"../x\",\"like\":\"ObjA\"}]"));
+    Require(manager.Scan().Issues.Any(i => i.Issue.Contains("unlocks")), "an unsafe unlock key rejects the package");
+    var other = mine with { Manifest = mine.Manifest with { Id = "demo.other", Name = "Other" } };
+    Reject(() => ProjectMods.UnlocksOf([mine, other]), "two mods adding the same key are refused");
+    Directory.Delete(dir, true);
+
+    var profiles = new Profiles(native);
+    var p = profiles.PathOf("SecondIsland");
+    Require(!Profiles.NoMods(p), "profiles allow mods by default");
+    Profiles.SetNoMods(p, true);
+    Require(Profiles.NoMods(p), "a profile can refuse mods");
+    Profiles.SetNoMods(p, false);
+    File.WriteAllText(Path.Combine(p, "save", "Mii.sav"), "edited");
+    var whole = Profiles.Backups(p).First(b => b.WholeSave);
+    Directory.CreateDirectory(Path.Combine(p, "save-backups"));
+    File.WriteAllText(Path.Combine(p, "save-backups", "Player.sav.20260101-000000"), "player backup");
+    Require(Profiles.Backups(p).Any(b => !b.WholeSave && b.Label.StartsWith("Player.sav")), "single-file SDK backups are listed");
+    var kept = profiles.Restore(p, whole);
+    Require(File.ReadAllText(Path.Combine(p, "save", "Mii.sav")) == File.ReadAllText(Path.Combine(whole.Path, "Mii.sav"))
+            && File.ReadAllText(Path.Combine(kept, "Mii.sav")) == "edited", "restoring a whole-save backup keeps the current save first");
+    profiles.Restore(p, Profiles.Backups(p).First(b => !b.WholeSave));
+    Require(File.ReadAllText(Path.Combine(p, "save", "Player.sav")) == "player backup", "restoring a single-file backup puts that file back");
+}
+Console.WriteLine("profiles and unlocks: all checks above passed");
+{   // v0.11: .ltdlmod files are read without unpacking; code is flagged; other formats are refused
+    string Make(string name, string manifest, string recipe, params string[] extra)
+    {
+        var f = Path.Combine(Path.GetTempPath(), "ltdl-test-" + name + ".ltdlmod");
+        if (File.Exists(f)) File.Delete(f);
+        using var z = System.IO.Compression.ZipFile.Open(f, System.IO.Compression.ZipArchiveMode.Create);
+        void Put(string n, string text) { using var w = new StreamWriter(z.CreateEntry(n).Open()); w.Write(text); }
+        Put("mod.json", manifest);
+        Put("recipe.json", recipe);
+        foreach (var e in extra) Put(e, "x");
+        return f;
+    }
+    const string Ok = "{\"id\":\"t.data\",\"name\":\"Data fixture\",\"version\":\"0.1.0\",\"gameVersion\":\"1.0.0\",\"author\":\"me\",\"ltdlmod\":1}";
+    var data = ModFileInstall.Read(Make("data", Ok, "{\"steps\":[{\"do\":\"data build\",\"dir\":\"data\"}]}", "data/x.rows.json"));
+    Require(data.Id == "t.data" && data.Author == "me" && !data.HasCode && data.Steps.SequenceEqual(["data build"]), "a data .ltdlmod is read and has no code");
+    var code = ModFileInstall.Read(Make("code", Ok, "{\"steps\":[{\"do\":\"code build\"}]}", "code/src/m.c"));
+    Require(code.HasCode && ModFileInstall.Describe(code).Contains("CONTAINS CODE"), "a .ltdlmod with code is flagged before install");
+    Reject(() => ModFileInstall.Read(Make("old", Ok.Replace("\"ltdlmod\":1", "\"ltdlmod\":9"), "{\"steps\":[]}")), "an unknown .ltdlmod format is refused");
+    Reject(() => ModFileInstall.Read(Make("nomanifest", "{}", "{}")), "a file without the ltdlmod marker is refused");
+}
+Console.WriteLine(".ltdlmod files: all checks above passed");
+{   // v0.12: the first-run setup: the installer's progress lines and the checks before it starts
+    var g = new SetupProgress();
+    Require(!g.Apply("plain text") && g.Fraction == 0, "an ordinary line is left for the log");
+    g.Apply("##ssbu {\"ev\":\"plan\",\"steps\":[{\"id\":\"dump\",\"title\":\"Prepare\",\"est_s\":100},{\"id\":\"compile\",\"title\":\"Compile the game\",\"est_s\":300}]}");
+    g.Apply("##ssbu {\"ev\":\"step\",\"id\":\"dump\",\"state\":\"done\",\"secs\":9,\"msg\":\"\"}");
+    g.Apply("##ssbu {\"ev\":\"step\",\"id\":\"compile\",\"state\":\"start\",\"secs\":0,\"msg\":\"\"}");
+    Require(g.Current == "Compile the game" && Math.Abs(g.Fraction - 0.25) < 0.001, "steps count by their expected time");
+    g.Apply("##ssbu {\"ev\":\"progress\",\"id\":\"compile\",\"done\":50,\"total\":100}");
+    g.Apply("##ssbu {\"ev\":\"progress\",\"id\":\"compile\",\"done\":10,\"total\":100}");
+    Require(Math.Abs(g.Fraction - 0.625) < 0.001, "progress never goes backwards");
+    g.Apply("##ssbu {\"ev\":\"step\",\"id\":\"compile\",\"state\":\"done\"}");
+    Require(g.Fraction < 1 && g.Finished is null, "not complete until the installer says so");
+    Require(g.Apply("##ssbu {broken") && g.Finished is null, "a damaged progress line is ignored");
+    g.Apply("##ssbu {\"ev\":\"error\",\"msg\":\"disk full\",\"hint\":\"free some space\"}");
+    Require(g.Finished == false && g.Error == "disk full" && g.Hint == "free some space", "an installer error reaches the screen");
+    var d = Directory.CreateTempSubdirectory("ltd-setup-").FullName;
+    string F(string n, string text) { var f = Path.Combine(d, n); File.WriteAllText(f, text); return f; }
+    string nsp = F("game.nsp", "x"), keys = F("prod.keys", "x");
+    Require(GameSetup.Check(nsp, keys) is null, "a game file and a keys file are accepted");
+    Require(GameSetup.Check(F("game.zip", "x"), keys) is not null && GameSetup.Check(nsp, null) is not null && GameSetup.Check(nsp, F("empty.keys", "")) is not null, "wrong or missing files are refused before anything starts");
+    Directory.CreateDirectory(Path.Combine(d, "native-test")); Directory.CreateDirectory(Path.Combine(d, "launcher"));
+    var fresh = NativeProject.Discover(Path.Combine(d, "launcher"))!;
+    var begin = new GameSetup(fresh).BuildStart(nsp, keys);
+    Require(!new GameSetup(fresh).Available && fresh.Inspect().Version is null, "a folder without the setup files does not offer it");
+    Require(begin.ArgumentList.Contains(keys) && begin.ArgumentList.Contains(fresh.Build) && !begin.ArgumentList.Contains("--update"), "the installer gets the keys' path, this build folder and no update");
+    Directory.Delete(d, true);
+}
+Console.WriteLine("first-run setup: all checks above passed");

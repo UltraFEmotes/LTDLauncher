@@ -1,0 +1,35 @@
+; The C library functions ltdmod.h declares, from ucrtbase.dll (the Universal CRT that ships with Windows 10 and 11).
+LIBRARY ucrtbase.dll
+EXPORTS
+    malloc
+    calloc
+    realloc
+    free
+    memcpy
+    memmove
+    memset
+    memcmp
+    strlen
+    strcmp
+    strncmp
+    strchr
+    strstr
+    atoi
+    atof
+    strtol
+    strtoull
+    fopen
+    fread
+    fwrite
+    fgets
+    fclose
+    sqrtf
+    sinf
+    cosf
+    floorf
+    fabsf
+    sqrt
+    sin
+    cos
+    floor
+    fabs

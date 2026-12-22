@@ -1,0 +1,7 @@
+; The Windows functions ltdmod.h declares (add a name here and a declaration in your code to use another one).
+LIBRARY kernel32.dll
+EXPORTS
+    Sleep
+    GetTickCount
+    GetModuleFileNameA
+    GetModuleHandleExA

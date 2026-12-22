@@ -1,0 +1,16 @@
+build/
+build-linux/
+build-android/
+# made from the game binary: never committed
+tools/lifter/difftest_gen.c
+tools/lifter/difftest_*.json
+tools/lifter/eh_main_tables.json
+__pycache__/
+# made by the installer / the release script
+deps/
+dist/
+build_release/
+build_location.txt
+
+# graphify knowledge-graph output (local tool)
+graphify-out/

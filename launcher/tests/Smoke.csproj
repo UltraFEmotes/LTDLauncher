@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><DefineConstants>$(DefineConstants);SDK_FIXTURE</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup><Compile Remove="UiProbe\**\*.cs" /><Compile Include="..\LauncherCore.cs" Link="LauncherCore.cs" /><Compile Include="..\NativeProject.cs" Link="NativeProject.cs" /><Compile Include="..\ProjectMods.cs" Link="ProjectMods.cs" /><Compile Include="..\NativeBridgeGate.cs" Link="NativeBridgeGate.cs" /><Compile Include="..\NativeConsentAttempt.cs" Link="NativeConsentAttempt.cs" /><Compile Include="..\GameSettings.cs" Link="GameSettings.cs" /><Compile Include="..\SessionReport.cs" Link="SessionReport.cs" /><Compile Include="..\FixesHost.cs" Link="FixesHost.cs" /><Compile Include="..\SizeTable.cs" Link="SizeTable.cs" /><Compile Include="..\Profiles.cs" Link="Profiles.cs" /><Compile Include="..\MiiManager.cs" Link="MiiManager.cs" /><Compile Include="..\ModFileInstall.cs" Link="ModFileInstall.cs" /><Compile Include="..\GameSetup.cs" Link="GameSetup.cs" /></ItemGroup>
+</Project>
