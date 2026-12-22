@@ -1,0 +1,11 @@
+$schema: https://api.gitbook.com/gitbook-docs.yaml
+site:
+  title: LTDLauncher Docs
+  structure:
+    - type: space
+      key: ltdsdk
+      title: LTDSDK
+      path: ltdsdk
+      default: true
+      content:
+        directory: ./docs
