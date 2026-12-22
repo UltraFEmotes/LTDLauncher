@@ -13,7 +13,7 @@ An unofficial launcher and modding kit for the PC port of *Tomodachi Life: Livin
 - **Profiles:** separate islands, with a save backup before every visit with mods.
 - **Settings, controls and Miis** in one place.
 - **Renderer fixes** for Vulkan: missing Mii portraits, leftover menu layers, and walls flashing black.
-- **LTDSDK:** make text, texture, sound, building, minigame and code mods. See [the docs](docs/README.md).
+- **LTDSDK:** make text, texture, sound, building, minigame and code mods. See [the docs](https://ltdlauncher.gitbook.io/ltdlauncher-docs).
 
 ## What you need
 
