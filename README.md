@@ -1,3 +1,5 @@
+<img src="assets/logo.png" alt="LTDLauncher logo" width="180">
+
 # LTDLauncher
 
 An unofficial launcher and modding kit for the PC port of *Tomodachi Life: Living the Dream*.

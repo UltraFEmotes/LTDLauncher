@@ -8,6 +8,7 @@
     <DefaultItemExcludes>$(DefaultItemExcludes);release\**;local-data\**;local-theme\**</DefaultItemExcludes>
     <AssemblyName>LTDLauncher</AssemblyName>
     <Version>0.1.0</Version>
+    <ApplicationIcon>ltdlauncher.ico</ApplicationIcon>
     <!-- the builder's own folders stay out of the released files -->
     <PathMap>$(MSBuildProjectDirectory)=/launcher</PathMap>
   </PropertyGroup>
