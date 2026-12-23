@@ -33,12 +33,23 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdarg.h>
+#ifndef _WIN32                 /* Linux (plugin.so): the C library's own headers */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <time.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+#ifdef _WIN32
 #define LTD_EXPORT __declspec(dllexport)
+#else
+#define LTD_EXPORT __attribute__((visibility("default")))
+#endif
 
 typedef union {
     uint8_t b[16];
@@ -99,6 +110,7 @@ static inline float ltd_argf(LtdCtx *c, int n) { return c->v[n].f[0]; }
 static inline void ltd_retf(LtdCtx *c, float v) { c->v[0].d[0] = 0; c->v[0].d[1] = 0; c->v[0].f[0] = v; }
 
 /* ---- a few C library and Windows functions (code build links ucrtbase.dll and kernel32.dll; sdk-tools\codemod\lib) ---- */
+#ifdef _WIN32
 void *malloc(size_t n);
 void *calloc(size_t n, size_t size);
 void *realloc(void *p, size_t n);
@@ -126,16 +138,57 @@ char *fgets(char *s, int n, FILE *f);
 int fclose(FILE *f);
 __declspec(dllimport) void __stdcall Sleep(unsigned long ms);
 __declspec(dllimport) unsigned long __stdcall GetTickCount(void);
+__declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char *name, char *out, unsigned long size);
+#else
+static inline void Sleep(unsigned long ms) { struct timespec t = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L}; nanosleep(&t, 0); }
+static inline unsigned long GetTickCount(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (unsigned long)(uint32_t)((uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u); }
+#endif
 
 /* Read a small text file of your mod's folder (e.g. settings) into buf; returns its length, or -1. */
 static inline int ltd_read_mod_file(const LtdApi *api, const char *name, char *buf, int size) {
     char path[600];
+#ifdef _WIN32
     api->format(path, sizeof path, "%s\\%s", api->mod_dir, name);
+#else
+    api->format(path, sizeof path, "%s/%s", api->mod_dir, name);
+    for (char *p = path; *p; p++) if (*p == '\\') *p = '/';
+#endif
     FILE *f = fopen(path, "rb");
     if (!f || size < 1) return -1;
     int n = (int)fread(buf, 1, (size_t)size - 1, f);
     fclose(f);
     buf[n < 0 ? 0 : n] = 0;
+    return n;
+}
+
+/* Files your mod keeps for each island (its choices for these Miis, ...): they are in the island's own folder, so they are in its
+ * backups too. Name them after your mod. Both return the number of bytes, or -1. */
+static inline FILE *ltd_open_island_file(const LtdApi *api, const char *name, const char *mode) {
+    char path[600];
+#ifdef _WIN32
+    char island[520];
+    unsigned long n = GetEnvironmentVariableA("SSBU_USERDATA", island, sizeof island);
+    if (!n || n >= sizeof island) return 0;
+#else
+    const char *island = getenv("SSBU_USERDATA");
+    if (!island) return 0;
+#endif
+    api->format(path, sizeof path, "%s/%s", island, name);
+    return fopen(path, mode);
+}
+static inline int ltd_read_island_file(const LtdApi *api, const char *name, char *buf, int size) {
+    FILE *f = size > 0 ? ltd_open_island_file(api, name, "rb") : 0;
+    if (!f) return -1;
+    int n = (int)fread(buf, 1, (size_t)size - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    return n;
+}
+static inline int ltd_write_island_file(const LtdApi *api, const char *name, const char *text, int size) {
+    FILE *f = ltd_open_island_file(api, name, "wb");
+    if (!f) return -1;
+    int n = (int)fwrite(text, 1, (size_t)size, f);
+    fclose(f);
     return n;
 }
 

@@ -72,13 +72,17 @@ public partial class MainWindow : Window
     public MainWindow(bool previewOnly, LaunchProfile? fixtureProfile)
     {
         this.previewOnly = previewOnly;
+        look = previewOnly ? new() : FirstLook();
+        LookTheme.Apply(look, Application.Current.Resources);     // (before the window reads its first brush)
         InitializeComponent();
         {   // v0.11.1: the title bar shows this build's own version (it said v0.7.0 since 0.7.0: written by hand)
             var v = typeof(MainWindow).Assembly.GetName().Version;
             VersionLabel.Text = v is null ? "Unofficial" : $"Unofficial / v{v.Major}.{v.Minor}.{v.Build}";
         }
+        BuildLookUi();
         LoadLocalTheme();
         ApplyGameFont();
+        ShowLook(look);
         if (!previewOnly) LoadGameCursor();
         try { profile = fixtureProfile ?? LauncherCore.ReadProfile(profilePath); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
@@ -103,7 +107,7 @@ public partial class MainWindow : Window
             DragOver += ModFiles_DragOver;
             Drop += ModFiles_Drop;
         }
-        Closed += (_, _) => readinessWatch?.Stop();
+        Closed += (_, _) => { readinessWatch?.Stop(); SaveLook(); };
     }
 
     private void ObserveRuntime()
@@ -116,6 +120,7 @@ public partial class MainWindow : Window
     // ---------------------------------------------------------------- v0.7: Miis
     public sealed record MiiRow(int Slot, string Name, string Detail, string Initial, bool WritesOn, string WriteHint)
     {
+        public Visibility CopyVisibility => WritesOn ? Visibility.Visible : Visibility.Collapsed;
         /// <summary>The Mii editor (v0.10) is parked until it is finished: its button shows only with LTD_MII_EDITOR=1.</summary>
         public Visibility EditVisibility => MiiEditorWindow.Enabled ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -131,15 +136,13 @@ public partial class MainWindow : Window
         MiiSaveChoice.ItemsSource = saves;
         MiiSaveChoice.SelectedItem = saves.FirstOrDefault(s => s.Profile == previous) ?? saves.FirstOrDefault();
         if (saves.Count == 0) { MiiList.ItemsSource = null; MiiStatus.Text = "No island save yet: play once to make one."; }
-        MiiImportButton.IsEnabled = MiiManager.WritesEnabled;
-        MiiImportButton.ToolTip = MiiManager.WritesEnabled ? null : "Coming soon: an imported Mii is not yet proven safe to load.";
-        ToolTipService.SetShowOnDisabled(MiiImportButton, true);
+        MiiImportButton.IsEnabled = saves.Count > 0;
     }
 
     private void MiiSave_Changed(object sender, SelectionChangedEventArgs e) => RefreshMiis();
     private void MiiRefresh_Click(object sender, RoutedEventArgs e) => RefreshMiis();
 
-    private async void RefreshMiis()
+    private async void RefreshMiis(string? done = null)
     {
         var m = Miis;
         if (m is null || MiiSaveChoice.SelectedItem is not MiiSave save) return;
@@ -150,7 +153,7 @@ public partial class MainWindow : Window
             string hint = MiiManager.WritesEnabled ? "" : "Coming soon: a copied Mii is not yet proven safe to load.";
             MiiList.ItemsSource = miis.Select(x => new MiiRow(x.Slot, x.Name.Length > 0 ? x.Name : "(no name)", $"Slot {x.Slot + 1} of 70",
                 (x.Name.Length > 0 ? x.Name[..1] : "?").ToUpperInvariant(), MiiManager.WritesEnabled, hint)).ToArray();
-            MiiStatus.Text = miis.Count == 0 ? "No Miis on this island yet." : $"{miis.Count} Mii(s) on this island, {70 - miis.Count} free.";
+            MiiStatus.Text = done ?? (miis.Count == 0 ? "No Miis on this island yet." : $"{miis.Count} Mii(s) on this island, {70 - miis.Count} free.");
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or JsonException or System.ComponentModel.Win32Exception)
         { MiiStatus.Text = "Could not read the Miis: " + ex.Message; MiiList.ItemsSource = null; }
@@ -159,20 +162,10 @@ public partial class MainWindow : Window
     private void MiiExport_Click(object sender, RoutedEventArgs e)
     {
         if (Miis is not { } m || sender is not FrameworkElement { Tag: MiiRow row } || MiiSaveChoice.SelectedItem is not MiiSave save) return;
-        var dialog = new Microsoft.Win32.SaveFileDialog { Title = "Export a Mii", FileName = Safe(row.Name) + ".ltdmii", Filter = "LTDSDK Mii (*.ltdmii)|*.ltdmii" };
+        var dialog = new Microsoft.Win32.SaveFileDialog { Title = "Export a Mii", FileName = Safe(row.Name) + ".ltdmii", Filter = "LTDLauncher Mii (*.ltdmii)|*.ltdmii|ShareMii file (*.ltd)|*.ltd" };
         if (dialog.ShowDialog(this) != true) return;
         try { m.Export(save.Profile, row.Slot, dialog.FileName); MiiStatus.Text = $"Exported {row.Name} to {dialog.FileName}"; }
         catch (InvalidOperationException ex) { MiiStatus.Text = "Export failed: " + ex.Message; }
-    }
-
-    private void MiiImport_Click(object sender, RoutedEventArgs e)
-    {
-        if (Miis is not { } m || MiiSaveChoice.SelectedItem is not MiiSave save || !MiiManager.WritesEnabled) return;
-        if (project?.AlreadyRunning() == true) { MiiStatus.Text = "Close the game first."; return; }
-        var dialog = new Microsoft.Win32.OpenFileDialog { Title = "Import a Mii", Filter = "LTDSDK Mii (*.ltdmii)|*.ltdmii" };
-        if (dialog.ShowDialog(this) != true) return;
-        try { MiiStatus.Text = m.Import(save.Profile, dialog.FileName).Split('\n').Last(); RefreshMiis(); }
-        catch (InvalidOperationException ex) { MiiStatus.Text = "Import failed: " + ex.Message; }
     }
 
     private void MiiDuplicate_Click(object sender, RoutedEventArgs e)
@@ -225,6 +218,7 @@ public partial class MainWindow : Window
         Frame.Margin = max ? new Thickness(7) : new Thickness(0);      // a frameless maximised window reaches past the screen edge
         MaxButton.Content = max ? "\uE923" : "\uE922";
         MaxButton.ToolTip = max ? "Restore" : "Maximise";
+        WatchBackdrop();
     }
 
     private static string? ThemeFolder()
@@ -237,7 +231,8 @@ public partial class MainWindow : Window
     {
         var theme = ThemeFolder();
         var font = theme is null ? null : GameFont.Load(theme);
-        if (font is not null) Application.Current.Resources["MenuFont"] = font;
+        gameFont = font;
+        if (theme is not null) Backdrop.UsePattern(theme);
     }
 
     private void LoadGameCursor()
@@ -247,15 +242,17 @@ public partial class MainWindow : Window
         var theme = Path.Combine(native.ProjectRoot, "launcher", "local-theme");
         System.Threading.Tasks.Task.Run(() =>
         {
-            if (GameFont.Load(theme) is null && GameFont.Extract(native, theme))
-                Dispatcher.BeginInvoke(ApplyGameFont);
+            bool font = GameFont.Load(theme) is null && GameFont.Extract(native, theme);
+            bool pattern = !File.Exists(Path.Combine(theme, MenuPattern.FileName)) && MenuPattern.Extract(native, theme);
+            if (font || pattern) Dispatcher.BeginInvoke(() => { ApplyGameFont(); ShowLook(look); });
+            if (!File.Exists(Path.Combine(theme, MenuPattern.LogoName)) && MenuPattern.ExtractLogo(native, theme)) Dispatcher.BeginInvoke(LoadLocalTheme);
             if (!GameCursor.Extract(native, theme)) return;
             Dispatcher.BeginInvoke(() =>
             {
                 var cursor = GameCursor.Load(theme);
                 if (cursor is null) return;
-                Application.Current.Resources["PointerCursor"] = cursor;
-                Application.Current.Resources["HandCursor"] = cursor;
+                gamePointer = cursor;
+                ShowLook(look);
             });
         });
     }
@@ -266,10 +263,8 @@ public partial class MainWindow : Window
         if (native is null) return;
         var theme = Path.Combine(native.ProjectRoot, "launcher", "local-theme");
         if (!Directory.Exists(theme) || (File.GetAttributes(theme) & FileAttributes.ReparsePoint) != 0) return;
-        var logo = ReadThemeImage(Path.Combine(theme, "title-logo.png"), 3_000_000);
+        var logo = ReadThemeImage(Path.Combine(theme, MenuPattern.LogoName), 3_000_000);
         var scene = ReadThemeImage(Path.Combine(theme, "island.jpg"), 8_000_000);
-        var paper = ReadThemeImage(Path.Combine(theme, "gold-pattern.jpg"), 8_000_000);
-        if (paper is not null) { Wallpaper.Source = paper; Wallpaper.Visibility = Visibility.Visible; }
         if (logo is not null)
         {
             GameLogo.Source = logo;
@@ -323,6 +318,7 @@ public partial class MainWindow : Window
         var hasProject = projectSelected && project is not null;
         bool externalReady = LauncherCore.CanLaunch(profile);
         bool busy = runningGame is not null;
+        WatchBackdrop();
         projectUi = hasProject;
         ChooseExe.IsEnabled = !busy;
         UseProject.IsEnabled = version is not null && !projectSelected && !busy;
@@ -344,10 +340,8 @@ public partial class MainWindow : Window
         Visit.IsEnabled = ready && !busy && !lastOccupied;
         Visit.Content = busy || lastOccupied ? "Island open..." : "Visit Island";      // v0.11.1: greyed until the game is closed
         if (NeedsSetup) Visit.IsEnabled = true;        // v0.12: no finished build yet: the button starts the setup
-        var paper = (Brush)FindResource("Cream");
-        var active = new SolidColorBrush(Color.FromRgb(255,238,158));
-        ProjectVersionCard.Background = projectSelected ? active : paper;
-        ExternalVersionCard.Background = projectSelected ? paper : active;
+        ProjectVersionCard.SetResourceReference(Border.BackgroundProperty, projectSelected ? "Picked" : "Cream");
+        ExternalVersionCard.SetResourceReference(Border.BackgroundProperty, projectSelected ? "Cream" : "Picked");
         string externalName = profile.Executable is null ? "No executable chosen" : Path.GetFileName(profile.Executable);
         string nativeDetail = version is null
             ? "Not ready. The project runtime is missing or incomplete."
@@ -369,15 +363,15 @@ public partial class MainWindow : Window
             if (hasProject)
             {
                 var manager = new ProjectMods(project!.ProjectRoot);
-                // Only choices made in this launcher window are carried over on a refresh.
+                // The ticks of this window; after a start of the launcher, the ones it was closed with (project-mods.json).
                 var picked = selectionRoot == project.Root && selectionVersion == version
                     ? ActiveMods().Select(c => c.Mod.Manifest.Id).ToArray()
-                    : Array.Empty<string>();
+                    : RememberedMods(manager);
                 var catalog = manager.Scan();
                 projectCards = catalog.Available.Select(m => new ProjectCard(m,
                     m.Manifest.GameVersion == version,
                     m.Manifest.GameVersion == version && picked.Contains(m.Manifest.Id, StringComparer.OrdinalIgnoreCase),
-                    UpdateModSummary)).ToList();
+                    ModToggled)).ToList();
                 selectionRoot = project.Root;
                 selectionVersion = version;
                 Cards.ItemsSource = projectCards;
@@ -387,6 +381,7 @@ public partial class MainWindow : Window
                 IssueText.Text = string.Join(Environment.NewLine,
                     catalog.Issues.Take(16).Select(issue => issue.Package + ": " + issue.Issue));
                 if (catalog.Rejected > 0) ModStatus.Text += $" Skipped {catalog.Rejected} package folder(s).";
+                if (savedModsUnreadable) ModStatus.Text += " Your saved mod choices could not be read.";
                 if (picked.Length > projectCards.Count(c => c.Selected))
                     ModStatus.Text += " A previously selected package is missing or incompatible.";
             }
@@ -425,7 +420,10 @@ public partial class MainWindow : Window
     private void RunSetup()
     {
         if (new SetupWindow(this, project!).ShowDialog() == true)
+        {
             Save(profile with { AmdFixes = Fixes?.Available == true }, "The game is ready. Press Visit Island.");      // (the renderer with the fixes, when it came along)
+            LoadGameCursor();                                 // the game's logo, background, font and pointer can be read now
+        }
         Refresh();
     }
 
@@ -476,6 +474,9 @@ public partial class MainWindow : Window
     private void BuildSettingsUi()
     {
         settingsBuilt = true;
+        var lookJump = new Button { Content = "Look", FontSize = 13, MinHeight = 34, Padding = new Thickness(8, 4, 8, 4), Margin = new Thickness(3, 0, 3, 6) };
+        lookJump.Click += (_, _) => LookHost.BringIntoView();
+        SettingsJump.Children.Add(lookJump);
         foreach (var section in GameSettings.Sections)
         {
             var rows = new StackPanel();
@@ -663,6 +664,20 @@ public partial class MainWindow : Window
         Save(profile with { AmdFixes = on }, on ? "AMD fixes on: the next visit starts the fixed renderer." : "AMD fixes off: the next visit starts the normal renderer.");
     }
 
+    /// <summary>v0.2.0: what the game cannot start without, told before the start instead of at the end of its log.</summary>
+    private bool GameFilesReady(NativeProject native)
+    {
+        var trouble = native.Inspect().Version is null ? GameFiles.Trouble.None : GameFiles.Check(native);     // (not built yet: PrepareLaunch says so)
+        if (trouble == GameFiles.Trouble.None) return true;
+        var text = GameFiles.Describe(trouble);
+        SetStatus(text);
+        if (trouble != GameFiles.Trouble.Runtime) MessageBox.Show(this, text, "The game cannot start yet", MessageBoxButton.OK, MessageBoxImage.Warning);
+        else if (MessageBox.Show(this, text + "\n\nIt is free. Download it from Microsoft now? Install it, then press Visit Island again.", "The game cannot start yet",
+                     MessageBoxButton.YesNo, MessageBoxImage.Information, MessageBoxResult.Yes) == MessageBoxResult.Yes)
+            Process.Start(new ProcessStartInfo(GameFiles.RuntimeDownload) { UseShellExecute = true })?.Dispose();
+        return false;
+    }
+
     private void ShowReport(SessionReport report)
     {
         lastReport = report;
@@ -681,6 +696,24 @@ public partial class MainWindow : Window
 
     private ProjectCard[] ActiveMods() => projectCards.Where(c => c.Compatible && c.Selected).ToArray();
 
+    private bool savedModsUnreadable;
+    private string[] RememberedMods(ProjectMods manager)
+    {
+        var (ids, unreadable) = manager.RestoreSelection();
+        savedModsUnreadable = unreadable;
+        return ids;
+    }
+
+    /// <summary>A mod was switched on or off: kept for the next start of the launcher.</summary>
+    private void ModToggled()
+    {
+        UpdateModSummary();
+        if (previewOnly || project is null) return;
+        try { new ProjectMods(project.ProjectRoot).WriteSelection(ActiveMods().Select(c => c.Mod.Manifest.Id)); savedModsUnreadable = false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
+        { SetStatus("Your mod choices could not be saved: " + e.Message); }
+    }
+
     private void UpdateModSummary()
     {
         if (!projectUi || ModsPath is null || ModPickSummary is null) return;
@@ -692,7 +725,7 @@ public partial class MainWindow : Window
             : $"Mods are off. You play on your profile {name}.";
         Visit.Content = NeedsSetup ? "Set Up the Game" : enabled ? "Visit Island with Mods" : "Visit Island";
         ModeBadge.Text = enabled ? $"{count} {noun} on - Profile {name}" : $"Mods off - Profile {name}";
-        ModPickSummary.Text = enabled ? $"{count} {noun} enabled this session" : "No mods enabled";
+        ModPickSummary.Text = enabled ? $"{count} {noun} enabled" : "No mods enabled";
         ClearMods.IsEnabled = enabled && runningGame is null;
     }
 
@@ -732,7 +765,7 @@ public partial class MainWindow : Window
         var profiles = new Profiles(project);
         if (profiles.Active is not { } name) { NewProfile_Click(sender, e); return; }
         ProfileDialog.Show(this, profiles, name, runningGame is not null || project.AlreadyRunning(),
-            () => NewProfile_Click(sender, e), () => ImportProfile_Click(sender, e));
+            () => NewProfile_Click(sender, e), () => SaveImportNew_Click(sender, e));
         LoadMiiSaves();
     }
 
@@ -741,19 +774,6 @@ public partial class MainWindow : Window
         if (project is null) return;
         if (NamePrompt.Ask(this, "New profile", "A name for the new profile. The game starts a new island in it.", "") is not { } name) return;
         AddProfile(p => p.Create(name), name);
-    }
-
-    private void ImportProfile_Click(object sender, RoutedEventArgs e)
-    {
-        if (project is null) return;
-        var pick = new Microsoft.Win32.OpenFolderDialog { Title = "Choose the save folder (it holds Map.sav, Mii.sav and Player.sav)" };
-        if (pick.ShowDialog(this) != true) return;
-        if (Profiles.FindSave(pick.FolderName) is null)
-        { SetStatus("That folder has no Map.sav, Mii.sav and Player.sav (directly or in a \"save\" folder inside it)."); return; }
-        var suggestion = Path.GetFileName(Path.TrimEndingDirectorySeparator(pick.FolderName));
-        if (string.Equals(suggestion, "save", StringComparison.OrdinalIgnoreCase)) suggestion = "";
-        if (NamePrompt.Ask(this, "Import save", "A name for the profile. It gets a copy of the save; the folder you picked stays as it is.", suggestion) is not { } name) return;
-        AddProfile(p => p.Import(name, pick.FolderName), name);
     }
 
     private void AddProfile(Func<Profiles, string> make, string name)
@@ -775,7 +795,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void ClearSessionMods()
+    private void UntickMods()
     {
         foreach (var card in projectCards) card.Selected = false;
         UpdateModSummary();
@@ -783,7 +803,7 @@ public partial class MainWindow : Window
 
     private void ClearMods_Click(object sender, RoutedEventArgs e)
     {
-        if (projectUi && runningGame is null) ClearSessionMods();
+        if (projectUi && runningGame is null) UntickMods();
     }
 
     private void Nav_Click(object sender, RoutedEventArgs e)
@@ -796,18 +816,20 @@ public partial class MainWindow : Window
         var items = new (string Id, System.Windows.Controls.Button Tab, System.Windows.Controls.ScrollViewer View)[]
         {
             ("play", TabPlay, HomeView), ("versions", TabVersions, VersionsView),
-            ("mods", TabMods, ModsView), ("miis", TabMiis, MiisView), ("settings", TabSettings, SettingsView)
+            ("mods", TabMods, ModsView), ("miis", TabMiis, MiisView), ("saves", TabSaves, SavesView), ("settings", TabSettings, SettingsView)
         };
         foreach (var (id, tab, view) in items)
         {
             bool active = id == page;
             view.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
-            tab.Background = (Brush)FindResource(active ? "Gold" : "Cream");
+            tab.SetResourceReference(BackgroundProperty, active ? "Gold" : "Cream");
+            tab.SetResourceReference(ForegroundProperty, active ? "GoldInk" : "Ink");
             tab.Tag = active ? "wave" : null;
             System.Windows.Automation.AutomationProperties.SetItemStatus(tab, active ? "Selected" : "");
             if (active)
             {
                 if (id == "miis") LoadMiiSaves();
+                if (id == "saves") LoadSaves();
                 view.ScrollToTop();
                 if (moveFocus) tab.Focus();
             }
@@ -841,14 +863,12 @@ public partial class MainWindow : Window
     private void UseProject_Click(object sender, RoutedEventArgs e)
     {
         if (runningGame is not null || project?.ReadyVersion() is null) return;
-        ClearSessionMods();
         Save(profile with { SelectedBuild = "project" }, "Project build selected.");
     }
 
     private void UseExternal_Click(object sender, RoutedEventArgs e)
     {
         if (runningGame is not null || !LauncherCore.CanLaunch(profile)) return;
-        ClearSessionMods();
         Save(profile with { SelectedBuild = "external" }, "External build selected.");
     }
 
@@ -893,7 +913,7 @@ public partial class MainWindow : Window
     private void ModFiles_DragOver(object sender, DragEventArgs e)
     {
         bool ok = e.Data.GetDataPresent(DataFormats.FileDrop) && e.Data.GetData(DataFormats.FileDrop) is string[] files
-            && files.Any(f => f.EndsWith(ModFileInstall.Extension, StringComparison.OrdinalIgnoreCase));
+            && files.Any(Droppable);
         e.Effects = ok ? DragDropEffects.Copy : DragDropEffects.None;
         e.Handled = true;
     }
@@ -904,6 +924,7 @@ public partial class MainWindow : Window
         {
             var mods = files.Where(f => f.EndsWith(ModFileInstall.Extension, StringComparison.OrdinalIgnoreCase)).ToArray();
             if (mods.Length > 0) await InstallModFiles(mods);
+            else if (files.FirstOrDefault(Droppable) is { } other) await TakeDropped(other);
         }
     }
 
@@ -985,6 +1006,24 @@ public partial class MainWindow : Window
         base.OnClosing(e);
     }
 
+    /// <summary>The mods to visit with, after asking about the ones this profile was visited with before; null: cancelled.</summary>
+    private ProjectCard[]? AskAboutMissingMods(NativeProject native, ProjectCard[] selected)
+    {
+        var island = native.Profile;
+        var chosen = selected.Select(c => c.Mod.Manifest.Id).ToArray();
+        var missing = VisitMemory.OnIsland(island, projectCards.Select(c => c.Mod).Where(m => !chosen.Contains(m.Manifest.Id, StringComparer.OrdinalIgnoreCase)))
+            .Concat(VisitMemory.Missing(island, chosen)).DistinctBy(m => m.Id, StringComparer.OrdinalIgnoreCase).ToArray();
+        if (missing.Length == 0 || Profiles.NoMods(island)) return selected;
+        var here = projectCards.Where(c => c.Compatible && missing.Any(m => m.Id.Equals(c.Mod.Manifest.Id, StringComparison.OrdinalIgnoreCase))).ToArray();
+        var dialog = new MissingModsDialog(ProfileName, missing, here.Select(c => c.Mod.Manifest.Id).ToArray()) { Owner = this };
+        dialog.ShowDialog();
+        if (dialog.Choice == MissingModsChoice.Cancel) return null;
+        if (dialog.Choice == MissingModsChoice.With) foreach (var card in here) card.Selected = true;
+        else if (missing.Any(m => m.Adds)) new Profiles(native).BackupBeforeMods(island);
+        if (dialog.DontAskAgain) VisitMemory.Forget(island, missing.Select(m => m.Id));
+        return ActiveMods();
+    }
+
     private async void Visit_Click(object sender, RoutedEventArgs e)
     {
         if (previewOnly || runningGame is not null) return;
@@ -1007,9 +1046,15 @@ public partial class MainWindow : Window
                 try { ownsLock = launchLock.WaitOne(0); }
                 catch (AbandonedMutexException) { ownsLock = true; }
                 if (!ownsLock) { SetStatus("A project launch is already open."); return; }
+                if (!GameFilesReady(native)) return;
             }
             ProcessStartInfo start;
             var selected = native is null ? Array.Empty<ProjectCard>() : ActiveMods();
+            if (native is not null)                    // a mod of an earlier visit is off: with it, without it, or not at all
+            {
+                if (AskAboutMissingMods(native, selected) is not { } answer) { SetStatus("Not started."); return; }
+                selected = answer;
+            }
             bool useFixes = native is not null && FixesActive;
             // v0.11: code mods (plugin.dll, LTDSDK ltdkit code) run with the fixed renderer too: it has the same plugin loader
             // (tomo.c, plugin api 2). Only the reviewed SDK packages stay pinned to the normal renderer's runtime hash.
@@ -1061,7 +1106,9 @@ public partial class MainWindow : Window
                     throw new InvalidOperationException($"The profile {ProfileName} is set to \"no mods\" (Profile > Manage). Untick the mods, or choose another profile.");
                 var unlocks = ProjectMods.UnlocksOf(stage.Packages);
                 new Profiles(native).BackupBeforeMods(island);
-                if (unlocks.Count > 0)                 // v0.9: the places and objects the mods add, put in the island's unlock list
+                var wardrobe = ProjectMods.ClothesOf(stage.Packages);
+                ProjectMods.CheckParts(stage.Packages);
+                if (unlocks.Count > 0 && Profiles.HasIsland(island))       // v0.9: the places and objects the mods add, put in the island's unlock list
                 {
                     SetStatus($"Unlocking {unlocks.Count} place(s) / object(s) from the mods on {ProfileName}...");
                     var args = new List<string> { "place", "unlock", "--profile", island };
@@ -1073,6 +1120,15 @@ public partial class MainWindow : Window
                         MessageBox.Show(this, "Some things the mods add are not unlocked yet:\n\n" + string.Join("\n", problems) + "\n\nThe visit goes on without them.",
                             "Mod unlocks", MessageBoxButton.OK, MessageBoxImage.Information);
                     if (native.AlreadyRunning()) throw new InvalidOperationException("A native game opened while the unlocks were applied. Nothing was launched.");
+                }
+                if (wardrobe.Count > 0 && Profiles.HasIsland(island))      // the clothes the mods add, put in the wardrobe once
+                {
+                    SetStatus($"Putting the mods' clothes in the wardrobe of {ProfileName}...");
+                    var args = new List<string> { "cloth", "unlock", "--profile", island };
+                    foreach (var folder in wardrobe) { args.Add("--mod"); args.Add(folder); }
+                    var (code, output) = await System.Threading.Tasks.Task.Run(() => new MiiManager(native).Run(args.ToArray()));
+                    if (code != 0) throw new InvalidOperationException("The mods' clothes could not be added: " + (output.Split('\n').LastOrDefault(l => l.Trim().Length > 0)?.Trim() ?? "no reason given"));
+                    if (native.AlreadyRunning()) throw new InvalidOperationException("A native game opened while the clothes were added. Nothing was launched.");
                 }
                 start = native.BuildStartInfo(stage.Mods, island);
                 if (useFixes)                          // the fixed renderer with the same staged folder and save (code mods included)
@@ -1096,6 +1152,7 @@ public partial class MainWindow : Window
             RemapNextStart.IsChecked = false;
             if (process is null) { SetStatus("Windows did not start the game."); return; }
             runningGame = process;
+            if (native is not null) VisitMemory.Remember(native.Profile, selected.Select(c => c.Mod));
             nativeAttempt?.RecordChildStarted();
             Visit.IsEnabled = false;
             Refresh();

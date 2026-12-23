@@ -1,4 +1,5 @@
 using System.IO;
+using System.IO.Compression;
 using System.Text.RegularExpressions;
 
 namespace LTDLauncher;
@@ -68,14 +69,76 @@ public sealed class Profiles(string nativeRoot, string dataFolder)
 
     /// <summary>A new profile holding a copy of the save in <paramref name="chosen"/> (the folder with the three .sav files,
     /// or one with a "save" folder inside).</summary>
-    public string Import(string name, string chosen)
+    public string Import(string name, string chosen) => WithSource(chosen, source =>
     {
-        var source = FindSave(chosen) ?? throw new InvalidOperationException(
-            "That folder has no Map.sav, Mii.sav and Player.sav (directly or in a \"save\" folder inside it).");
         var dir = NewFolder(name);
         try { CopyTree(source, Path.Combine(dir, "save")); }
         catch { Directory.Delete(dir, true); throw; }
         return dir;
+    });
+
+    // ---- v0.2: saves in and out as one file
+
+    /// <summary>Puts another save into a profile; the one it had is kept first as save-backups\before-import-&lt;time&gt;.</summary>
+    public string ReplaceSave(string profileDir, string chosen) => WithSource(chosen, source =>
+    {
+        var save = Path.Combine(profileDir, "save");
+        if (string.Equals(Path.GetFullPath(source), Path.GetFullPath(save), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("That is this profile's own save.");
+        var temp = save + ".importing";
+        if (Directory.Exists(temp)) Directory.Delete(temp, true);
+        CopyTree(source, temp);                                  // all of it is here before the old one moves
+        var keep = "";
+        if (Directory.Exists(save))
+        {
+            var backups = Path.Combine(profileDir, "save-backups");
+            Directory.CreateDirectory(backups);
+            keep = Path.Combine(backups, "before-import-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+            Directory.Move(save, keep);
+        }
+        Directory.Move(temp, save);
+        return keep;
+    });
+
+    /// <summary>The profile's save as a .zip (a "save" folder with the game's files in it), to keep, share or import elsewhere.</summary>
+    public static void Export(string profileDir, string zip)
+    {
+        var save = Path.Combine(profileDir, "save");
+        if (!IsSave(save)) throw new InvalidOperationException("This profile has no island yet.");
+        var temp = zip + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try { ZipFile.CreateFromDirectory(save, temp, CompressionLevel.Optimal, includeBaseDirectory: true); File.Move(temp, zip, overwrite: true); }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+
+    /// <summary>The save in a folder, beside a chosen .sav file, or in a .zip (unpacked for the time it is used).</summary>
+    static string WithSource(string chosen, Func<string, string> use)
+    {
+        const string none = "There is no Map.sav, Mii.sav and Player.sav together in there.";
+        if (!File.Exists(chosen)) return use(FindSave(chosen) ?? throw new InvalidOperationException(none));
+        if (!chosen.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) return use(FindSave(Path.GetDirectoryName(Path.GetFullPath(chosen))!) ?? throw new InvalidOperationException(none));
+        var temp = Path.Combine(Path.GetTempPath(), "ltdlauncher-save-" + Guid.NewGuid().ToString("N"));
+        try { Unpack(chosen, temp, none); return use(temp); }
+        catch (InvalidDataException) { throw new InvalidOperationException("That .zip is damaged."); }
+        finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
+    }
+
+    static void Unpack(string zip, string to, string none)
+    {
+        using var z = ZipFile.OpenRead(zip);
+        var names = z.Entries.Select(e => (Entry: e, Name: e.FullName.Replace('\\', '/'))).Where(e => !e.Name.EndsWith('/')).ToArray();
+        // the folder in the zip that holds the three files, the shortest one if there are more (a backup inside a backup)
+        var folder = names.Where(n => n.Name == "Map.sav" || n.Name.EndsWith("/Map.sav", StringComparison.OrdinalIgnoreCase)).Select(n => n.Name[..^7])
+            .Where(f => Required.All(r => names.Any(n => string.Equals(n.Name, f + r, StringComparison.OrdinalIgnoreCase)))).OrderBy(f => f.Length).FirstOrDefault()
+            ?? throw new InvalidOperationException(none);
+        var files = names.Where(n => n.Name.StartsWith(folder, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (files.Length > 20000 || files.Sum(f => f.Entry.Length) > 2_000_000_000) throw new InvalidOperationException("That .zip is too large to be a save.");
+        var root = Path.GetFullPath(to) + Path.DirectorySeparatorChar;
+        foreach (var (entry, name) in files)
+        {
+            var target = Path.GetFullPath(Path.Combine(to, name[folder.Length..]));
+            if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("That .zip holds a file with an unsafe name.");
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            entry.ExtractToFile(target, overwrite: false);
+        }
     }
 
     /// <summary>First start of v0.8: the pre-profile island (launcher-play-profile) becomes the profile "Island", copied.</summary>
@@ -124,7 +187,8 @@ public sealed class Profiles(string nativeRoot, string dataFolder)
             if (IsSave(d))
             {
                 var n = Path.GetFileName(d);
-                var kind = n.StartsWith("before-mods-") ? "before a visit with mods" : n.StartsWith("before-restore-") ? "before a restore" : n;
+                var kind = n.StartsWith("before-mods-") ? "before a visit with mods" : n.StartsWith("before-restore-") ? "before a restore"
+                    : n.StartsWith("before-mii-") ? "before a Mii was replaced" : n.StartsWith("before-edit-") ? "before the save editor" : n.StartsWith("before-import-") ? "before an import" : n;
                 list.Add(new(d, kind + " (whole save)", Directory.GetLastWriteTime(d), true));
             }
         foreach (var f in Directory.EnumerateFiles(dir))

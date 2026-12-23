@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "dialogue": [
+    {
+      "id": "nightowl-greeting",
+      "speaker": "nightowl",
+      "event": "resident-greeting",
+      "startHour": 21,
+      "endHour": 5,
+      "priority": 10,
+      "text": "The island is finally quiet."
+    },
+    {
+      "id": "snack-reaction",
+      "speaker": "*",
+      "event": "gift-midnight-snack",
+      "startHour": 0,
+      "endHour": 23,
+      "priority": 5,
+      "text": "A midnight snack? You know me so well."
+    }
+  ],
+  "items": [
+    {
+      "id": "midnight-snack",
+      "label": "Midnight Snack",
+      "metadata": {
+        "category": "food",
+        "price": 8
+      }
+    }
+  ],
+  "personalities": [
+    {
+      "id": "nightowl",
+      "label": "Night Owl",
+      "metadata": {
+        "preferredHours": [
+          21,
+          22,
+          23,
+          0,
+          1
+        ],
+        "energy": "quiet"
+      }
+    }
+  ],
+  "voices": [
+    {
+      "id": "camp-radio",
+      "label": "Camp Radio",
+      "metadata": {
+        "provider": "fictional-local-example",
+        "fallback": "stock",
+        "script": "Never calls a speech service"
+      }
+    }
+  ]
+}

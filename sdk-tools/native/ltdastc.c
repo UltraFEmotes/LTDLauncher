@@ -71,11 +71,19 @@ static double encode_block(const uint8_t *tx, const AstcParams *p, uint8_t *out)
     }
     double mean[4] = {0}, axis[4], d[144][4], proj[144];
     for (int c = 0; c < nc; c++) {
-        int mn = 255, mx = 0;
-        for (int i = 0; i < n; i++) { int v = tx[4 * i + c]; mean[c] += v; if (v < mn) mn = v; if (v > mx) mx = v; }
-        mean[c] /= n; axis[c] = mx - mn + 1e-3;
+        for (int i = 0; i < n; i++) mean[c] += tx[4 * i + c];
+        mean[c] /= n;
     }
     for (int i = 0; i < n; i++) for (int c = 0; c < nc; c++) d[i][c] = tx[4 * i + c] - mean[c];
+    /* start: how every channel moves with the widest one (never at a right angle to the axis, unlike the plain ranges,
+     * which turned blocks going from red to blue into one flat colour) */
+    int wide = 0; double most = -1;
+    for (int c = 0; c < nc; c++) {
+        double s = 0;
+        for (int i = 0; i < n; i++) s += d[i][c] * d[i][c];
+        if (s > most) { most = s; wide = c; }
+    }
+    for (int c = 0; c < nc; c++) { axis[c] = 0; for (int i = 0; i < n; i++) axis[c] += d[i][wide] * d[i][c]; }
     for (int it = 0; it < 4; it++) {
         double nx[4] = {0}, norm = 0;
         for (int i = 0; i < n; i++) {

@@ -4,11 +4,11 @@
  Title="Confirm native code mods" Width="560" MaxHeight="540" SizeToContent="Height"
  WindowStartupLocation="CenterOwner" WindowStyle="None" AllowsTransparency="True"
  ResizeMode="NoResize" ShowInTaskbar="False" Background="Transparent"
- Foreground="{StaticResource Ink}" FontFamily="{DynamicResource MenuFont}" FontSize="16">
+ Foreground="{DynamicResource Ink}" FontFamily="{DynamicResource MenuFont}" FontSize="16">
  <Grid Margin="7,6,7,11">
   <Border CornerRadius="36" Background="#99322210" Margin="0,5,0,0"/>
-  <Border CornerRadius="36" Background="{StaticResource Paper}" BorderBrush="#DDA138" BorderThickness="2"/>
-  <Border CornerRadius="36" Background="{StaticResource PaperMarks}" Opacity="0.28" IsHitTestVisible="False"/>
+  <Border CornerRadius="36" Background="{DynamicResource Paper}" BorderBrush="{DynamicResource Edge}" BorderThickness="2"/>
+  <Border CornerRadius="36" Background="{DynamicResource PaperMarks}" Opacity="0.28" IsHitTestVisible="False"/>
   <StackPanel Margin="24,18,24,20">
    <Border Background="#FFD34B" Width="39" Height="38" CornerRadius="15" HorizontalAlignment="Center" Margin="0,0,0,6">
     <TextBlock Text="!" FontSize="24" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>

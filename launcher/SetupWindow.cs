@@ -13,7 +13,7 @@ public sealed class SetupWindow : Window
     private readonly NativeProject project;
     private readonly GameSetup setup;
     private readonly TextBlock game = Path_("No game file chosen"), keys = Path_("No keys file chosen"), now = new() { FontSize = 15, FontWeight = FontWeights.Bold, TextWrapping = TextWrapping.Wrap },
-        problem = new() { FontSize = 13, TextWrapping = TextWrapping.Wrap, Foreground = new SolidColorBrush(Color.FromRgb(0xB0, 0x3A, 0x1E)) };
+        problem = new() { FontSize = 13, TextWrapping = TextWrapping.Wrap, Foreground = (Brush)Application.Current.Resources["Problem"] };
     private readonly ProgressBar bar = new() { Height = 20, Maximum = 1, Margin = new Thickness(0, 6, 0, 6) };
     private readonly Button pickGame = new() { Content = "Choose game", Width = 150 }, pickKeys = new() { Content = "Choose keys", Width = 150 },
         go = new() { Content = "Set up", Width = 130, Tag = "wave", Margin = new Thickness(0, 0, 8, 0) }, close = new() { Content = "Close", Width = 110 };
@@ -26,8 +26,8 @@ public sealed class SetupWindow : Window
         this.project = project;
         setup = new GameSetup(project);
         Owner = owner; Title = "Set up the game"; Width = 560; SizeToContent = SizeToContent.Height; ResizeMode = ResizeMode.NoResize;
-        WindowStartupLocation = WindowStartupLocation.CenterOwner; ShowInTaskbar = false; FontFamily = owner.FontFamily;
-        Background = owner.TryFindResource("Cream") as Brush ?? Brushes.Ivory;
+        WindowStartupLocation = WindowStartupLocation.CenterOwner; ShowInTaskbar = false;
+        LookTheme.Dress(this);
         var panel = new StackPanel { Margin = new Thickness(22) };
         panel.Children.Add(new TextBlock { Text = "Set up Tomodachi Life", FontSize = 22, FontWeight = FontWeights.Bold });
         panel.Children.Add(new TextBlock

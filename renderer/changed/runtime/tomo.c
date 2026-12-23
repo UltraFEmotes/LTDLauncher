@@ -2504,6 +2504,9 @@ static void mods_load_code(void) {
         HMODULE m = LoadLibraryA(path);
         int (*init)(const TomoModApi *) = m ? (int (*)(const TomoModApi *))(void *)GetProcAddress(m, "tomo_mod_init") : NULL;
         if (!init) { printf("mods: %s: %s (no tomo_mod_init)%c", path, m ? "not a plugin" : "cannot be loaded", 10); continue; }
+#ifndef _WIN32
+        for (char *q = dirs[i]; *q; q++) if (*q == '\\') *q = '/';      /* the plugin opens its own files with the C library */
+#endif
         static TomoModApi api[64];
         api[i].version = TOMO_MOD_API_VERSION; api[i].game_text_size = (uint32_t)g_main.text_size; api[i].hook = mod_hook; api[i].call = mod_call; api[i].log = mod_log; api[i].mod_dir = dirs[i];
         api[i].hook_import = mod_hook_import; api[i].import_address = mod_import_address; api[i].format = mod_format;

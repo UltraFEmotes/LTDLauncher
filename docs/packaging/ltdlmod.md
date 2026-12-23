@@ -8,6 +8,8 @@ ltdkit pack my-mod
 
 This makes `my-mod-0.1.0.ltdlmod`. You can edit full exports: `pack` keeps only the lines, values, rows and pictures that differ from the game.
 
+Mii files (`.ltd`, `.ltdmii`) that a code mod reads go in a folder named `miis`.
+
 To try it as a player would:
 
 ```powershell

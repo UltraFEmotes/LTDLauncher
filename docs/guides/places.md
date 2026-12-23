@@ -28,6 +28,10 @@ The build menu shows only unlocked things. Put this in `mod.json`, and the launc
 "unlocks": [{"key": "ObjMyFountain", "like": "ObjDrinkingFountain"}]
 ```
 
+## Playing without the mod
+
+The game loads fine without your mod, but it **removes your buildings and objects for good** as soon as it saves. The launcher warns before such a visit and backs the save up first, so it can be restored under **Saves**.
+
 ## Limits
 
 A copied shop opens the same shop as the original, with the same stock. A shop with its own stock or screen is not possible yet.

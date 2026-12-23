@@ -1,0 +1,14 @@
+# The Miis on "Which Mii do you want to start with?". Their files are in the miis folder.
+# These eight are made up for this example. For your own: LTDLauncher > Miis > Export, put the file in miis and name it here.
+
+# Added next to the game's own two, up to 6:
+add: Mochi.ltdmii
+add: Bolt.ltdmii
+add: Figaro.ltdmii
+add: Luna.ltdmii
+add: Brine.ltdmii
+add: Pixel.ltdmii
+
+# Or change the look of the game's own two (take away the # in front):
+# first: Clover.ltdmii
+# second: Taro.ltdmii

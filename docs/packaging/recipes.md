@@ -17,4 +17,10 @@
 
 Each step is the `ltdkit` command of the same name, and its other keys are that command's options. `ai clone` works too.
 
-Order matters: copy a place before you paint it. A recipe cannot change a save or a folder outside the mod.
+`cloth clone` works the same way: `{"do": "cloth clone", "source": "Cat cap", "as": "ClothHeadwearMyCap", "title": "My cap"}`.
+
+So do Mii parts and models: `{"do": "part clone", "source": "Eye009", "as": "EyeHeart"}` and `{"do": "model build", "dir": "model"}`.
+
+And copies of menu pieces: `{"do": "layout clone", "source": "L_BtnGlobal_02", "layout": "MiiEditor_Global", "as": "L_BtnGlobal_03", "hidden": true}`.
+
+Order matters: copy a place, a piece of clothing or a Mii part before you paint or reshape it. A recipe cannot change a save or a folder outside the mod.

@@ -1,0 +1,15 @@
+{"steps": [
+  {"do": "layout clone", "source": "L_BtnGlobal_02", "layout": "MiiEditor_Global", "as": "L_BtnGlobal_03", "hidden": true},
+  {"do": "layout clone", "source": "L_BtnGlobal_03", "layout": "MiiEditor_Global", "as": "L_BtnGlobal_04", "hidden": true},
+  {"do": "layout clone", "source": "L_BtnGlobal_04", "layout": "MiiEditor_Global", "as": "L_BtnGlobal_05", "hidden": true},
+  {"do": "layout clone", "source": "L_BtnXGender_00", "layout": "MiiEditor_Gender_00", "as": "L_BtnXGender_10", "hidden": true, "code-text": true},
+  {"do": "layout clone", "source": "L_BtnXGender_10", "layout": "MiiEditor_Gender_00", "as": "L_BtnXGender_11", "hidden": true, "code-text": true},
+  {"do": "layout clone", "source": "L_BtnXGender_11", "layout": "MiiEditor_Gender_00", "as": "L_BtnXGender_12", "hidden": true, "code-text": true},
+  {"do": "layout clone", "source": "L_BtnXGender_01", "layout": "MiiEditor_Gender_00", "as": "L_BtnXGender_20", "hidden": true, "code-text": true},
+  {"do": "layout clone", "source": "L_BtnXGender_20", "layout": "MiiEditor_Gender_00", "as": "L_BtnXGender_21", "hidden": true, "code-text": true},
+  {"do": "layout clone", "source": "L_BtnXGender_21", "layout": "MiiEditor_Gender_00", "as": "L_BtnXGender_22", "hidden": true, "code-text": true},
+  {"do": "layout clone", "source": "L_Btn_02", "layout": "MiiEditor_LoveTarget_00", "as": "L_Btn_03", "hidden": true, "code-text": true},
+  {"do": "layout clone", "source": "L_Btn_03", "layout": "MiiEditor_LoveTarget_00", "as": "L_Btn_04", "hidden": true, "code-text": true},
+  {"do": "layout clone", "source": "L_Btn_04", "layout": "MiiEditor_LoveTarget_00", "as": "L_Btn_05", "hidden": true, "code-text": true},
+  {"do": "code build"}
+]}

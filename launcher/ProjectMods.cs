@@ -7,11 +7,16 @@ using System.Text.RegularExpressions;
 namespace LTDLauncher;
 
 public sealed record ModManifest(string Id, string Name, string Version,
-    string GameVersion, string Kind, string EntryPoint, ModUnlock[]? Unlocks = null);
+    string GameVersion, string Kind, string EntryPoint, ModUnlock[]? Unlocks = null, ModCloth[]? Clothes = null, ModPart[]? Parts = null);
 /// <summary>v0.9: a place or object the mod adds (Key, its actor key) that the island's unlock list must hold for the game's
 /// menus to offer it, in the state of an original the island has unlocked already (Like). The launcher applies these to the
 /// chosen profile before a visit with the mod (ltdkit place unlock), after backing the save up.</summary>
 public sealed record ModUnlock(string Key, string Like);
+/// <summary>A piece of clothing the mod adds: its slot in the save, its colours, and how many of each the island's wardrobe
+/// gets at the first visit (ltdkit cloth clone writes it, ltdkit cloth unlock reads it from the mod's folder).</summary>
+public sealed record ModCloth(string Key, int Index, int Colors, int Give = 1);
+/// <summary>A Mii part the mod adds: its type (Eye, Hair, ...) and its number in that type (ltdkit part clone writes it).</summary>
+public sealed record ModPart(string Key, string Type, int Index);
 public sealed record LocalMod(ModManifest Manifest, string Folder)
 {
     public bool HasCode => Manifest.Kind is "native" or "mixed";
@@ -48,6 +53,26 @@ public sealed class ProjectMods(string projectRoot)
         if (clash is not null)
             throw new InvalidOperationException($"Two mods both add \"{clash.Key}\" ({string.Join(", ", clash.Select(x => x.Mod).Distinct())}). Untick one of them.");
         return all.Select(x => x.Unlock).ToArray();
+    }
+
+    /// <summary>The folders of the mods that add clothes; two pieces in one slot of the save are refused.</summary>
+    public static IReadOnlyList<string> ClothesOf(IEnumerable<LocalMod> mods)
+    {
+        var with = mods.Where(m => m.Manifest.Clothes is { Length: > 0 }).ToArray();
+        var clash = with.SelectMany(m => m.Manifest.Clothes!.Select(c => (Mod: m.Manifest.Name, Cloth: c)))
+            .GroupBy(x => x.Cloth.Index).FirstOrDefault(g => g.Select(x => x.Cloth.Key).Distinct().Count() > 1);
+        if (clash is not null)
+            throw new InvalidOperationException($"Two mods add clothes in the same slot ({string.Join(" and ", clash.Select(x => $"{x.Cloth.Key} from {x.Mod}"))}). Untick one of them.");
+        return with.Select(m => m.Folder).ToArray();
+    }
+
+    /// <summary>Two mods' Mii parts of one type with one number are refused: a Mii could not tell them apart.</summary>
+    public static void CheckParts(IEnumerable<LocalMod> mods)
+    {
+        var clash = mods.SelectMany(m => (m.Manifest.Parts ?? []).Select(p => (Mod: m.Manifest.Name, Part: p)))
+            .GroupBy(x => (x.Part.Type, x.Part.Index)).FirstOrDefault(g => g.Select(x => x.Part.Key).Distinct().Count() > 1);
+        if (clash is not null)
+            throw new InvalidOperationException($"Two mods add a Mii part with the same number ({string.Join(" and ", clash.Select(x => $"{x.Part.Key} from {x.Mod}"))}). Untick one of them.");
     }
     private const long ByteLimit = 512L * 1024 * 1024;
     public string Source => Path.Combine(projectRoot, "mod-kit");
@@ -131,6 +156,12 @@ public sealed class ProjectMods(string projectRoot)
         if (m.Unlocks is { } unlocks && (unlocks.Length > 64 || unlocks.Any(u => u is null || !UnlockKey.IsMatch(u.Key ?? "") || !UnlockKey.IsMatch(u.Like ?? ""))
             || unlocks.Select(u => u.Key).Distinct(IgnoreCase).Count() != unlocks.Length))
             throw new InvalidOperationException("mod.json \"unlocks\": up to 64 entries {\"key\": ..., \"like\": ...} of actor keys (letters, digits, _), each key once.");
+        if (m.Clothes is { } clothes && (clothes.Length > 122 || clothes.Any(c => c is null || !UnlockKey.IsMatch(c.Key ?? "") || c.Index is < 0 or >= 1200
+            || c.Colors is < 1 or > 16 || c.Give is < 0 or > 999) || clothes.Select(c => c.Index).Distinct().Count() != clothes.Length))
+            throw new InvalidOperationException("mod.json \"clothes\" is not valid (ltdkit cloth clone writes it).");
+        if (m.Parts is { } parts && (parts.Length > 256 || parts.Any(p => p is null || !UnlockKey.IsMatch(p.Key ?? "") || !UnlockKey.IsMatch(p.Type ?? "") || p.Index is < 0 or > 65535)
+            || parts.Select(p => (p.Type, p.Index)).Distinct().Count() != parts.Length))
+            throw new InvalidOperationException("mod.json \"parts\" is not valid (ltdkit part clone writes it).");
         var mod = new LocalMod(m, folder);
         var plugin = Path.Combine(folder, "plugin.dll");
         var assets = Path.Combine(folder, "romfs");

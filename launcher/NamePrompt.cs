@@ -11,7 +11,7 @@ public static class NamePrompt
     public static string? Ask(Window owner, string title, string message, string suggestion)
     {
         var box = new TextBox { Text = suggestion, FontSize = 16, Height = 36, VerticalContentAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 10, 0, 4) };
-        var problem = new TextBlock { Foreground = new SolidColorBrush(Color.FromRgb(0xB0, 0x3A, 0x1E)), FontSize = 13, TextWrapping = TextWrapping.Wrap };
+        var problem = new TextBlock { Foreground = (Brush)Application.Current.Resources["Problem"], FontSize = 13, TextWrapping = TextWrapping.Wrap };
         var ok = new Button { Content = "OK", Width = 96, Height = 38, IsDefault = true, Margin = new Thickness(0, 0, 8, 0) };
         var cancel = new Button { Content = "Cancel", Width = 96, Height = 38, IsCancel = true };
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 12, 0, 0) };
@@ -22,10 +22,9 @@ public static class NamePrompt
         var window = new Window
         {
             Title = title, Owner = owner, Content = panel, Width = 420, SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false,
-            Background = owner.TryFindResource("Cream") as Brush ?? new SolidColorBrush(Color.FromRgb(0xFF, 0xF8, 0xE1)),
-            FontFamily = owner.FontFamily
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false
         };
+        LookTheme.Dress(window);
         string? result = null;
         ok.Click += (_, _) =>
         {

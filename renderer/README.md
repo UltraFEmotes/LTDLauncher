@@ -1,6 +1,6 @@
 # The changed renderer
 
-`changed` holds every file of the port that LTDLauncher's `ltd_render_fixes.exe` changes, at its place in `native-test/upstream`. All other files are the port's own.
+`changed` holds every file of the port that LTDLauncher's `ltd_render_fixes.exe` changes, at its place in `native-test/upstream`. All other files are the port's own. On Linux, `linux/install.sh` puts these files in place by itself. `tools/lifter/build_opt.py` is only different there: it compiles faster with newer versions of clang.
 
 To build it you need the Visual Studio C++ tools, and a finished setup (it uses the setup's compiler and staged sources):
 

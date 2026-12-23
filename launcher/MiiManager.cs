@@ -7,6 +7,19 @@ namespace LTDLauncher;
 public sealed record MiiEntry(int Slot, string Name, string Id);
 public sealed record MiiSave(string Label, string Profile);
 
+/// <summary>One value of a save as ltdkit describes it ("save show --json", "mii details --json").</summary>
+public sealed record SaveValue(string Key, string Label, string Kind, string Hint, string Value, int Min, int Max, IReadOnlyList<(string Key, string Label)> Choices)
+{
+    public static IReadOnlyList<SaveValue> Parse(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        return doc.RootElement.GetProperty("values").EnumerateArray().Select(v => new SaveValue(
+            v.GetProperty("key").GetString()!, v.GetProperty("label").GetString()!, v.GetProperty("kind").GetString()!, v.GetProperty("hint").GetString() ?? "",
+            v.GetProperty("value").ToString(), v.TryGetProperty("min", out var min) ? min.GetInt32() : 0, v.TryGetProperty("max", out var max) ? max.GetInt32() : 0,
+            v.TryGetProperty("choices", out var c) ? c.EnumerateArray().Select(x => (x[0].GetString()!, x[1].GetString()!)).ToArray() : [])).ToArray();
+    }
+}
+
 /// <summary>
 /// v0.7: the Miis of an island save, through LTDSDK's ltdkit ("mii list / export / import / duplicate"), which reads and
 /// writes Mii.sav with the game's own field list. Every change is refused while the game runs and is preceded by a
@@ -36,10 +49,9 @@ public sealed class MiiManager(NativeProject native)
     {
         var kit = Path.Combine(native.ProjectRoot, "sdk-tools", "ltdkit.py");
         var start = new ProcessStartInfo(native.Interpreter) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
-            RedirectStandardError = true, WorkingDirectory = native.ProjectRoot, StandardOutputEncoding = System.Text.Encoding.UTF8 };
-        start.ArgumentList.Add("-I"); start.ArgumentList.Add(kit);
+            RedirectStandardError = true, WorkingDirectory = native.ProjectRoot, StandardOutputEncoding = System.Text.Encoding.UTF8, StandardErrorEncoding = System.Text.Encoding.UTF8 };
+        foreach (var a in new[] { "-I", "-X", "utf8", kit }) start.ArgumentList.Add(a);      // (-I ignores PYTHONIOENCODING: names with accents came back broken)
         foreach (var a in args) start.ArgumentList.Add(a);
-        start.Environment["PYTHONIOENCODING"] = "utf-8";
         using var p = Process.Start(start) ?? throw new InvalidOperationException("Python did not start.");
         var err = p.StandardError.ReadToEndAsync();
         var output = p.StandardOutput.ReadToEnd();
@@ -90,5 +102,23 @@ public sealed class MiiManager(NativeProject native)
     public string Import(string profile, string file) => Check(Run("mii", "import", file, "--profile", profile));
     public string Duplicate(string profile, int slot) => Check(Run("mii", "duplicate", slot.ToString(), "--profile", profile));
 
+    // ---- v0.2: Mii files over a resident, and the save editor (ltdkit mii replace / details / edit, save show / set)
+    public string Replace(string profile, int slot, string file) => Check(Run("mii", "replace", slot.ToString(), file, "--profile", profile));
+    public IReadOnlyList<SaveValue> Details(string profile, int slot) => SaveValue.Parse(LastJson(Check(Run("mii", "details", slot.ToString(), "--profile", profile, "--json"))));
+    public string Edit(string profile, int slot, IReadOnlyDictionary<string, string> changes) =>
+        Check(Run(["mii", "edit", slot.ToString(), .. changes.Select(c => c.Key + "=" + c.Value), "--profile", profile]));
+    public IReadOnlyList<SaveValue> SaveValues(string profile) => SaveValue.Parse(LastJson(Check(Run("save", "show", "--profile", profile, "--json"))));
+    public string EditSave(string profile, IReadOnlyDictionary<string, string> changes) =>
+        Check(Run(["save", "set", .. changes.Select(c => c.Key + "=" + c.Value), "--profile", profile]));
+
+    /// <summary>What a Mii file holds: the name, and whether it is more than a look.</summary>
+    public (string Name, bool Details, bool FacePaint) Info(string file)
+    {
+        using var doc = JsonDocument.Parse(LastJson(Check(Run("mii", "info", file, "--json"))));
+        var r = doc.RootElement;
+        return (r.GetProperty("name").GetString() ?? "", r.GetProperty("details").GetBoolean(), r.GetProperty("face_paint").GetBoolean());
+    }
+
+    private static string LastJson(string output) => output.Split('\n').LastOrDefault(l => l.TrimStart().StartsWith('{')) ?? throw new InvalidOperationException("ltdkit gave no answer.");
     private static string Check((int Code, string Output) r) => r.Code == 0 ? r.Output : throw new InvalidOperationException(r.Output);
 }

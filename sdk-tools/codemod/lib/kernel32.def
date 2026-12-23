@@ -3,5 +3,6 @@ LIBRARY kernel32.dll
 EXPORTS
     Sleep
     GetTickCount
+    GetEnvironmentVariableA
     GetModuleFileNameA
     GetModuleHandleExA

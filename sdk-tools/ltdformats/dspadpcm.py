@@ -10,7 +10,7 @@ from . import ltdtex
 
 HERE = Path(__file__).resolve().parent.parent
 SOURCE = HERE / "native" / "ltdaudio.c"
-DLL = HERE / ".build" / "ltdaudio.dll"
+DLL = HERE / ".build" / ("ltdaudio" + ltdtex.LIB_EXT)
 _lib = None
 
 
@@ -20,8 +20,8 @@ def lib():
         return _lib
     if not DLL.is_file() or DLL.stat().st_mtime < SOURCE.stat().st_mtime:
         DLL.parent.mkdir(parents=True, exist_ok=True)
-        tmp = DLL.with_name("ltdaudio_new.dll")
-        r = subprocess.run([str(ltdtex._clang()), "-shared", "-O2", str(SOURCE), "-o", str(tmp)], capture_output=True, text=True, errors="replace")
+        tmp = DLL.with_name("ltdaudio_new" + ltdtex.LIB_EXT)
+        r = subprocess.run([str(ltdtex._clang()), "-shared", "-O2"] + ltdtex.shared_flags() + [str(SOURCE), "-o", str(tmp), *ltdtex.shared_libs()], capture_output=True, text=True, errors="replace")
         if r.returncode:
             raise SystemExit("Could not build the audio encoder:\n" + (r.stdout + r.stderr)[-2000:])
         os.replace(tmp, DLL)

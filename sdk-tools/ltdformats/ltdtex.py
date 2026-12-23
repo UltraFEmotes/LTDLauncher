@@ -4,12 +4,15 @@ called through ctypes. The DLL is a local build product (sdk-tools/.build/), nev
 import ctypes
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 HERE = Path(__file__).resolve().parent.parent
 UPSTREAM = HERE.parent / "native-test" / "upstream"
 SOURCE = UPSTREAM / "runtime" / "tex_decode.c"
-DLL = HERE / ".build" / "ltdtex.dll"
+WINDOWS = os.name == "nt"
+LIB_EXT = ".dll" if WINDOWS else ".so"
+DLL = HERE / ".build" / ("ltdtex" + LIB_EXT)
 EXPORTS = ["tex_format", "tex_layout", "tex_deswizzle_level", "tex_swizzle_level", "tex_decode_rgba8", "tex_convert_rgba8"]
 MAX_LEVELS = 16
 TARGET_2D = 1
@@ -41,21 +44,36 @@ _lib = None
 
 def _clang():
     env = os.environ.get("RECOMP_CLANG")
-    for c in ([Path(env)] if env else []) + [UPSTREAM / "deps" / "llvm" / "bin" / "clang.exe"]:
+    llvm = os.environ.get("LTD_LLVM")                          # the folder code mods are built with (see codemod)
+    for c in ([Path(env)] if env else []) + ([Path(llvm) / "clang.exe"] if llvm else []) + [UPSTREAM / "deps" / "llvm" / "bin" / "clang.exe"]:
         if c.is_file():
             return c
+    if not WINDOWS:
+        found = shutil.which("clang")
+        if found:
+            return Path(found)
+        raise SystemExit("clang is missing: install it with your package manager (LTDLauncher's linux/install.sh does).")
     raise SystemExit("Textures need the project's clang (native-test/upstream/deps/llvm) to build the texture library once.")
+
+
+def shared_flags():
+    """What a shared library needs on Linux and not on Windows (__declspec is accepted, everything is exported)."""
+    return [] if WINDOWS else ["-fPIC", "-fdeclspec"]
+
+
+def shared_libs():
+    return [] if WINDOWS else ["-lm"]
 
 
 def build_native(name, source):
     """Compiles one of the SDK's own C files (sdk-tools/native/<source>) into sdk-tools/.build/<name>.dll on first use (or
     when the source is newer) with the project's clang, and loads it."""
     src = HERE / "native" / source
-    dll = HERE / ".build" / (name + ".dll")
+    dll = HERE / ".build" / (name + LIB_EXT)
     if not dll.is_file() or dll.stat().st_mtime < src.stat().st_mtime:
         dll.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dll.with_name(name + "_new.dll")
-        r = subprocess.run([str(_clang()), "-shared", "-O2", str(src), "-o", str(tmp)], capture_output=True, text=True, errors="replace")
+        tmp = dll.with_name(name + "_new" + LIB_EXT)
+        r = subprocess.run([str(_clang()), "-shared", "-O2"] + shared_flags() + [str(src), "-o", str(tmp), *shared_libs()], capture_output=True, text=True, errors="replace")
         if r.returncode:
             raise SystemExit("Could not build %s:\n%s" % (source, (r.stdout + r.stderr)[-2000:]))
         os.replace(tmp, dll)
@@ -75,8 +93,9 @@ def lib():
         raise SystemExit("The port's texture library is missing: %s" % SOURCE)
     if not DLL.is_file() or DLL.stat().st_mtime < SOURCE.stat().st_mtime:
         DLL.parent.mkdir(parents=True, exist_ok=True)
-        tmp = DLL.with_name("ltdtex_new.dll")
-        r = subprocess.run([str(_clang()), "-shared", "-O2", "-w", str(SOURCE), "-o", str(tmp)] + ["-Wl,/EXPORT:" + e for e in EXPORTS],
+        tmp = DLL.with_name("ltdtex_new" + LIB_EXT)
+        exports = ["-Wl,/EXPORT:" + e for e in EXPORTS] if WINDOWS else shared_libs()
+        r = subprocess.run([str(_clang()), "-shared", "-O2", "-w"] + shared_flags() + [str(SOURCE), "-o", str(tmp)] + exports,
                            capture_output=True, text=True, errors="replace")
         if r.returncode:
             raise SystemExit("Could not build the texture library:\n" + (r.stdout + r.stderr)[-2000:])

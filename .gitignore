@@ -25,8 +25,14 @@ ltdlmod-samples/
 *.log
 bin/
 obj/
+sdk-tools/codemod/lib/build/
 .build/
 __pycache__/
 launcher/local-data/
 launcher/local-theme/
 launcher/release/
+# Linux
+native-test/upstream/build-linux/
+native-test/game-files/
+linux/local-data/
+*.so

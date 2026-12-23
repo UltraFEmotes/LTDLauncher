@@ -11,6 +11,7 @@ Input: RGBA8 bytes of one level (w*h*4, stored channel order). Output: the level
 import ctypes
 import math
 import random
+import sys
 
 # ---------------------------------------------------------------- BC4 / BC5
 
@@ -366,7 +367,11 @@ class _AstcMode:
         n = len(texels)
         mean = [sum(t[c] for t in texels) / n for c in range(nc)]
         d = [[t[c] - mean[c] for c in range(nc)] for t in texels]
-        axis = [max(t[c] for t in texels) - min(t[c] for t in texels) + 1e-3 for c in range(nc)]
+        # start: how every channel moves with the widest one (never at a right angle to the axis, unlike the plain ranges,
+        # which turned blocks going from red to blue into one flat colour)
+        spread = [sum(v[c] * v[c] for v in d) for c in range(nc)]
+        k = spread.index(max(spread))
+        axis = [sum(v[k] * v[c] for v in d) for c in range(nc)]
         for _ in range(4):
             nxt = [0.0] * nc
             for v in d:
@@ -448,8 +453,9 @@ def _astc_lib():
             L.astc_encode.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(_Params), ctypes.c_void_p,
                                       ctypes.c_void_p, ctypes.c_int]
             _native = L
-        except (SystemExit, OSError):
+        except (SystemExit, OSError) as e:
             _native = False
+            print("note: the fast picture encoder is not available, so this takes much longer (%s)" % str(e).splitlines()[0], file=sys.stderr)
     return _native or None
 
 

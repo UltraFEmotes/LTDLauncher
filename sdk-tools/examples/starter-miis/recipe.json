@@ -1,0 +1,9 @@
+{"steps": [
+  {"do": "layout clone", "source": "L_BtnBase_01", "layout": "MiiEditor_MiiBase_00", "as": "L_BtnBase_02", "hidden": true},
+  {"do": "layout clone", "source": "L_BtnBase_02", "layout": "MiiEditor_MiiBase_00", "as": "L_BtnBase_03", "hidden": true},
+  {"do": "layout clone", "source": "L_BtnBase_03", "layout": "MiiEditor_MiiBase_00", "as": "L_BtnBase_04", "hidden": true},
+  {"do": "layout clone", "source": "L_BtnBase_04", "layout": "MiiEditor_MiiBase_00", "as": "L_BtnBase_05", "hidden": true},
+  {"do": "layout clone", "source": "L_BtnBase_05", "layout": "MiiEditor_MiiBase_00", "as": "L_BtnBase_06", "hidden": true},
+  {"do": "layout clone", "source": "L_BtnBase_06", "layout": "MiiEditor_MiiBase_00", "as": "L_BtnBase_07", "hidden": true},
+  {"do": "code build"}
+]}

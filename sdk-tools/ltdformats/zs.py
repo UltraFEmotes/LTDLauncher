@@ -4,7 +4,7 @@ try:
     import zstandard
 except ImportError as e:                       # the system Python may lack it; the project's bundled one has it
     raise SystemExit("The zstandard module is missing. Run the SDK tools with the project's bundled Python: "
-                     r"native-test\upstream\deps\python\python.exe") from e
+                     r"native-test\upstream\deps\python\python.exe (Linux: native-test/upstream/deps/venv/bin/python)") from e
 
 MAX_OUTPUT = 1 << 30
 

@@ -1,0 +1,9 @@
+{
+  "id": "GendersAndPronouns",
+  "name": "More genders and pronouns",
+  "version": "1.0.0",
+  "gameVersion": "1.0.0",
+  "description": "Adds genders and pronouns of your own to the game's screens, from settings.txt.",
+  "kind": "native",
+  "entryPoint": "plugin.dll"
+}

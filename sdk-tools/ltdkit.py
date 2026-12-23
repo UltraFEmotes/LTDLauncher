@@ -33,6 +33,26 @@ Places (island buildings and objects: actor packs + RSDB rows):
     place clone ObjDrinkingFountain --as ObjMine --mod MODDIR [--price N] [--label LBL]
                                                        a copy under a new key (run again with the same MODDIR for more)
 
+Clothing (added next to the game's own clothes, never in place of them):
+    cloth list [--match "*cat*"]                      key, English name, type, colours, price
+    cloth clone "Cat cap" --as ClothHeadwearMine --mod MODDIR [--title TEXT] [--price N] [--colors N] [--give N]
+                                                       a new piece with its own pictures, icons, name and price
+
+Menus (the pieces of a Layout/*.blarc.zs):
+    layout show MiiEditor_Global                       its pieces: name, place, size
+    layout clone L_BtnGlobal_02 --layout MiiEditor_Global --as L_BtnGlobal_03 --mod MODDIR [--hidden]
+                                                       one more button, text or picture; a code mod gives it something to do
+
+3D models:
+    model list [--match "MiiHair*"]                    models and their shapes
+    model export MiiNose03 --out DIR                   as OBJ files for Blender
+    model build DIR --mod MODDIR                       the changed shapes back into the mod's model
+
+Mii parts (added to the Mii editor's lists, never in place of the game's):
+    part list [--type Eye]                             the types, or the parts of one type
+    part clone Eye009 --as EyeMine --mod MODDIR        a new eye (mouth, eyebrow, ...) with its own pictures and icon
+    part clone HairAll012 --as HairMine --mod MODDIR   the same for hair, heads, noses, glasses, beards and ears: a copy of the model too
+
 Every build also raises the mod's entries in the game's resource size table when a file grew (the game refuses a file
 bigger than its entry).
 
@@ -42,6 +62,7 @@ import argparse
 import array
 import fnmatch
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -51,8 +72,10 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from ltdformats import zs, sarc, msbt, msbp, msbpcolor, byml, bymljson, restbl, bntx, bwav, bfont, gamedata, ainb  # noqa: E402
+from ltdformats import bflyt, bfres, zs, sarc, msbt, msbp, msbpcolor, byml, bymljson, restbl, bntx, bwav, bfont, gamedata, miifile, ainb  # noqa: E402
 
+WINDOWS = os.name == "nt"
+PLUGIN = "plugin.dll" if WINDOWS else "plugin.so"      # the built file of a code mod; mod.json says plugin.dll on both
 LANGS = ["USen", "USes", "USfr", "EUen", "EUde", "EUes", "EUfr", "EUit", "EUnl", "JPja", "KRko", "CNzh", "TWzh"]
 MOD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 HEADER = "# LTDSDK text export | {lang} | {file}\n# Edit the text under a label. Keep the '@ label' lines. Tags look like {{{{Color:0000}}}} or {{{{PageBreak}}}} (ltdkit text tags lists them).\n"
@@ -63,6 +86,8 @@ def find_romfs(arg):
         p = Path(arg)
     else:
         state = HERE.parent / "native-test" / "build" / "state.json"
+        if not WINDOWS:
+            state = HERE.parent / "native-test" / "upstream" / "build-linux" / "state.json"
         if not state.is_file():
             raise SystemExit("No game files found: pass --romfs <your dumped romfs folder>.")
         p = Path(json.loads(state.read_text(encoding="utf-8"))["dump"]["romfs"])
@@ -579,14 +604,19 @@ def cmd_data_build(a):
 # ---------------------------------------------------------------- textures (BNTX in Tex/ and in the layout archives)
 def tex_containers(romfs, pattern=None, mod=None):
     """Texture files of the game, and with mod also the ones only that mod has (e.g. a place look's own copies)."""
-    seen = set()
-    for root in ([Path(mod) / "romfs"] if mod else []) + [Path(romfs)]:
+    seen, kinds = set(), (".bntx.zs", ".bntx", ".blarc.zs")
+    roots = ([Path(mod) / "romfs"] if mod else []) + [Path(romfs)]
+    if pattern and not set(pattern) & set("*?[\\") and ".." not in pattern and pattern.startswith(("Tex/", "Layout/", "Icon/")) \
+            and pattern.endswith(kinds) and any((r / pattern).is_file() for r in roots):      # one exact file: no need to look through all of them
+        yield pattern
+        return
+    for root in roots:
         for folder in ("Tex", "Layout", "Icon"):
             if not (root / folder).is_dir():
                 continue
             for f in sorted((root / folder).rglob("*")):
                 rel = f.relative_to(root).as_posix()
-                if rel not in seen and f.is_file() and rel.endswith((".bntx.zs", ".bntx", ".blarc.zs")) and (not pattern or fnmatch.fnmatch(rel, pattern)):
+                if rel not in seen and rel.endswith(kinds) and (not pattern or fnmatch.fnmatch(rel, pattern)) and f.is_file():
                     seen.add(rel)
                     yield rel
 
@@ -642,6 +672,8 @@ def cmd_tex_export(a):
         for inner, b in open_textures(romfs, rel, getattr(a, "mod", None))[0]:
             folder = out / rel / inner if inner else out / rel
             for t in b.textures:
+                if getattr(a, "name", None) and not fnmatch.fnmatchcase(t.name, a.name):
+                    continue
                 if not t.supported():
                     skipped.append("%s %s: %s" % (rel, t.name, t.why_not()))
                     continue
@@ -653,6 +685,29 @@ def cmd_tex_export(a):
         print("  skipped " + s)
     print("Edit the PNGs (same size), delete the ones you don't change, then: tex build %s --mod <your mod folder>" % a.out)
     return 0
+
+
+def colour_past_edge(img, reach=6):
+    """The colours of the solid part carried on under its soft edge and a little past it, the way the game's own eyes and mouths
+    are stored: a paint program leaves nothing (black) there, which shows as a jagged edge once the picture is made smaller."""
+    from PIL import Image
+    w, h = img.size
+    px = [tuple(q) for q in struct.iter_unpack("4B", img.tobytes())]
+    colour = {i: p[:3] for i, p in enumerate(px) if p[3] == 255}
+    ring = list(colour)
+    for _ in range(reach):
+        found = {}
+        for i in ring:
+            x, y = i % w, i // w
+            for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                j = ny * w + nx
+                if 0 <= nx < w and 0 <= ny < h and j not in colour and j not in found:
+                    found[j] = colour[i]
+        colour.update(found)
+        ring = list(found)
+    out = Image.new("RGBA", (w, h))
+    out.putdata([colour.get(i, p[:3]) + (p[3],) for i, p in enumerate(px)])
+    return out
 
 
 def cmd_tex_build(a):
@@ -684,6 +739,8 @@ def cmd_tex_build(a):
             img = Image.open(png).convert("RGBA")
             if img.tobytes() == t.image().tobytes():
                 continue
+            if rel == PARTS_PACK and t.gfx >> 8 == 0x2D and img.getextrema()[3][0] < 255:
+                img = colour_past_edge(img)
             try:
                 t.replace(img)
             except ValueError as e:
@@ -704,6 +761,244 @@ def cmd_tex_build(a):
         print("No image differs from the game's: no mod written.")
         return 1
     finish_mod(a.mod, romfs, a, written, "your PNG files")
+    return 0
+
+
+# ---------------------------------------------------------------- menus (BFLYT in Layout/)
+def layout_file(romfs, name):
+    name = name.replace("\\", "/").rsplit("/", 1)[-1].split(".")[0]
+    hits = sorted((Path(romfs) / "Layout").glob(name + ".*blarc.zs"))
+    if not hits:
+        near = sorted({f.name.split(".")[0] for f in (Path(romfs) / "Layout").glob("*%s*" % re.sub(r"[^A-Za-z0-9_]", "", name))})
+        raise SystemExit("No layout %s.%s" % (name, " Did you mean: " + ", ".join(near[:12]) if near else ""))
+    return "Layout/" + hits[0].name
+
+
+def open_layout(romfs, mod, rel):
+    archive = sarc.Sarc.parse(table_current(romfs, mod, rel))
+    inner = next(n for n in archive.names() if n.endswith(".bflyt"))
+    return archive, inner, bflyt.Bflyt.parse(archive.get(inner))
+
+
+def cmd_layout_show(a):
+    romfs = find_romfs(a.romfs)
+    rel = layout_file(romfs, a.name)
+    for p in open_layout(romfs, a.mod, rel)[2].panes():
+        print("%s%-*s %s  at %g, %g  size %g x %g%s" % ("  " * p.depth, max(1, 40 - 2 * p.depth), p.name, p.kind[:3], *p.place, *p.size, "" if p.visible else "  (hidden)"))
+    return 0
+
+
+def cmd_layout_clone(a):
+    romfs = find_romfs(a.romfs)
+    rel = layout_file(romfs, a.layout)
+    archive, inner, layout = open_layout(romfs, a.mod, rel)
+    try:
+        layout.clone(a.pane, a.key, tuple(a.move or (0.0, 0.0)), False if a.hidden else None, a.code_text)
+    except KeyError:
+        raise SystemExit("%s has no piece %s (ltdkit layout show %s lists them)." % (rel, a.pane, a.layout))
+    except ValueError as e:
+        raise SystemExit("%s: %s" % (rel, e))
+    archive.set(inner, layout.build())
+    write_mod_file(a.mod, rel, archive.build())
+    print("%s: %s is a copy of %s%s" % (rel, a.key, a.pane, ", hidden until a code mod shows it" if a.hidden else ""))
+    finish_mod(a.mod, romfs, a, [rel], "your recipe.json")
+    return 0
+
+
+# ---------------------------------------------------------------- 3D models (BFRES in Model/)
+def model_files(romfs, pattern, mod=None):
+    """Model files by name (MiiNose03, a pattern, or the whole path), the mod's own first."""
+    name = pattern.replace("\\", "/").rsplit("/", 1)[-1]
+    name = name[:-len(".bfres.zs")] if name.endswith(".bfres.zs") else name
+    seen = []
+    for root in ([Path(mod) / "romfs"] if mod else []) + [Path(romfs)]:
+        for f in sorted((root / "Model").glob(name + ".bfres.zs")) if (root / "Model").is_dir() else []:
+            rel = "Model/" + f.name
+            if rel not in seen:
+                seen.append(rel)
+    return seen
+
+
+def open_model(romfs, mod, rel):
+    own = Path(mod) / "romfs" / rel if mod else None
+    return bfres.Bfres.parse(zs.read(own if own is not None and own.is_file() else Path(romfs) / rel))
+
+
+def cmd_model_list(a):
+    romfs = find_romfs(a.romfs)
+    files = model_files(romfs, a.match, a.mod)
+    if len(files) > 60:
+        print("%d model files match. Give a longer name to see their shapes, e.g. --match 'MiiHair*01*'." % len(files))
+        print("  " + "\n  ".join(f[len("Model/"):-len(".bfres.zs")] for f in files[:60]) + "\n  ...")
+        return 0
+    for rel in files:
+        for model, shapes in open_model(romfs, a.mod, rel).models:
+            print("%-28s %s" % (rel[len("Model/"):-len(".bfres.zs")], model))
+            for s in shapes:
+                print("    %-40s %6d triangles, %6d points%s" % (s.name, len(s.triangles()), len(s.near()[0]), "" if s.skin != 1 else "   (can't be replaced)"))
+    print("%d model file(s). Take one to Blender: ltdkit model export <name> --out <folder>" % len(files))
+    return 0
+
+
+def cmd_model_export(a):
+    romfs = find_romfs(a.romfs)
+    files = model_files(romfs, a.name, a.mod)
+    if not files:
+        raise SystemExit("No model %r (ltdkit model list --match '*...*' finds them)." % a.name)
+    if len(files) > a.max:
+        raise SystemExit("%d models match; narrow the name or pass --max %d." % (len(files), len(files)))
+    n = 0
+    for rel in files:
+        folder = Path(a.out) / rel
+        folder.mkdir(parents=True, exist_ok=True)
+        for model, shapes in open_model(romfs, a.mod, rel).models:
+            (folder / (model + ".obj")).write_text(bfres.to_obj({s.name: s.placed() for s in shapes}, "%s, made from the game's files: keep the object names" % model), encoding="utf-8")
+            print("%s: %s" % (folder / (model + ".obj"), ", ".join("%s (%d triangles)" % (s.name, len(s.triangles())) for s in shapes)))
+            n += 1
+    print("%d OBJ file(s). Change them in Blender, keep the object names and the folders, delete the files you don't change, then:" % n)
+    print("  ltdkit model build %s --mod <your mod folder>" % a.out)
+    return 0
+
+
+def same_mesh(a, b):
+    """Two meshes of the same points and triangles, whatever their order (Blender writes them in another one). The numbers in an
+    OBJ file are rounded, so points are matched by place, not by sorting them."""
+    if len(a[3]) != len(b[3]) or (a[2] is None) != (b[2] is None):
+        return False
+    size = max(max(abs(x) for x in p) for p in a[0])
+    near = bfres.nearest(a[0], b[0])
+    if any(math.dist(a[0][n], p) > 3e-5 * max(1.0, size) for n, p in zip(near, b[0])):
+        return False
+    place, first = {}, []                                     # points in one place (a seam of the picture) count as one
+    for n, m in enumerate(bfres.nearest(a[0], a[0])):
+        first.append(place.setdefault(tuple(round(x, 4) for x in a[0][m]), n))
+    left = {}
+
+    def corners(mesh, ids):
+        for t in mesh[3]:
+            turns = [t[k:] + t[:k] for k in range(3)]
+            t = min(turns, key=lambda t: [ids[i] for i in t])
+            yield tuple(ids[i] for i in t), [(mesh[1][i] if mesh[1] else None, mesh[2][i] if mesh[2] else ()) for i in t]
+
+    for key, looks in corners(a, first):
+        left.setdefault(key, []).append(looks)
+    alike = lambda s, t: all((p is None or q is None or math.dist(p, q) < 0.1) and all(abs(x - y) < 1e-4 for x, y in zip(u, v)) for (p, u), (q, v) in zip(s, t))
+    for key, looks in corners(b, [first[n] for n in near]):
+        hit = next((k for k, x in enumerate(left.get(key, ())) if alike(x, looks)), None)
+        if hit is None:
+            return False
+        left[key].pop(hit)
+    return True
+
+
+def changed_shapes(romfs, base, folder, like=None):
+    """The OBJ files of a folder against the models they came from: [(model file's path, Bfres, model, {shape: mesh})], changed shapes only.
+    base: the mod whose models are used; like: (for pack) the game file a mod's copy was made from."""
+    out, open_files = [], {}
+    objs = sorted(Path(folder).rglob("*.obj"))
+    for path in objs:
+        parts = path.relative_to(folder).parts
+        rel = "/".join(parts[:-1])
+        if not rel.endswith(".bfres.zs") or not ((Path(romfs) / rel).is_file() or (Path(base) / "romfs" / rel).is_file()):
+            raise SystemExit("%s: no model file in its path (keep the folders model export made)." % path)
+        source = (like or {}).get(rel, rel) if like is not None else rel
+        if rel not in open_files:
+            open_files[rel] = open_model(romfs, None if like is not None and (Path(romfs) / source).is_file() else base, source)
+        file = open_files[rel]
+        position = [m for m, _ in file.models]
+        name = path.stem
+        if name not in position and source != rel:                  # a copy's model has the copy's name
+            old, new = path_stem(source), path_stem(rel)
+            name = old + name[len(new):] if name.startswith(new) else name
+        if name not in position:
+            raise SystemExit("%s: %s has no model %s (it has %s)." % (path, rel, path.stem, ", ".join(position)))
+        shapes = {s.name: s for s in dict(file.models)[name]}
+        try:
+            objects = bfres.from_obj(path.read_text(encoding="utf-8", errors="replace"))
+        except ValueError as e:
+            raise SystemExit("%s: %s" % (path, e))
+        found, seen = {}, set()
+        for o, mesh in objects.items():
+            # Blender may add the mesh's name or .001 after the object's
+            hit = [s for s in shapes if o == s or o.startswith((s + "_", s + "."))] or (list(shapes) if len(shapes) == 1 and len(objects) == 1 else [])
+            if not hit:
+                raise SystemExit("%s: the object %r is none of the model's shapes: %s. Join it to one of them (Ctrl+J in Blender) or give it that name." % (path, o, ", ".join(shapes)))
+            s = max(hit, key=len)
+            if s in seen:
+                raise SystemExit("%s: two objects for the shape %s: join them (Ctrl+J in Blender)." % (path, s))
+            seen.add(s)
+            if not same_mesh(mesh, shapes[s].placed()):
+                found[s] = mesh
+        out.append((rel, file, name, found, path))
+    if not objs:
+        raise SystemExit("No .obj files in %s." % folder)
+    return out
+
+
+def fit_face(romfs, mod, rel, file, model, meshes):
+    """The eyes and the mouth are drawn on a sheet just in front of the head (Mask). It follows a new head, unless the modder gave
+    the sheet a shape too. Worked out from the game's own head every time, so building twice gives the same."""
+    part = lambda shapes: {s.name.split("__")[0]: s for s in shapes}
+    here, source = part(dict(file.models)[model]), recorded_copies(mod).get(rel, rel)
+    if not {"Head", "Mask"} <= set(here) or not {here["Head"].name, here["Mask"].name} & set(meshes) or not (Path(romfs) / source).is_file():
+        return
+    head, sheet = here["Head"], here["Mask"]
+    game = part(open_model(romfs, None, source).models[[m for m, _ in file.models].index(model)][1])
+    game = {k: game[k].placed() for k in ("Head", "Mask")}
+    now, own = meshes.get(head.name) or head.placed(), meshes.pop(sheet.name, None)
+    if own is not None and not same_mesh(own, game["Mask"]):
+        meshes[sheet.name] = own
+        if bfres.covered(own, now):
+            print("  Note: %s covers part of %s, so an eye or the mouth may be hidden. Move %s further to the front." % (head.name, sheet.name, sheet.name))
+        return
+    fitted = game["Mask"] if same_mesh(now, game["Head"]) else bfres.follow(game["Mask"], game["Head"], now)
+    if not same_mesh(fitted, sheet.placed()):
+        meshes[sheet.name] = fitted
+        print("%s: the eyes and the mouth (%s) follow the new head" % (model, sheet.name))
+
+
+def cmd_model_build(a):
+    romfs = Path(find_romfs(a.romfs))
+    done, written, still = {}, [], {}
+    for rel, file, model, meshes, path in changed_shapes(romfs, a.mod, a.dir):
+        fit_face(romfs, a.mod, rel, file, model, meshes)
+        for name, mesh in meshes.items():
+            s = next(s for s in dict(file.models)[model] if s.name == name)
+            size = lambda pts: max(max(p[c] for p in pts) - min(p[c] for p in pts) for c in range(3))
+            before, now = size(s.near()[0]), size(mesh[0])
+            try:
+                s.replace_placed(*mesh)
+            except ValueError as e:
+                raise SystemExit("%s: %s" % (path, e))
+            print("%s: %s has a new shape: %d triangles, %d points" % (model, name, len(mesh[3]), len(mesh[0])))
+            if not before / 8 < now < before * 8:
+                print("  Note: it is %.3g big and the original %.3g. If that is not what you want, export from Blender with scale 1." % (now, before))
+            if len(mesh[3]) > 12000:
+                print("  Note: that is a lot for one part; every Mii that wears it is drawn with all of them, near or far.")
+            done[rel] = file
+            still.setdefault(path_stem(rel), set()).add(model)
+    if not done:
+        print("No shape differs from the model in use: nothing written.")
+        return 1
+    for rel, file in done.items():
+        if (romfs / rel).is_file():
+            print("Note: %s is the game's own model, so this changes it for everything that uses it. To add a new one instead, copy it first (ltdkit part clone, cloth clone or place look)." % rel)
+        write_mod_file(a.mod, rel, file.build())
+        written.append(rel)
+    # moving hair: the physics file moves the original's points, so a new shape stays still
+    if (Path(a.mod) / "romfs" / PARTS_TABLE).is_file():
+        doc, stopped = byml.Document.parse(table_current(romfs, a.mod, PARTS_TABLE)), []
+        for r in doc.root:
+            for field in ("ModelUnit", "ModelUnitForHat", "FlippedModelUnit", "FlippedModelUnitForHat"):
+                unit = r.get(field)
+                if isinstance(unit, dict) and unit.get("PhivePhcl") and unit["Fmdb"].split("/")[-3] in still and path_stem(unit["Fmdb"]) in still[unit["Fmdb"].split("/")[-3]]:
+                    unit["PhivePhcl"] = ""
+                    stopped.append(r["FileName"])
+        if stopped:
+            write_mod_file(a.mod, PARTS_TABLE, doc.build())
+            written.append(PARTS_TABLE)
+            print("%s: a new shape does not swing (the original's physics only fit the original's shape)." % ", ".join(sorted(set(stopped))))
+    finish_mod(a.mod, romfs, a, written, "your OBJ files")
     return 0
 
 
@@ -819,6 +1114,14 @@ def mii_save_path(profile):
 
 def game_running():
     import subprocess
+    if not WINDOWS:
+        for f in Path("/proc").glob("[0-9]*/comm"):
+            try:
+                if f.read_text().strip() == "tomodachi_nativ":      # (Linux keeps 15 letters of a program's name)
+                    return True
+            except OSError:
+                pass
+        return False
     r = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, errors="replace")
     return any(n in r.stdout.lower() for n in ("tomodachi_play.exe", "tomodachi_fixes.exe", "tomodachi_native.exe"))
 
@@ -842,6 +1145,49 @@ def open_mii_save(a):
     return path, gamedata.Save(path.read_bytes(), load_fields(find_romfs(a.romfs)))
 
 
+class IslandSave:
+    """A profile's save opened for editing. write() refuses while the game runs, keeps a copy of the whole save first
+    (save-backups/<why>-<time>, the last 10 of each kind; Profile > Manage > Restore puts one back), then replaces the files."""
+    KEEP = 10
+
+    def __init__(self, a):
+        self.path = mii_save_path(a.profile)
+        self.folder = self.path.parent
+        fields = load_fields(find_romfs(a.romfs))
+        self.mii = gamedata.Save(self.path.read_bytes(), fields)
+        p = self.folder / "Player.sav"
+        if not p.is_file():
+            raise SystemExit("No Player.sav beside %s." % self.path)
+        self.player = gamedata.Save(p.read_bytes(), fields)
+
+    def write(self, why, files=None):
+        import datetime
+        import shutil
+        if game_running():
+            raise SystemExit("The game is running: close it first (it would overwrite the change).")
+        if self.folder.name != "save":
+            raise SystemExit("Give the profile folder that holds the save folder.")
+        backups = self.folder.parent / "save-backups"
+        backups.mkdir(exist_ok=True)
+        stamp = why + "-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = next(b for b in (backups / (stamp + end) for end in ("", *("-%d" % i for i in range(2, 100)))) if not b.exists())
+        shutil.copytree(self.folder, backup)
+        new = {self.folder / "Ugc" / n: b for n, b in (files or {}).items()}
+        for name, save in (("Player.sav", self.player), ("Mii.sav", self.mii)):
+            data = save.build()
+            if data != (self.folder / name).read_bytes():
+                new[self.folder / name] = data
+        for target, data in new.items():                      # everything is on the disk before the first file is replaced
+            target.parent.mkdir(exist_ok=True)
+            target.with_name(target.name + ".tmp").write_bytes(data)
+        for target in new:
+            os.replace(target.with_name(target.name + ".tmp"), target)
+        for old in sorted(backups.glob(why + "-*"), reverse=True)[self.KEEP:]:
+            if (old / "Mii.sav").is_file():
+                shutil.rmtree(old)
+        print("Saved (backup of the save from before: %s)" % backup)
+
+
 def write_mii_save(path, save):
     import datetime
     import shutil
@@ -855,7 +1201,6 @@ def write_mii_save(path, save):
     tmp.write_bytes(save.build())
     os.replace(tmp, path)
     print("Saved %s (backup: %s)" % (path, backup))
-
 
 def cmd_mii_list(a):
     path, save = open_mii_save(a)
@@ -874,23 +1219,133 @@ def cmd_mii_export(a):
     path, save = open_mii_save(a)
     if a.slot not in used_slots(save):
         raise SystemExit("Slot %d holds no Mii." % a.slot)
-    rec = save.slot_record(a.slot)
-    out = {"format": "ltdsdk-mii", "version": 1, "game": "1.0.0", "name": mii_name(save, a.slot),
-           "fields": {"%08x" % h: (v if isinstance(v, int) else v.hex()) for h, v in rec.items()}}
+    m = miifile.Mii.from_save(save, path.parent / "Ugc", a.slot)
     target = Path(a.out)
-    target.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
-    print("Exported %s (slot %d, %d fields) to %s" % (out["name"], a.slot, len(rec), target))
+    target.write_bytes(m.ltd() if target.suffix.lower() == ".ltd" else m.ltdmii(save.slot_record(a.slot)))
+    print("Exported %s (slot %d%s) to %s" % (mii_name(save, a.slot), a.slot, ", with face paint" if m.paint else "", target))
     return 0
 
 
+def read_mii_file(file):
+    try:
+        return miifile.Mii.read(file)
+    except (ValueError, OSError) as e:
+        raise SystemExit("%s" % e)
+
+
+def cmd_mii_info(a):
+    m = read_mii_file(a.file)
+    row = {"name": m.name or Path(a.file).stem, "details": bool(m.details), "face_paint": bool(m.paint)}
+    print(json.dumps(row, ensure_ascii=False) if a.json else "%(name)s  details: %(details)s  face paint: %(face_paint)s" % row)
+    return 0
+
+
+def cmd_mii_replace(a):
+    m = read_mii_file(a.file)
+    island = IslandSave(a)
+    if a.slot not in used_slots(island.mii):
+        raise SystemExit("Slot %d holds no Mii to replace." % a.slot)
+    before = mii_name(island.mii, a.slot)
+    try:
+        files = miifile.replace(island.mii, island.player, a.slot, m)
+    except ValueError as e:
+        raise SystemExit("%s Nothing was changed." % e)
+    island.write("before-mii", files)
+    print("%s is now %s (home, friends and level kept)." % (before, mii_name(island.mii, a.slot)))
+    return 0
+
+
+def show_values(rows, as_json):
+    if as_json:
+        print(json.dumps({"values": rows}, ensure_ascii=False))
+        return
+    for r in rows:
+        limits = " / ".join(k for k, _ in r["choices"]) if r["kind"] == "enum" else "up to %d letters" % r["max"] if r["kind"] == "text" else "%d to %d" % (r["min"], r["max"])
+        print("%-14s %-24s (%s: %s)" % (r["key"], r["value"], r["label"], limits))
+
+
+def parse_changes(items):
+    bad = [x for x in items if "=" not in x]
+    if bad:
+        raise SystemExit("Give KEY=VALUE, not %r." % bad[0])
+    return dict(x.split("=", 1) for x in items)
+
+
+def cmd_mii_details(a):
+    _, save = open_mii_save(a)
+    if a.slot not in used_slots(save):
+        raise SystemExit("Slot %d holds no Mii." % a.slot)
+    show_values(miifile.describe(save, miifile.MII_VALUES, a.slot), a.json)
+    return 0
+
+
+def cmd_save_show(a):
+    show_values(miifile.describe(IslandSave(a).player, miifile.SAVE_VALUES), a.json)
+    return 0
+
+
+def edit_values(a, slot):
+    island = IslandSave(a)
+    if slot is not None and slot not in used_slots(island.mii):
+        raise SystemExit("Slot %d holds no Mii." % slot)
+    try:
+        done = miifile.change(island.player if slot is None else island.mii, miifile.SAVE_VALUES if slot is None else miifile.MII_VALUES, parse_changes(a.change), slot)
+    except ValueError as e:
+        raise SystemExit("%s Nothing was changed." % e)
+    if not done:
+        print("Nothing to change: the save holds those values already.")
+        return 0
+    island.write("before-edit")
+    for label, old, new in done:
+        print("%s: %s -> %s" % (label, old, new))
+    return 0
+
+
+def cmd_mii_edit(a):
+    return edit_values(a, a.slot)
+
+
+def cmd_save_set(a):
+    return edit_values(a, None)
+
+
+def cmd_save_field(a):
+    """Any field of the three saves, by its full name (Player.Money) or its hash (365fab1f): shows its value(s)."""
+    island = IslandSave(a)
+    h = int(a.name, 16) if re.fullmatch(r"[0-9a-fA-F]{8}", a.name) else gamedata.name_hash(a.name)
+    saves = {"Mii.sav": island.mii, "Player.sav": island.player}
+    mp = island.folder / "Map.sav"
+    if mp.is_file():
+        saves["Map.sav"] = gamedata.Save(mp.read_bytes(), island.mii.fields)
+    for name, save in saves.items():
+        if h not in save.table:
+            continue
+        t, v, e = save.table[h]
+        enum = dict(zip(e.get("Values", []), e.get("RawValues", [])))
+        say = lambda x: str(enum.get(x, x)) if enum else str(x)
+        if t in gamedata.INLINE:
+            print("%s %s %08x: %s" % (name, t, h, say(struct.unpack("<f", struct.pack("<I", v))[0] if t == "Float" else struct.unpack("<i", struct.pack("<I", v))[0] if t == "Int" else v)))
+        elif t in ("WString32", "WString64"):
+            print("%s %s %08x: %s" % (name, t, h, miifile.text_of(bytes(save.data[v:v + (64 if t == "WString32" else 128)]))))
+        elif t == "BoolArray" or t in gamedata.WIDTH:
+            n = struct.unpack_from("<I", save.data, v)[0]
+            code = {"IntArray": "<i", "UIntArray": "<I", "EnumArray": "<I", "FloatArray": "<f", "Int64Array": "<q", "UInt64Array": "<Q"}.get(t)
+            print("%s %s %08x, %d entries:" % (name, t, h, n))
+            for i in range(min(n, a.limit)):
+                x = save.get_slot(h, i)
+                print("  [%d] %s" % (i, x if t == "BoolArray" else say(struct.unpack(code, x)[0]) if code else x.rstrip(b"\0").decode("utf-8", "replace") if t == "String64Array" else miifile.text_of(x)))
+        else:
+            print("%s %s %08x (not shown)" % (name, t, h))
+        return 0
+    raise SystemExit("No save field named %s." % a.name)
+
+
 def put_mii(save, record, slot):
-    import secrets
     appearance = bytearray(record[APPEARANCE])
-    appearance[:16] = secrets.token_bytes(16)                # a new create id: a copy is a new Mii
+    appearance[:16] = miifile.new_id()                        # a new id: a copy is a new Mii
     record = dict(record)
     record[APPEARANCE] = bytes(appearance)
     save.put_record(slot, record)
-
 
 def free_slot(save, wanted=None):
     used = set(used_slots(save))
@@ -1168,6 +1623,43 @@ def swap_name(data, old, new):
     return bytes(out), count
 
 
+def name_trees(data):
+    """The name dictionaries of a model or texture file: [(offset of the first entry, [names], [(bit, left, right)])]. An entry is
+    s32 bit, u16 left, u16 right, u64 name (a u16 length and the text); the first one is the root: bit -1 and an empty name."""
+    out, i = [], data.find(b"\xff\xff\xff\xff")
+    while i >= 0:
+        n = struct.unpack_from("<i", data, i - 4)[0] if i >= 8 and i % 8 == 0 else 0
+        if 0 < n < 5000 and i + 16 * (n + 1) <= len(data):
+            entries = [struct.unpack_from("<iHHQ", data, i + 16 * k) for k in range(n + 1)]
+            names = []
+            for bit, left, right, at in entries:
+                size = struct.unpack_from("<H", data, at)[0] if at + 2 <= len(data) else 0xFFFF
+                text = data[at + 2:at + 2 + size]
+                if left > n or right > n or at + 2 + size >= len(data) or data[at + 2 + size] or (not size) != (not names) or not all(32 < c < 127 for c in text):
+                    break
+                names.append(text.decode("ascii"))
+            else:
+                out.append((i, names[1:], [e[:3] for e in entries]))
+        i = data.find(b"\xff\xff\xff\xff", i + 1)
+    return out
+
+
+def rename_look(data, old, new):
+    """swap_name for a name that shares nothing with the old one: the dictionaries the name is in are built again (they compare
+    names bit by bit, so an entry with another name is otherwise not found)."""
+    before = {at: (names, tree) for at, names, tree in name_trees(data)}
+    out, _ = swap_name(data, old, new)
+    out = bytearray(out)
+    for at, names, tree in name_trees(out):
+        if at not in before or before[at][0] == names:
+            continue
+        if bntx.name_tree(before[at][0]) != before[at][1]:
+            raise ValueError("a name list at 0x%x is not built the way the SDK knows" % at)
+        for k, entry in enumerate(bntx.name_tree(names)):
+            struct.pack_into("<iHH", out, at + 16 * k, *entry)
+    return bytes(out)
+
+
 def look_fix_refs(v, old, new):
     """Every model path of the original (Work/Model/.../<old>/output/<old>[_N|_E|_S...].fmdb: a model can hold one model per
     facing, e.g. FamilyRestaurant, _N, _E, _S) and its material animation name, pointed at the copy. (19 Dec 2026: only the
@@ -1292,6 +1784,420 @@ def cmd_place_look(a):
     return 0
 
 
+# ---------------------------------------------------------------- Mii parts (RSDB MiiParts, Mii/PartsOrder)
+# A part is a row of RSDB/MiiParts: its type (Category), its number in that type (PartsIndex, what a Mii's look holds: one byte
+# for everything but hair), its picture or model and its icons. Mii/PartsOrder/<type> lists the numbers in the order of the
+# game's Mii editor. Flat parts (eyes, eyebrows, mouths, ...) are textures of Tex/Pack/MiiParts; hair, heads, noses, glasses, ears
+# and beards are Model/<name> with the pictures Tex/<name>_* and Tex/Lo/<name>. The icons are in Tex/Pack/MiiEditorIcon.
+PARTS_PACK, ICONS_PACK = "Tex/Pack/MiiParts.bntx.zs", "Tex/Pack/MiiEditorIcon.bntx.zs"
+PARTS_TABLE = "RSDB/MiiParts.Product.100.rstbl.byml.zs"
+PARTS_ORDER = "Mii/PartsOrder/%s.mii__PartsOrder.bgyml"
+PART_ROW = "Work/Mii/Parts/%s.mii__Parts.gyml"
+FLAT_PARTS = ("BeardShort", "Eye", "Eyebrow", "EyelashLower", "EyelashUpper", "EyelidLower", "EyelidUpper", "Highlight", "MakeLower",
+              "MakeUpper", "Mouth", "Mustache", "WrinkleLower", "WrinkleUpper")
+SOLID_PARTS = ("Beard", "Ear", "Faceline", "Glass", "Hair", "HairFront", "Nose")     # a model of their own, with its pictures
+PART_LAST, HAIR_LAST = 254, 999                     # the highest number a new part gets (a Mii's look has one byte for it, two for hair)
+
+
+def part_order(romfs, mod, category):
+    """The Mii editor's order of a type, as this mod has it: (its path, the document, the list) or None."""
+    rel = PARTS_ORDER % category
+    if not (Path(romfs) / rel).is_file():
+        return None
+    doc = byml.Document.parse(table_current(romfs, mod, rel))
+    return (rel, doc, doc.root["Order"]) if isinstance(doc.root, dict) and doc.root.get("Order") else None
+
+
+def cmd_part_list(a):
+    romfs = find_romfs(a.romfs)
+    rows = load_rsdb(romfs, "MiiParts").root
+    kinds = {}
+    for r in rows:
+        kinds.setdefault(r["Category"], []).append(r)
+    if not a.type and not a.match:
+        print("%-14s %5s  %s" % ("type", "parts", "copy with part clone"))
+        for k in sorted(kinds):
+            print("%-14s %5d  %s" % (k, len(kinds[k]), "yes" if k in FLAT_PARTS + SOLID_PARTS else "not yet"))
+        print("The parts of one type: ltdkit part list --type Eye")
+        return 0
+    shown = 0
+    print("%-24s %-14s %6s  %s" % ("name", "type", "number", "icon"))
+    for r in sorted(rows, key=lambda r: (r["Category"], r["PartsIndex"])):
+        if (a.type and r["Category"].lower() != a.type.lower()) or (a.match and not fnmatch.fnmatch(r["FileName"].lower(), a.match.lower())):
+            continue
+        print("%-24s %-14s %6d  %s" % (r["FileName"], r["Category"], r["PartsIndex"], r["EditorIconName"] or r["EditorMaskIconName"]))
+        shown += 1
+    print("%d part(s). Copy one under a new name: ltdkit part clone <name> --as <new name> --mod <folder>" % shown)
+    return 0
+
+
+def part_look(old, key):
+    """The name of a copied part's model and pictures: as long as the original's, different for each key."""
+    n, text = murmur3_32(key.encode()), ""
+    while n:
+        n, r = divmod(n, 36)
+        text += "0123456789abcdefghijklmnopqrstuvwxyz"[r]
+    return ("M" + text.ljust(7, "0") + re.sub(r"[^A-Za-z0-9]", "", key) + "0" * len(old))[:len(old)]
+
+
+def cmd_part_clone(a):
+    romfs = Path(find_romfs(a.romfs))
+    new = a.new_key
+    if not PLACE_KEY.fullmatch(new):
+        raise SystemExit("The new name must be letters, digits and _ (start with a letter, at most 48).")
+    stock = load_rsdb(romfs, "MiiParts").root
+    row = next((r for r in stock if r["FileName"].lower() == a.source.strip().lower()), None)
+    if row is None:
+        near = [r["FileName"] for r in stock if a.source.lower() in r["FileName"].lower()][:8]
+        raise SystemExit("No Mii part %r.%s" % (a.source, (" Did you mean: " + ", ".join(near)) if near else " ltdkit part list shows them."))
+    kind = row["Category"]
+    if kind not in FLAT_PARTS + SOLID_PARTS or row["PartsIndex"] < 0:
+        raise SystemExit("%s is a %s: this one can't be copied. These types can: %s." % (row["FileName"], kind, ", ".join(sorted(FLAT_PARTS + SOLID_PARTS))))
+    if not (row["TextureName"] if kind in FLAT_PARTS else row["ModelUnit"]["Fmdb"]):
+        raise SystemExit("%s is the empty %s, so there is nothing to copy." % (row["FileName"], kind))
+    # the lists it goes in: hair is in one with all hair and in one of its kind (back hair with the number of its ribbon: none)
+    lists = [("Hair", 1), ("HairBack", 65536) if row["FileName"].startswith("HairBack") else ("HairAll", 1)] if kind == "Hair" else [(kind, 1)]
+    now = byml.Document.parse(table_current(romfs, a.mod, PARTS_TABLE)).root
+    if any(r["__RowId"] == PART_ROW % new or r["FileName"].lower() == new.lower() for r in now):
+        raise SystemExit("The Mii part %s already exists (in the game, or cloned into this mod before)." % new)
+
+    # its number: the same one every time for the same name, so a Mii keeps its part when the mod is built again
+    first = max(r["PartsIndex"] for r in stock if r["Category"] == kind) + 1
+    last = HAIR_LAST if kind == "Hair" else PART_LAST
+    used = {r["PartsIndex"]: r["FileName"] for r in now if r["Category"] == kind}
+    if a.index is not None:
+        index = a.index
+        if not first <= index <= last or index in used:
+            raise SystemExit("--index must be a free number, %d to %d%s." % (first, last, " (%d is %s's)" % (index, used[index]) if index in used else ""))
+    else:
+        room = last + 1 - first
+        index = next((i for i in (first + (murmur3_32(new.encode()) + n) % room for n in range(room)) if i not in used), None)
+        if index is None:
+            raise SystemExit("All %d free numbers for %s are used by this mod." % (room, kind))
+
+    # its pictures and icons: added to the shared files, painted later
+    added = dict(row, __RowId=PART_ROW % new, FileName=new, PartsIndex=type(row["PartsIndex"])(index), IsVisibleInEditor=True)
+    names = {PARTS_PACK: [("TextureName", "%s"), ("NoLipTextureName", "%s_NoLip")],
+             ICONS_PACK: [("EditorIconName", "MiiEditor_Face_%s_Uit"), ("EditorMaskIconName", "MiiEditor_Face_%scolor_Uit")]}
+    written, copies, pictures = [], {}, []
+    if kind in SOLID_PARTS:
+        del names[PARTS_PACK]
+        old = row["ModelUnit"]["Fmdb"].split("/")[-3]           # Work/Model/Mii/MiiNose/MiiNose03/output/MiiNose03.fmdb
+        look = part_look(old, new)
+        if (romfs / "Model" / (look + ".bfres.zs")).is_file() or (Path(a.mod) / "romfs/Model" / (look + ".bfres.zs")).is_file():
+            raise SystemExit("The name %s is taken: choose another one." % look)
+        for f in [romfs / "Model" / (old + ".bfres.zs")] + sorted((romfs / "Tex").glob(old + "[_.]*")) + sorted((romfs / "Tex/Lo").glob(old + "[_.]*")):
+            rel = f.relative_to(romfs).as_posix()
+            nrel = rel[:-len(f.name)] + look + f.name[len(old):]
+            write_mod_file(a.mod, nrel, rename_look(zs.read(f), old, look))
+            written.append(nrel)
+            copies[nrel] = rel
+            if rel.startswith("Tex/"):
+                pictures.append(nrel)
+        for field in ("ModelUnit", "ModelUnitForHat", "FlippedModelUnit", "FlippedModelUnitForHat"):
+            if isinstance(row.get(field), dict):                 # (a moving hairstyle keeps the original's cloth physics file)
+                added[field] = look_fix_refs(row[field], old, look)
+    for rel, fields in names.items():
+        pack = bntx.Bntx.parse(table_current(romfs, a.mod, rel))
+        have = {x.name for x in pack.textures}
+        for field, shape in fields:
+            if row[field] and row[field] in have:
+                added[field] = shape % new
+                if added[field] in have:
+                    raise SystemExit("The name %s is taken in %s: choose another one." % (added[field], rel))
+                pack.add(added[field], row[field])
+                copies["%s#%s" % (rel, added[field])] = "%s#%s" % (rel, row[field])
+        write_mod_file(a.mod, rel, pack.build())
+        written.append(rel)
+    written.append(add_rows(romfs, a.mod, "MiiParts", [added]))
+    for name, unit in lists:
+        order = part_order(romfs, a.mod, name)
+        if order is not None:
+            rel, doc, numbers = order
+            numbers.append(type(numbers[0])(index * unit))
+            write_mod_file(a.mod, rel, doc.build())
+            written.append(rel)
+    record_copies(a.mod, copies)
+    print("%s -> %s: %s number %d, at the end of the Mii editor's list." % (row["FileName"], new, kind, index))
+    if kind in FLAT_PARTS:
+        print("Paint it:   ltdkit tex export %s --name \"%s*\" --mod %s --out <folder>" % (PARTS_PACK, new, a.mod))
+    elif pictures:
+        print("Paint it:   ltdkit tex export \"Tex/%s_*\" --mod %s --out <folder>   (Tex/Lo/%s is the small version seen from far away)" % (look, a.mod, look))
+    else:
+        print("It has no pictures: only its shape can be changed.")
+    if kind in SOLID_PARTS:
+        print("Reshape it: ltdkit model export %s --mod %s --out <folder>, change the OBJ in Blender, then ltdkit model build <folder> --mod %s" % (look, a.mod, a.mod))
+    print("Its icon:   ltdkit tex export %s --name \"*_%s*\" --mod %s --out <folder>" % (ICONS_PACK, new, a.mod))
+    print("Then edit the PNGs (same size), and: ltdkit tex build <folder> --mod %s" % a.mod)
+    finish_mod(a.mod, romfs, a, written, "the commands you ran")
+    manifest = Path(a.mod) / "mod.json"                    # the launchers check it against the other mods' parts
+    m = json.loads(manifest.read_text(encoding="utf-8"))
+    m["parts"] = [c for c in m.get("parts", []) if c.get("key") != new] + [{"key": new, "type": kind, "index": index}]
+    manifest.write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+# ---------------------------------------------------------------- clothing (RSDB Cloth, ClothModelParam, ClothParam, Price)
+# A piece of clothing is a row of RSDB/Cloth: its key, the key's murmur3, ClothIndex (its slot in the save) and the hashes of
+# its rows in ClothModelParam (model, colours) and ClothParam (season, gender, ...). Its pictures are Tex/<look>_*.bntx.zs and
+# Tex/Lo/<look>*.bntx.zs, where <look> is the model's name, or TextureProjectName when several clothes share one model (52
+# shirts do); its icons are Icon/<key>_NN.bntx.zs and its name is the label <key> in ReplaceMsg/Cloth<Type>_Name.msbt.
+# The save (Player.sav) has 1200 slots of 16 colours; the game's own clothes use slots 0 to 1077.
+CLOTH_SLOTS, CLOTH_COLOURS = 1200, 16
+CLOTH_STATE, CLOTH_COUNT, CLOTH_SEEN, CLOTH_GOT = 0xd273ad77, 0x90b00fdb, 0xf7636547, 0xf35d7ae9      # fields of Player.sav, one entry per slot and colour
+CLOTH_ROWS = {"ModelHash": ("ClothModelParam", "Work/Data/ClothModelParam/%s.data__ClothModelParam.gyml"),
+              "ParamHash": ("ClothParam", "Work/Data/ClothParam/%s.data__ClothParam.gyml")}
+CLOTH_PRICE = "Work/Component/Price/%s.actor__PriceParam.gyml"
+
+
+def cloth_names(romfs):
+    """English names of the clothes: {key: name}."""
+    s, out = load_archive(romfs, "USen"), {}
+    tags = tag_names(s)
+    for n in s.names():
+        if re.fullmatch(r"ReplaceMsg/Cloth[A-Za-z]+_Name\.msbt", n):
+            m = msbt.Msbt.parse(s.get(n), tags)
+            out.update((m.label_of(i), re.sub(r"\{\{[^}]*\}\}", "", x).strip()) for i, x in enumerate(m.texts))
+    return out
+
+
+def cmd_cloth_list(a):
+    romfs = find_romfs(a.romfs)
+    names = cloth_names(romfs)
+    models = {r["__RowId"]: r for r in load_rsdb(romfs, "ClothModelParam").root}
+    prices = {r["__RowId"]: r.get("Price") for r in load_rsdb(romfs, "Price").root}
+    shown = 0
+    print("%-44s %-10s %7s %7s  %-6s %s" % ("key", "type", "colours", "price", "model", "name"))
+    for r in load_rsdb(romfs, "Cloth").root:
+        key, en = r["__RowId"], names.get(r["__RowId"], "")
+        if r["Usage"] != "Cloth" or (a.match and not any(fnmatch.fnmatch(x.lower(), a.match.lower()) for x in (key, en))):
+            continue
+        m = models[r["ModelHash"]]
+        price = prices.get(CLOTH_PRICE % r["PriceKey"])
+        print("%-44s %-10s %7d %7s  %-6s %s" % (key, r["Type"], len(m["ColorVariation"]), "" if price is None else price,
+                                               "own" if m["ModelUnit"]["ModelResName"] == key else "shared", en))
+        shown += 1
+    print("%d piece(s) of clothing. Copy one under a new key: ltdkit cloth clone <key> --as <new key> --mod <folder>" % shown)
+    return 0
+
+
+def cloth_look(old, key):
+    """The copy's picture (and model) name: as long as the original's and with its ending, see look_name; different for each key."""
+    keep = min(8, len(old) // 2)
+    room = len(old) - keep
+    return ("Mod%08x" % murmur3_32(key.encode()) + re.sub(r"[^A-Za-z0-9]", "", key) + "0" * room)[:room] + old[-keep:]
+
+
+def cloth_file_colour(name, look):
+    """The colour a picture file belongs to (<look>_Body_Alb.03.bntx.zs, <look>.03.bntx.zs: 3), None for all colours."""
+    m = re.fullmatch(re.escape(look) + r"(?:_[A-Za-z0-9_]+)?\.(\d\d)\.bntx\.zs", name)
+    return int(m.group(1)) if m else None
+
+
+def add_rows(romfs, mod, table, rows):
+    """Rows added to a table of the mod (as an earlier step left it, else the game's), in the table's order."""
+    rel = "RSDB/%s.Product.100.rstbl.byml.zs" % table
+    doc = byml.Document.parse(table_current(romfs, mod, rel))
+    doc.root = sorted(doc.root + rows, key=row_order)
+    write_mod_file(mod, rel, doc.build())
+    return rel
+
+
+def row_order(r):
+    k = r["__RowId"]
+    return (0, k, b"") if isinstance(k, int) else (1, 0, k.encode())
+
+
+def cmd_cloth_clone(a):
+    romfs = Path(find_romfs(a.romfs))
+    new = a.new_key
+    if not PLACE_KEY.fullmatch(new):
+        raise SystemExit("The new key must be letters, digits and _ (start with a letter, at most 48).")
+    table = lambda name: byml.Document.parse(table_current(romfs, a.mod, "RSDB/%s.Product.100.rstbl.byml.zs" % name)).root
+    clothes = table("Cloth")
+    names = cloth_names(romfs)
+    stock = {r["__RowId"]: r for r in load_rsdb(romfs, "Cloth").root}
+    src = a.source if a.source in stock else next((k for k, n in names.items() if k in stock and n.lower() == a.source.strip().lower()), None)
+    if src is None:
+        near = [k for k in stock if a.source.lower() in k.lower() or a.source.lower() in names.get(k, "").lower()][:8]
+        raise SystemExit("No clothing %r.%s" % (a.source, (" Did you mean: " + ", ".join(near)) if near else " ltdkit cloth list shows it."))
+    row = stock[src]
+    if row["Usage"] != "Cloth":
+        raise SystemExit("%s is not a normal piece of clothing (%s), so it can't be copied." % (src, row["Usage"]))
+    if any(r["__RowId"] == new or r["KeyHash"] == murmur3_32(new.encode()) for r in clothes):
+        raise SystemExit("Clothing %s already exists (in the game, or cloned into this mod before)." % new)
+
+    # its slot in the save: the same one every time for the same key, so a wardrobe stays right when the mod is built again
+    first = max(r["ClothIndex"] for r in stock.values()) + 1
+    used = {r["ClothIndex"]: r["__RowId"] for r in clothes}
+    if a.index is not None:
+        index = a.index
+        if not first <= index < CLOTH_SLOTS or index in used:
+            raise SystemExit("--index must be a free slot, %d to %d%s." % (first, CLOTH_SLOTS - 1, " (%d is %s's)" % (index, used[index]) if index in used else ""))
+    else:
+        free = [first + (murmur3_32(new.encode()) + i) % (CLOTH_SLOTS - first) for i in range(CLOTH_SLOTS - first)]
+        index = next((i for i in free if i not in used), None)
+        if index is None:
+            raise SystemExit("All %d free clothing slots are used by this mod." % (CLOTH_SLOTS - first))
+
+    model = next(r for r in load_rsdb(romfs, "ClothModelParam").root if r["__RowId"] == row["ModelHash"])
+    colours = len(model["ColorVariation"])
+    if a.colors is not None:
+        if not 1 <= a.colors <= colours:
+            raise SystemExit("--colors: %s has %d colour(s), so 1 to %d." % (src, colours, colours))
+        colours = a.colors
+    written, copies = [], {}
+
+    def put(rel, data, source):
+        write_mod_file(a.mod, rel, data)
+        written.append(rel)
+        copies[rel] = source
+
+    # its own pictures, and its own model when no other piece uses the original's
+    unit = dict(model["ModelUnit"])
+    shared = bool(unit["TextureProjectName"])
+    old = unit["TextureProjectName"] or unit["ModelResName"]
+    look = cloth_look(old, new)
+    if list((romfs / "Tex").glob(look + "*")) or (romfs / "Model" / (look + ".bfres.zs")).is_file():
+        raise SystemExit("The name %s is taken in the game: choose another key." % look)
+    if shared:
+        unit["TextureProjectName"] = look
+    else:
+        data, _ = swap_name(zs.read(romfs / "Model" / (old + ".bfres.zs")), old, look)
+        put("Model/%s.bfres.zs" % look, data, "Model/%s.bfres.zs" % old)
+        unit = {k: v.replace("/" + old + "/", "/" + look + "/").replace("/output/" + old, "/output/" + look) if k.startswith("Fmdb")
+                else look + v[len(old):] if k.startswith("Model") and v.startswith(old) else v for k, v in unit.items()}
+    pictures = 0
+    for f in sorted((romfs / "Tex").glob(old + "*.bntx.zs")) + sorted((romfs / "Tex" / "Lo").glob(old + "*.bntx.zs")):
+        if f.name[len(old)] not in "_." or (cloth_file_colour(f.name, old) or 0) >= colours:
+            continue
+        rel = f.relative_to(romfs).as_posix()
+        data, _ = swap_name(zs.read(f), old, look)
+        put(rel[:-len(f.name)] + look + f.name[len(old):], data, rel)
+        pictures += 1
+    renamed_icons = True
+    for i in range(colours):
+        rel = "Icon/%s_%02d.bntx.zs" % (src, i)
+        if (romfs / rel).is_file():
+            data, ok = rename_bntx_texture(zs.read(romfs / rel), "%s_%02d" % (src, i), "%s_%02d" % (new, i))
+            renamed_icons = renamed_icons and ok
+            put("Icon/%s_%02d.bntx.zs" % (new, i), data, rel)
+
+    # its rows
+    added = dict(row, __RowId=new, KeyHash=type(row["KeyHash"])(murmur3_32(new.encode())), PriceKey=new)
+    added["ClothIndex"], added["OldClothIndex"] = type(row["ClothIndex"])(index), type(row["OldClothIndex"])(-1)
+    for field, (name, path) in CLOTH_ROWS.items():
+        base = next(r for r in load_rsdb(romfs, name).root if r["__RowId"] == row[field])
+        added[field] = type(row[field])(murmur3_32((path % new).encode()))
+        copy = dict(base, __RowId=type(base["__RowId"])(added[field]))
+        if name == "ClothModelParam":
+            copy["ModelUnit"], copy["ColorVariation"] = unit, base["ColorVariation"][:colours]
+        written.append(add_rows(romfs, a.mod, name, [copy]))
+    written.append(add_rows(romfs, a.mod, "Cloth", [added]))
+    price = next((r for r in load_rsdb(romfs, "Price").root if r["__RowId"] == CLOTH_PRICE % row["PriceKey"]), None)
+    if price is not None:
+        copy = dict(price, __RowId=CLOTH_PRICE % new)
+        if a.price is not None:
+            copy["Price"] = type(price["Price"])(a.price)
+        written.append(add_rows(romfs, a.mod, "Price", [copy]))
+    elif a.price is not None:
+        print("Note: %s has no price in the game, so --price changed nothing." % src)
+
+    # its name, in every language the game has (word information such as "a / an" is taken over from the original)
+    file = "ReplaceMsg/Cloth%s_Name.msbt" % row["Type"]
+    for lang in [a.lang] if a.lang else LANGS:
+        try:
+            rel = "Mals/" + mals_path(romfs, lang).name
+        except SystemExit:
+            continue                               # (a dump without this language)
+        s = sarc.Sarc.parse(table_current(romfs, a.mod, rel))
+        if file not in s.names():
+            continue
+        m = msbt.Msbt.parse(s.get(file), tag_names(s))
+        try:
+            text = m.texts[m.index_of(src)]
+        except KeyError:
+            continue
+        if a.title:
+            text = re.match(r"(?:\{\{[^}]*\}\})*", text).group(0) + a.title
+        m.add(new, text)
+        s.set(file, m.build())
+        write_mod_file(a.mod, rel, s.build())
+        written.append(rel)
+
+    print("%s -> %s: slot %d, %d colour(s), %s, %d picture file(s)." % (src, new, index, colours, "the shared model %s" % unit["ModelResName"] if shared and unit["ModelResName"]
+          else "no model (it is painted on the body)" if shared else "a model of its own (%s)" % look, pictures))
+    if not renamed_icons:
+        print("Note: the icons' textures keep the name %s_NN inside (the new key is longer); they work the same." % src)
+    print("Paint it:   ltdkit tex export \"Tex/%s_*\" --mod %s --out <folder>, edit the PNGs (same size), then ltdkit tex build <folder> --mod %s" % (look, a.mod, a.mod))
+    print("Its icons:  ltdkit tex export \"Icon/%s_*\" --mod %s --out <folder>   (Tex/Lo/%s* is the small version seen from far away)" % (new, a.mod, look))
+    record_copies(a.mod, copies)
+    finish_mod(a.mod, romfs, a, written, "the commands you ran")
+    manifest = Path(a.mod) / "mod.json"                    # the launcher puts it in the island's wardrobe before a visit
+    m = json.loads(manifest.read_text(encoding="utf-8"))
+    m["clothes"] = [c for c in m.get("clothes", []) if c.get("key") != new] + [{"key": new, "index": index, "colors": colours, "give": a.give}]
+    manifest.write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
+    print("mod.json: LTDLauncher puts %s in the island's wardrobe before the first visit with this mod." % ("%d of each colour" % a.give if a.give else "it"))
+    return 0
+
+
+def cloth_entries(mods):
+    """[(key, slot, colours, how many to give)] of mods' mod.json files; refuses two pieces in one slot."""
+    out, slots = [], {}
+    for mod in mods:
+        m = read_manifest(mod)
+        if m is None:
+            raise SystemExit("%s has no mod.json." % mod)
+        for c in m.get("clothes") or []:
+            key, index, colours, give = (c.get("key"), c.get("index"), c.get("colors"), c.get("give", 1)) if isinstance(c, dict) else (None,) * 4
+            if not isinstance(key, str) or not PLACE_KEY.fullmatch(key) or any(type(x) is not int for x in (index, colours, give)) \
+                    or not 0 <= index < CLOTH_SLOTS or not 1 <= colours <= CLOTH_COLOURS or not 0 <= give <= 999:
+                raise SystemExit("%s: mod.json \"clothes\" is not valid (ltdkit cloth clone writes it)." % (m.get("name") or mod))
+            other = slots.setdefault(index, (key, m.get("name") or str(mod)))
+            if other[0] != key:
+                raise SystemExit("%s (%s) and %s (%s) use the same clothing slot, %d. Untick one of the mods, or build one again with ltdkit cloth clone --index <another slot>."
+                                 % (other[0], other[1], key, m.get("name") or mod, index))
+            if (key, index, colours, give) not in out:
+                out.append((key, index, colours, give))
+    return out
+
+
+def cmd_cloth_unlock(a):
+    """Puts mods' clothes in an island's wardrobe, once: a colour the island has met already keeps its state and count."""
+    import time
+    romfs = Path(find_romfs(a.romfs))
+    entries = cloth_entries(a.mod)
+    if not entries:
+        print("No clothes in %s." % ", ".join(a.mod))
+        return 0
+    stock = {r["ClothIndex"]: r["__RowId"] for r in load_rsdb(romfs, "Cloth").root}
+    path, save = player_save(a.profile, romfs)
+    lock, got = murmur3_32(b"Lock"), murmur3_32(b"Obtained")
+    at = {}
+    for field in (CLOTH_STATE, CLOTH_COUNT, CLOTH_SEEN, CLOTH_GOT):
+        if field not in save.table or struct.unpack_from("<I", save.data, save.table[field][1])[0] != CLOTH_SLOTS * CLOTH_COLOURS:
+            raise SystemExit("This save has no clothing list the SDK knows (field %08x)." % field)
+        at[field] = save.table[field][1] + 4
+    done, now = 0, int(time.time())
+    for key, index, colours, give in entries:
+        if index in stock:
+            raise SystemExit("%s: slot %d belongs to the game's own %s." % (key, index, stock[index]))
+        fresh = 0
+        for i in range(index * CLOTH_COLOURS, index * CLOTH_COLOURS + colours):
+            if struct.unpack_from("<I", save.data, at[CLOTH_STATE] + 4 * i)[0] != lock:
+                continue
+            struct.pack_into("<I", save.data, at[CLOTH_STATE] + 4 * i, got)
+            struct.pack_into("<i", save.data, at[CLOTH_COUNT] + 4 * i, give)
+            struct.pack_into("<Q", save.data, at[CLOTH_SEEN] + 8 * i, now)
+            struct.pack_into("<Q", save.data, at[CLOTH_GOT] + 8 * i, now)
+            fresh += 1
+        done += fresh
+        print("%s: %s" % (key, "%d colour(s) put in the wardrobe, %d of each." % (fresh, give) if fresh else "on this island already, nothing to do."))
+    if done:
+        write_player_save(path, save)
+    return 0
+
+
 # The island's unlock list (Player.sav): field 26a4a909, 512 slots of actor-name hashes (murmur3), with per-slot companion
 # fields of the same size beside it (two Lock/New/Arrived/Opened/Obtained states, flags, counters, 64-bit values). The build
 # menu offers only what is in this list (19 Dec 2026: a cloned place's data loaded, but it was not offered).
@@ -1299,17 +2205,7 @@ UNLOCK_LIST = 0x26a4a909
 _ELEM = {"BoolArray": 0, "IntArray": 4, "UIntArray": 4, "EnumArray": 4, "FloatArray": 4, "Int64Array": 8, "UInt64Array": 8}
 
 
-def murmur3_32(data, seed=0):
-    c1, c2, h, n = 0xcc9e2d51, 0x1b873593, seed, len(data) // 4
-    def mix(k):
-        k = (k * c1) & 0xffffffff; k = ((k << 15) | (k >> 17)) & 0xffffffff; return (k * c2) & 0xffffffff
-    for i in range(n):
-        h ^= mix(struct.unpack_from("<I", data, i * 4)[0]); h = ((h << 13) | (h >> 19)) & 0xffffffff; h = (h * 5 + 0xe6546b64) & 0xffffffff
-    tail = data[n * 4:]
-    if tail:
-        h ^= mix(int.from_bytes(tail, "little"))
-    h ^= len(data); h ^= h >> 16; h = (h * 0x85ebca6b) & 0xffffffff; h ^= h >> 13; h = (h * 0xc2b2ae35) & 0xffffffff
-    return h ^ (h >> 16)
+murmur3_32 = gamedata.murmur3_32
 
 
 def unlock_slots(save):
@@ -1894,8 +2790,6 @@ def cmd_mii_editor_data(a):
             if r is None:
                 continue
             icon = r.get("EditorIconName", "") or ""
-            if cat == "HairAll" and icon and "HairAll" not in icon:
-                icon = icon.replace("MiiEditor_Face_Hair", "MiiEditor_Face_HairAll")
             entries.append({"index": i, "icon": icon, "name": r.get("FileName", "")})
             if icon:
                 want.add(icon)
@@ -2008,6 +2902,41 @@ LTD_EXPORT int tomo_mod_init(const LtdApi *a) {
 '''
 
 
+def linux_clang():
+    import shutil
+    clang = os.environ.get("RECOMP_CLANG") or shutil.which("clang")
+    if not clang:
+        raise SystemExit("clang is missing: install it with your package manager (LTDLauncher's linux/install.sh does).")
+    return clang
+
+
+def build_plugin_linux(mod, srcs):
+    """plugin.so from the same sources: the port loads it on Linux as it loads plugin.dll on Windows."""
+    clang = linux_clang()
+    obj_dir = mod / "code" / "obj"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    objs = []
+    flags = ["-O2", "-fPIC", "-fvisibility=hidden", "-fms-extensions", "-fdeclspec", "-I", str(CODEMOD / "include"), "-Wall", "-Wno-unused-function", "-Wno-format", "-c"]
+    for s in srcs:
+        o = obj_dir / (s.name + ".o")
+        lang = ["-xc++", "-std=c++17", "-fno-exceptions", "-fno-rtti"] if s.suffix == ".cpp" else ["-std=gnu11"]
+        r = subprocess.run([clang] + flags + lang + [str(s), "-o", str(o)], capture_output=True, text=True)
+        out = (r.stdout + r.stderr).strip()
+        if out:
+            print(out)
+        if r.returncode:
+            raise SystemExit("%s did not compile." % s.name)
+        objs.append(o)
+    so = mod / PLUGIN
+    r = subprocess.run([clang, "-shared", "-Wl,-z,defs", "-o", str(so)] + [str(o) for o in objs] + ["-lm", "-lc"], capture_output=True, text=True)
+    out = (r.stdout + r.stderr).strip()
+    if out:
+        print(out)
+    if r.returncode or not so.exists():
+        raise SystemExit("plugin.so did not link.")
+    return so
+
+
 def find_llvm():
     for base in (HERE.parent / "native-test" / "upstream" / "deps" / "llvm" / "bin", Path(os.environ["LTD_LLVM"]) if os.environ.get("LTD_LLVM") else None):
         if base and (base / "clang.exe").exists() and (base / "lld-link.exe").exists():
@@ -2076,6 +3005,13 @@ def cmd_code_build(a):
     srcs = sorted((mod / "code" / "src").glob("*.c")) + sorted((mod / "code" / "src").glob("*.cpp"))
     if not srcs:
         raise SystemExit("No sources in %s (ltdkit code new --mod %s makes one)." % (mod / "code" / "src", mod))
+    if not WINDOWS:
+        so = build_plugin_linux(mod, srcs)
+        if b"tomo_mod_init" not in so.read_bytes():
+            raise SystemExit("plugin.so has no tomo_mod_init: write LTD_EXPORT int tomo_mod_init(const LtdApi *api) { ... }")
+        code_manifest(mod, m)
+        print("Built %s (%d KB); mod.json kind %s." % (so, (so.stat().st_size + 1023) // 1024, m["kind"]))
+        return
     clang, lld = find_llvm()
     obj_dir = mod / "code" / "obj"
     obj_dir.mkdir(parents=True, exist_ok=True)
@@ -2121,18 +3057,23 @@ COMPILING = False                                 # set by cmd_compile: the step
 RECIPE_STEPS = {                                  # do -> (ltdkit words, positional field, the step's input folder field)
     "place clone": (["place", "clone"], "source", None),
     "place look": (["place", "look"], "key", None),
+    "cloth clone": (["cloth", "clone"], "source", None),
+    "part clone": (["part", "clone"], "source", None),
+    "layout clone": (["layout", "clone"], "source", None),
     "ai clone": (["ai", "clone"], "behaviour", None),
     "text build": (["text", "build"], "dir", "dir"),
     "data build": (["data", "build"], "dir", "dir"),
     "tex build": (["tex", "build"], "dir", "dir"),
+    "model build": (["model", "build"], "dir", "dir"),
     "sound build": (["sound", "build"], "dir", "dir"),
     "code build": (None, None, None),
     "files": (None, "dir", "dir"),
 }
-PACK_TYPES = {"text build": (".txt",), "data build": (".json",), "tex build": (".png",), "sound build": (".wav",),
+PACK_TYPES = {"text build": (".txt",), "data build": (".json",), "tex build": (".png",), "model build": (".obj",), "sound build": (".wav",),
               "files": None}          # files: any type, but never a copy of a game file
 CODE_TYPES = (".c", ".cpp", ".h", ".hpp")
 PACK_EXTRA = ("README.md", "README.txt", "LICENSE", "LICENSE.txt", "icon.png", "clock.txt", "settings.txt")
+PACK_MIIS, MII_TYPES = "miis", (".ltd", ".ltdmii")     # Mii files a code mod reads
 PACK_LIMITS = (4000, 64 << 20, 256 << 20)         # files, one file, all files (uncompressed)
 
 
@@ -2142,7 +3083,7 @@ def default_recipe(src):
     if text.is_dir():
         for lang in sorted(p.name for p in text.iterdir() if p.is_dir() and p.name in LANGS):
             steps.append({"do": "text build", "dir": "text/" + lang, "lang": lang})
-    for do, folder in (("data build", "data"), ("tex build", "tex"), ("sound build", "sound"), ("files", "files")):
+    for do, folder in (("data build", "data"), ("tex build", "tex"), ("model build", "model"), ("sound build", "sound"), ("files", "files")):
         if (src / folder).is_dir():
             steps.append({"do": do, "dir": folder})
     if (src / "code" / "src").is_dir() or (src / "plugin.dll").is_file():
@@ -2290,16 +3231,26 @@ def pack_tex(romfs, src, folder):
         parts = png.relative_to(folder).parts
         cut = next((i for i in range(1, len(parts)) if (Path(romfs) / Path(*parts[:i])).is_file() or (Path(src) / "romfs" / Path(*parts[:i])).is_file()), None)
         same = False
-        if cut is not None and (Path(romfs) / Path(*parts[:cut])).is_file():
+        rel = "/".join(parts[:cut]) if cut is not None else None
+        if rel is not None and not (Path(romfs) / rel).is_file():
+            rel = recorded_copies(src).get(rel)              # a copy place look / cloth clone made: compared with what it copies
+        if rel is not None and (Path(romfs) / rel).is_file():
             try:
-                containers, _ = open_textures(romfs, "/".join(parts[:cut]))
-                t = dict(containers)["/".join(parts[cut:-1])].get(png.stem)
+                containers, _ = open_textures(romfs, rel)
+                b = dict(containers)["/".join(parts[cut:-1])]
+                like = recorded_copies(src).get("%s#%s" % (rel, png.stem))      # a texture part clone added to a shared file
+                t = b.get(like.split("#", 1)[1]) if like else b.textures[0] if rel != "/".join(parts[:cut]) and len(b.textures) == 1 else b.get(png.stem)
                 same = Image.open(png).convert("RGBA").tobytes() == t.image().tobytes()
             except (KeyError, ValueError, OSError):
                 same = False
         if not same:
             keep.append(png)
     return keep
+
+
+def mod_miis(folder):
+    miis = Path(folder) / PACK_MIIS
+    return [p for p in sorted(miis.iterdir()) if p.is_file() and p.suffix.lower() in MII_TYPES] if miis.is_dir() else []
 
 
 def cmd_pack(a):
@@ -2349,6 +3300,11 @@ def cmd_pack(a):
             for p in keep:
                 files[d + "/" + p.relative_to(folder).as_posix()] = p.read_bytes()
             report.append("textures: %d changed PNG(s)" % len(keep))
+        elif do == "model build":
+            for rel, _, model, meshes, p in changed_shapes(romfs, src, folder, recorded_copies(src)):
+                if meshes:
+                    files[d + "/" + p.relative_to(folder).as_posix()] = bfres.to_obj(meshes).encode("utf-8")
+            report.append("models: %d with new shapes" % sum(1 for k in files if k.startswith(d + "/")))
         elif do == "sound build":
             for p in sorted(folder.rglob("*.wav")):
                 files[d + "/" + p.relative_to(folder).as_posix()] = p.read_bytes()
@@ -2368,6 +3324,12 @@ def cmd_pack(a):
     for extra in PACK_EXTRA:
         if (src / extra).is_file():
             files[extra] = (src / extra).read_bytes()
+    for p in mod_miis(src):
+        try:
+            miifile.Mii.read(p)
+        except (ValueError, OSError) as e:
+            raise SystemExit("%s/%s: %s" % (PACK_MIIS, p.name, e))
+        files["%s/%s" % (PACK_MIIS, p.name)] = p.read_bytes()
     manifest = dict(m)
     for k in ("compiledFrom", "kind", "entryPoint"):
         manifest.pop(k, None)
@@ -2440,9 +3402,11 @@ def cmd_compile(a):
                 if (src / "code" / "src").is_dir():
                     shutil.copytree(src / "code" / "src", out / "code" / "src")
                     rc = main(["code", "build", str(out)])
-                elif (src / "plugin.dll").is_file():
-                    shutil.copyfile(src / "plugin.dll", out / "plugin.dll")
+                elif (src / PLUGIN).is_file():
+                    shutil.copyfile(src / PLUGIN, out / PLUGIN)
                     rc = 0
+                elif (src / "plugin.dll").is_file():
+                    raise SystemExit("This mod only holds a Windows plugin.dll and no source code, so it cannot run on Linux. Ask its author to pack it with the source (ltdkit pack does).")
                 else:
                     raise SystemExit("code build: the package has no code.")
             elif step["do"] == "files":
@@ -2460,7 +3424,7 @@ def cmd_compile(a):
                 rc = main(argv)
             if rc not in (0, None):
                 print("  (this step changed nothing)")
-        romfs_dir, dll = (out / "romfs").is_dir(), (out / "plugin.dll").is_file()
+        romfs_dir, dll = (out / "romfs").is_dir(), (out / PLUGIN).is_file()
         built = read_manifest(out)
         built["kind"] = "mixed" if romfs_dir and dll else "native" if dll else "romfs"
         built["entryPoint"] = "plugin.dll" if dll else "romfs"
@@ -2470,6 +3434,9 @@ def cmd_compile(a):
         for extra in PACK_EXTRA:
             if (src / extra).is_file() and not (out / extra).exists():
                 shutil.copyfile(src / extra, out / extra)
+        for p in mod_miis(src):
+            (out / PACK_MIIS).mkdir(exist_ok=True)
+            shutil.copyfile(p, out / PACK_MIIS / p.name)
         shutil.rmtree(out / "code" / "obj", ignore_errors=True)
         into.mkdir(parents=True, exist_ok=True)
         if final.exists():
@@ -2489,6 +3456,53 @@ def cmd_compile(a):
 # and every mod's size table gets the merged file's entry.
 class MergeClash(Exception):
     pass
+
+
+def merge_lists(base, lists):
+    """Several mods' versions of a list, when each only added to its end: the base with all additions; else None."""
+    if not all(isinstance(x, list) and x[:len(base)] == base for x in lists):
+        return None
+    out = list(base)
+    for x in lists:
+        out += [v for v in x[len(base):] if v not in out]
+    return out
+
+
+def merge_textures(base_raw, raws, names, rel):
+    """Several mods' versions of one texture file: every changed or added texture; a texture two mods paint differently is a clash."""
+    base = bntx.Bntx.parse(base_raw)
+    old = {x.name: x for x in base.textures}
+    owners = {}
+    for raw, name in zip(raws, names):
+        for x in bntx.Bntx.parse(raw).textures:
+            was = old.get(x.name)
+            if was is not None and (was.width, was.height, was.gfx, was.blob) == (x.width, x.height, x.gfx, x.blob):
+                continue
+            if x.name in owners:
+                if owners[x.name][0].blob != x.blob:
+                    raise MergeClash("%s, picture %s: changed by %s and %s" % (rel, x.name, owners[x.name][1], name))
+                continue
+            owners[x.name] = (x, name)
+    for x, name in owners.values():
+        if x.name not in old:
+            base.adopt(x)
+        elif (old[x.name].width, old[x.name].height, old[x.name].gfx, old[x.name].mips) == (x.width, x.height, x.gfx, x.mips):
+            old[x.name].blob = x.blob
+        else:
+            raise MergeClash("%s, picture %s: %s changed its size or format" % (rel, x.name, name))
+    return base.build()
+
+
+def check_parts(rows, base):
+    """Two mods' Mii parts with the same number: a Mii could not tell them apart. (Some of the game's hidden parts share -1.)"""
+    seen, game = {}, {r["__RowId"] for r in base}
+    for r in rows:
+        if r["PartsIndex"] < 0 or r["__RowId"] in game:
+            continue
+        other = seen.setdefault((r["Category"], r["PartsIndex"]), r["FileName"])
+        if other != r["FileName"]:
+            raise MergeClash("the Mii parts %s and %s have the same number (%s %d); build one of them again with ltdkit part clone --index <another number>"
+                             % (other, r["FileName"], r["Category"], r["PartsIndex"]))
 
 
 def _overlay(acc, patch, path, owner, owners):
@@ -2527,7 +3541,7 @@ def merge_byml_roots(base, roots, names):
             removed.update(spec.get("remove", []))
         out = [bymljson.merge(rows[rid], changes[rid]) if rid in changes else rows[rid] for rid in order if rid not in removed]
         out += [new for new, _ in added.values()]
-        out.sort(key=lambda r: r["__RowId"].encode())
+        out.sort(key=row_order)
         return out
     acc, owners = {}, {}
     if not isinstance(base, dict):
@@ -2535,9 +3549,16 @@ def merge_byml_roots(base, roots, names):
         if len({bymljson.dumps(r) for r in firsts}) > 1:
             raise MergeClash("the whole file differs in %s" % " and ".join(n for r, n in zip(roots, names) if r != base))
         return firsts[0] if firsts else base
+    longer = {}
+    for k, v in base.items():                                # lists such as Mii/PartsOrder's: every mod's additions
+        lists = [r[k] for r in roots if isinstance(r, dict) and r.get(k) != v]
+        if isinstance(v, list) and len(lists) > 1 and (both := merge_lists(v, lists)) is not None:
+            longer[k] = both
     for root, name in zip(roots, names):
-        _overlay(acc, minimal_patch(base, root), "$", name, owners)
-    return bymljson.merge(base, acc)
+        _overlay(acc, minimal_patch(base, {k: base[k] if k in longer else v for k, v in root.items()} if longer else root), "$", name, owners)
+    out = bymljson.merge(base, acc)
+    out.update(longer)
+    return out
 
 
 def merge_msbt_files(base_raw, raws, names, tags):
@@ -2603,7 +3624,11 @@ def merge_file(romfs, rel, blobs, names):
     elif base[:2] in (b"BY", b"YB"):
         doc = byml.Document.parse(base)
         doc.root = merge_byml_roots(doc.root, [byml.Document.parse(r).root for r in raw], names)
+        if rel == PARTS_TABLE:
+            check_parts(doc.root, byml.Document.parse(base).root)
         out = doc.build()
+    elif base[:4] == b"BNTX":
+        out = merge_textures(base, raw, names, rel)
     else:
         raise MergeClash("%s: changed by %s (this kind of file cannot be combined)" % (rel, " and ".join(names)))
     return zs.compress(out) if rel.endswith(".zs") else out
@@ -2671,6 +3696,9 @@ def cmd_merge_stage(a):
 
 
 def main(argv=None):
+    for s in (sys.stdout, sys.stderr):                        # a Mii's name in letters this console does not have is no reason to stop
+        if hasattr(s, "reconfigure"):
+            s.reconfigure(errors="replace")
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--romfs", help="your dumped romfs folder (default: the project's native-test/build/state.json)")
     top = p.add_subparsers(dest="area", required=True)
@@ -2704,6 +3732,16 @@ def main(argv=None):
     db.add_argument("--id"); db.add_argument("--name"); db.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"])
     db.set_defaults(fn=cmd_data_build)
 
+    lay = top.add_parser("layout", help="the game's menus: their pieces, and copies of them (one more button, text or picture)").add_subparsers(dest="cmd", required=True)
+    las = lay.add_parser("show", help="the pieces of a menu")
+    las.add_argument("name", help="a file of Layout/, e.g. MiiEditor_Global"); las.add_argument("--mod", help="as this mod has it"); las.set_defaults(fn=cmd_layout_show)
+    lac = lay.add_parser("clone", help="copy a piece under a new name, right after the original")
+    lac.add_argument("pane", help="the piece to copy, e.g. L_BtnGlobal_02"); lac.add_argument("--layout", required=True); lac.add_argument("--as", dest="key", required=True)
+    lac.add_argument("--move", nargs=2, type=float, metavar=("X", "Y"), help="how far from the original (the screen is 1920 x 1080; y goes up)")
+    lac.add_argument("--hidden", action="store_true", help="not shown until a code mod shows it"); lac.add_argument("--mod", required=True)
+    lac.add_argument("--code-text", action="store_true", help="a code mod fills in its text (else it shows the original's, or none)")
+    lac.add_argument("--id"); lac.add_argument("--name"); lac.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"]); lac.set_defaults(fn=cmd_layout_clone)
+
     tex = top.add_parser("tex", help="textures (BNTX in Tex/ and the layout archives)").add_subparsers(dest="cmd", required=True)
     tf = tex.add_parser("find", help="texture files and layout textures whose name contains a text")
     tf.add_argument("text"); tf.add_argument("--limit", type=int, default=40); tf.set_defaults(fn=cmd_tex_find)
@@ -2712,6 +3750,7 @@ def main(argv=None):
     te = tex.add_parser("export", help="textures as PNG (as the game samples them)")
     te.add_argument("pattern", help="romfs path or pattern, e.g. 'Layout/Balloon_Icon_00*'"); te.add_argument("--out", required=True)
     te.add_argument("--max", type=int, default=100)
+    te.add_argument("--name", help="only the textures with this name or pattern, e.g. 'Title_WW_*'")
     te.add_argument("--mod", help="also (and first) the texture files of this mod, e.g. the copies ltdkit place look made")
     te.set_defaults(fn=cmd_tex_export)
     tb = tex.add_parser("build", help="build a romfs mod from edited PNGs")
@@ -2720,7 +3759,7 @@ def main(argv=None):
     tb.set_defaults(fn=cmd_tex_build)
 
     mi = top.add_parser("mii", help="the Miis of a save (Mii.sav): list, export, import, duplicate").add_subparsers(dest="cmd", required=True)
-    for name, fn, hlp in (("list", cmd_mii_list, "the Miis of a save"), ("export", cmd_mii_export, "one Mii as a .ltdmii file"),
+    for name, fn, hlp in (("list", cmd_mii_list, "the Miis of a save"), ("export", cmd_mii_export, "one Mii as a .ltdmii file (or .ltd, ShareMii's kind)"),
                           ("import", cmd_mii_import, "a .ltdmii file into a free slot"), ("duplicate", cmd_mii_duplicate, "copy a Mii into a free slot")):
         sp = mi.add_parser(name, help=hlp)
         sp.add_argument("--profile", required=True, help="the profile folder (holding save\\Mii.sav)")
@@ -2730,6 +3769,21 @@ def main(argv=None):
         if name == "import": sp.add_argument("file"); sp.add_argument("--slot", type=int)
         if name == "duplicate": sp.add_argument("--to", type=int)
         sp.set_defaults(fn=fn)
+    mr = mi.add_parser("replace", help="put a Mii file (.ltdmii, or ShareMii's .ltd) over a resident: its home, friends and level stay")
+    mr.add_argument("slot", type=int); mr.add_argument("file"); mr.add_argument("--profile", required=True); mr.set_defaults(fn=cmd_mii_replace)
+    mf = mi.add_parser("info", help="what a Mii file holds"); mf.add_argument("file"); mf.add_argument("--json", action="store_true"); mf.set_defaults(fn=cmd_mii_info)
+    md = mi.add_parser("details", help="a Mii's name, personality, voice, birthday, gender")
+    md.add_argument("slot", type=int); md.add_argument("--profile", required=True); md.add_argument("--json", action="store_true"); md.set_defaults(fn=cmd_mii_details)
+    mx = mi.add_parser("edit", help="change them: KEY=VALUE ... (mii details lists the keys; backs the save up first)")
+    mx.add_argument("slot", type=int); mx.add_argument("change", nargs="+", metavar="KEY=VALUE"); mx.add_argument("--profile", required=True); mx.set_defaults(fn=cmd_mii_edit)
+
+    sv = top.add_parser("save", help="an island's save: money, names, hemisphere, and any field by name").add_subparsers(dest="cmd", required=True)
+    s1 = sv.add_parser("show", help="the values save set changes"); s1.add_argument("--profile", required=True); s1.add_argument("--json", action="store_true"); s1.set_defaults(fn=cmd_save_show)
+    s2 = sv.add_parser("set", help="change them: KEY=VALUE ... (backs the save up first)")
+    s2.add_argument("change", nargs="+", metavar="KEY=VALUE"); s2.add_argument("--profile", required=True); s2.set_defaults(fn=cmd_save_set)
+    s3 = sv.add_parser("field", help="read any field of the saves by its full name (Player.Money) or hash")
+    s3.add_argument("name"); s3.add_argument("--profile", required=True); s3.add_argument("--limit", type=int, default=70); s3.set_defaults(fn=cmd_save_field)
+
     ml = mi.add_parser("look", help="a Mii's look, field by field (parts, colours, sliders)")
     ml.add_argument("slot", type=int); ml.add_argument("--profile", required=True); ml.add_argument("--json", action="store_true"); ml.set_defaults(fn=cmd_mii_look)
     ms = mi.add_parser("set", help="change a Mii's look: FIELD=VALUE ... (mii look lists the fields; backs the save up first)")
@@ -2799,6 +3853,38 @@ def main(argv=None):
     cb = co.add_parser("build", help="compile code/src/*.c into the mod's plugin.dll with the port's LLVM (no Visual Studio needed)")
     cb.add_argument("mod"); cb.set_defaults(fn=cmd_code_build)
 
+    cl = top.add_parser("cloth", help="clothes: list, copy one under a new key to paint, put a mod's clothes in a wardrobe").add_subparsers(dest="cmd", required=True)
+    cll = cl.add_parser("list", help="the game's clothes: type, colours, price, name")
+    cll.add_argument("--match", help="key or name pattern, e.g. '*cap*'"); cll.set_defaults(fn=cmd_cloth_list)
+    clc = cl.add_parser("clone", help="a new piece of clothing, copied from one of the game's, with its own pictures, icons, name and price")
+    clc.add_argument("source", help="the piece to copy: its key or English name (ltdkit cloth list)"); clc.add_argument("--as", dest="new_key", required=True, help="the new key, e.g. ClothHeadwearMyCap")
+    clc.add_argument("--mod", required=True); clc.add_argument("--title", help="its name in the game (default: the original's)")
+    clc.add_argument("--lang", choices=LANGS, help="write the name for this language only (default: all of them)")
+    clc.add_argument("--price", type=int, help="its price, as in ltdkit cloth list"); clc.add_argument("--colors", type=int, help="keep only the first N colours")
+    clc.add_argument("--give", type=int, default=3, help="how many of each colour the island gets at the first visit (default 3)")
+    clc.add_argument("--index", type=int, help="its slot in the save (default: chosen from the key)")
+    clc.add_argument("--id"); clc.add_argument("--name"); clc.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"])
+    clc.set_defaults(fn=cmd_cloth_clone)
+    clu = cl.add_parser("unlock", help="put mods' clothes in an island's wardrobe (LTDLauncher does this before a visit)")
+    clu.add_argument("--mod", action="append", required=True, help="a mod folder with clothes in its mod.json (repeatable)")
+    clu.add_argument("--profile", required=True, help="the profile folder (holding save\\Player.sav)"); clu.set_defaults(fn=cmd_cloth_unlock)
+    mo = top.add_parser("model", help="3D models: list, export to OBJ for Blender, build changed shapes back in").add_subparsers(dest="cmd", required=True)
+    mol = mo.add_parser("list", help="models and their shapes")
+    mol.add_argument("--match", default="Mii*", help="name pattern, e.g. 'MiiHairAll01*'"); mol.add_argument("--mod", help="also this mod's own models"); mol.set_defaults(fn=cmd_model_list)
+    moe = mo.add_parser("export", help="a model as OBJ files, one for each of its versions (hair has a second one for wearing a hat)")
+    moe.add_argument("name", help="the model's name, e.g. MiiNose03, or the name part clone printed"); moe.add_argument("--out", required=True)
+    moe.add_argument("--mod", help="take the mod's own version or copy"); moe.add_argument("--max", type=int, default=20); moe.set_defaults(fn=cmd_model_export)
+    mob = mo.add_parser("build", help="put the changed OBJ files back into the mod's models")
+    mob.add_argument("dir"); mob.add_argument("--mod", required=True); mob.add_argument("--id"); mob.add_argument("--name")
+    mob.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"]); mob.set_defaults(fn=cmd_model_build)
+    pa = top.add_parser("part", help="Mii parts (eyes, mouths, hair, noses, ...): list, copy one under a new name to paint").add_subparsers(dest="cmd", required=True)
+    pal = pa.add_parser("list", help="the types of Mii parts, or the parts of one type")
+    pal.add_argument("--type", help="e.g. Eye, Mouth, Eyebrow"); pal.add_argument("--match", help="name pattern, e.g. 'Eye00*'"); pal.set_defaults(fn=cmd_part_list)
+    pac = pa.add_parser("clone", help="a new Mii part, copied from one of the game's, with its own pictures and icon; it is added to the Mii editor")
+    pac.add_argument("source", help="the part to copy (ltdkit part list)"); pac.add_argument("--as", dest="new_key", required=True, help="the new name, e.g. EyeHeart")
+    pac.add_argument("--mod", required=True); pac.add_argument("--index", type=int, help="its number (default: chosen from the name)")
+    pac.add_argument("--id"); pac.add_argument("--name"); pac.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"])
+    pac.set_defaults(fn=cmd_part_clone)
     fd = top.add_parser("food", help="the game's foods (RSDB FoodParam)").add_subparsers(dest="cmd", required=True)
     fl = fd.add_parser("list", help="foods: key, English name, price")
     fl.add_argument("--match", help="key or name pattern, e.g. '*tofu*'"); fl.set_defaults(fn=cmd_food_list)

@@ -32,7 +32,7 @@ public sealed record SessionReport(SessionOutcome Outcome, string Title, IReadOn
         double maxStall = 0, lastRecovered = 0;
         bool closedByUser = false, shutdownClean = false, stillStalled = false, notImplemented = false;
         long frames = -1;
-        string? rescueLine = null, remembered = null, crashLine = null;
+        string? rescueLine = null, remembered = null, crashLine = null, fatal = null;
         if (logPath is not null && File.Exists(logPath))
         {
             using var reader = new StreamReader(new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
@@ -49,6 +49,7 @@ public sealed record SessionReport(SessionOutcome Outcome, string Title, IReadOn
                     if (a.Success && double.TryParse(a.Groups[2].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double r))
                     { lastRecovered = Math.Max(lastRecovered, r); stillStalled = false; }
                 }
+                else if (line.Contains(": FATAL: ", StringComparison.Ordinal)) fatal = line[(line.IndexOf(": FATAL: ", StringComparison.Ordinal) + 9)..].Trim();
                 else if (line.StartsWith("window closed by the user", StringComparison.Ordinal)) closedByUser = true;
                 else if (line.StartsWith("nvn_vk: shutdown clean", StringComparison.Ordinal)) shutdownClean = true;
                 else if (line.Contains("NOT IMPLEMENTED in the Vulkan back end", StringComparison.Ordinal)) notImplemented = true;
@@ -85,6 +86,10 @@ public sealed record SessionReport(SessionOutcome Outcome, string Title, IReadOn
         if (remembered is not null) details.Add("AMD fix: a shader the driver never finished was remembered; the next start skips it");
         if (notImplemented) details.Add("The renderer met an operation it does not implement (see the log)");
 
+        if (fatal is not null)                          // v0.2.0: the reason the game itself gave, in front of the rest
+            details.Insert(0, fatal.StartsWith(GameFiles.Compiler + " cannot be loaded", StringComparison.Ordinal) ? GameFiles.RuntimeText + " Get it from microsoft.com, then try again."
+                : fatal.Length > 200 ? fatal[..200] + "..." : fatal);
+
         SessionOutcome outcome;
         string title;
         if (crashLine is not null || exitCode == 4)
@@ -98,10 +103,10 @@ public sealed record SessionReport(SessionOutcome Outcome, string Title, IReadOn
             outcome = SessionOutcome.Froze;
             title = "The game froze (the picture stopped)";
         }
-        else if (exitCode is not null and not 0 && !closedByUser)
+        else if ((fatal is not null || exitCode is not null and not 0) && !closedByUser)
         {
             outcome = SessionOutcome.Failed;
-            title = exitCode == 1 ? "The game did not start or was ended from outside" : $"The game ended with code {exitCode}";
+            title = fatal is not null ? "The game could not go on" : exitCode == 1 ? "The game did not start or was ended from outside" : $"The game ended with code {exitCode}";
         }
         else if (maxStall >= 5)
         {

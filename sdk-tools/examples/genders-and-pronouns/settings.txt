@@ -1,0 +1,15 @@
+# Every line is one more button in the game's own screens: up to 3 genders and 3 sets of pronouns.
+# They are added under the game's own, which stay as they are.
+
+# A name, then the game's gender it is kept as in the save (male, female or nonbinary), then its pronouns:
+#   ask                 the game asks which ones, like it does for Nonbinary
+#   he, she, they       it comes with these, like Male and Female do
+#   xe                  the first word of a set from below: it comes with that one
+# Each also gets a box of its own under Dating Preferences.
+gender: Genderfluid = nonbinary, ask
+gender: Demigirl = female, she
+gender: Agender = nonbinary, they
+
+# Like: she, her, her, hers, is        The last word is the verb: is or are.
+pronouns: xe, xem, xyr, xyrs, is
+pronouns: ze, zir, zir, zirs, is

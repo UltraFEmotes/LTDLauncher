@@ -1,0 +1,9 @@
+{
+  "id": "StarterMiis",
+  "name": "Starter Miis",
+  "version": "1.0.0",
+  "gameVersion": "1.0.0",
+  "description": "Your own Miis on the \"Which Mii do you want to start with?\" screen, from settings.txt.",
+  "kind": "native",
+  "entryPoint": "plugin.dll"
+}

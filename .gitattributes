@@ -1,0 +1,2 @@
+# the Linux scripts keep Linux line ends on every system
+*.sh text eol=lf

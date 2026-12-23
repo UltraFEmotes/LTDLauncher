@@ -5,8 +5,15 @@
 ## Getting started
 
 * [Set up](getting-started/setup.md)
+* [Linux](getting-started/linux.md)
 * [Your first mod](getting-started/first-mod.md)
 * [Test a mod](getting-started/testing.md)
+
+## The launcher
+
+* [Saves](launcher/saves.md)
+* [Miis](launcher/miis.md)
+* [Look](launcher/look.md)
 
 ## Guides
 
@@ -15,8 +22,12 @@
 * [Textures](guides/textures.md)
 * [Sounds](guides/sounds.md)
 * [Places and objects](guides/places.md)
+* [Clothing](guides/clothing.md)
+* [Mii parts](guides/mii-parts.md)
+* [3D models](guides/models.md)
 * [Mii behaviour](guides/behaviour.md)
 * [Minigames](guides/minigames.md)
+* [Menus](guides/menus.md)
 * [Code mods](guides/code.md)
 
 ## Packaging

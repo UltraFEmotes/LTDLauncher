@@ -9,7 +9,12 @@ image() decodes mip 0 with the port's own decoders (ltdtex) and applies the text
 like what the game samples. replace() encodes a new image in the texture's own format (texenc), generating the mip chain
 and inverting the channel mapping, so sizes and layout stay the game's. (Storing RGBA8 in place of the original format was
 tried first: the game's UI did not show it.) build() rebuilds the data block and the tables.
+
+add() puts one more texture in a container, as a copy of one that is there, under a new name. Everything that was in the file
+keeps its place; build() writes the new infos behind the old ones, with a longer pointer array and a new name dictionary (_DIC,
+the tree the game finds a texture's name with) and their relocation entries.
 """
+import copy
 import struct
 
 from . import ltdtex
@@ -58,6 +63,7 @@ class Texture:
         self.name = d[name_off + 2:name_off + 2 + n].decode("utf-8")
         self.mip_offsets = list(struct.unpack_from("<%dQ" % self.mips, d, self.ptrs_off))
         self.blob = d[self.mip_offsets[0]:self.mip_offsets[0] + self.size]
+        self.info = d[info_off:info_off + 0x2A0]
         self.replaced = False
 
     @property
@@ -155,6 +161,42 @@ def unapply_mapping(rgba, ch):
     return bytes(out)
 
 
+def name_tree(names):
+    """The entries of a _DIC block for these names, in their order: [(bit, left, right)], the root first. A bit counts from the
+    lowest one of a name's last letter; a step that does not lead to a higher bit has arrived."""
+    keys = [0] + [int.from_bytes(n.encode("utf-8"), "big") for n in names]
+    bits, kids, up = [-1], [[0, 0]], [0]
+
+    def lowest(x):
+        return (x & -x).bit_length() - 1
+    for i in range(1, len(keys)):
+        k = keys[i]
+        at, nxt = 0, kids[0][0]                                 # the name the tree holds that is reached with this one
+        while bits[nxt] > bits[at]:
+            at, nxt = nxt, kids[nxt][k >> bits[nxt] & 1]
+        diff = k ^ keys[nxt]
+        if not diff:
+            raise ValueError("the name %r is in the file twice" % names[i - 1])
+        bit = lowest(diff)
+        at, nxt = 0, kids[0][0]                                 # the place for it: before the first step to a higher bit
+        while bits[nxt] > bits[at] and bits[nxt] < bit:
+            at, nxt = nxt, kids[nxt][k >> bits[nxt] & 1]
+        bits.append(bit)
+        kids.append([nxt, i] if k >> bit & 1 else [i, nxt])
+        up.append(at)
+        kids[at][k >> bits[at] & 1 if at else 0] = i
+    return [(b, l, r) for b, (l, r) in zip(bits, kids)]
+
+
+def find_name(tree, names, name):
+    """The place of a name in the file, looked up the way the game does it, or -1."""
+    k = int.from_bytes(name.encode("utf-8"), "big")
+    at, nxt = 0, tree[0][1]
+    while tree[nxt][0] > tree[at][0]:
+        at, nxt = nxt, tree[nxt][1 + (k >> tree[nxt][0] & 1)]
+    return nxt - 1 if nxt and names[nxt - 1] == name else -1
+
+
 class Bntx:
     def __init__(self, data: bytes):
         if data[:4] != b"BNTX":
@@ -166,6 +208,7 @@ class Bntx:
             raise ValueError("BNTX without an NX block")
         count, infos, self.brtd_off = struct.unpack_from("<IQQ", data, 0x24)
         self.textures = [Texture(self, struct.unpack_from("<Q", data, infos + 8 * i)[0]) for i in range(count)]
+        self.added = []
 
     @classmethod
     def parse(cls, data):
@@ -177,7 +220,106 @@ class Bntx:
                 return t
         raise KeyError(name)
 
+    def add(self, name, like):
+        """One more texture: a copy of the texture `like`, called name. Returns it (paint it with replace())."""
+        if any(t.name == name for t in self.textures):
+            raise ValueError("there is a texture %s in this file already" % name)
+        t = copy.copy(self.get(like))
+        t.name = name
+        return self.adopt(t)
+
+    def adopt(self, t):
+        """One more texture: t, from this file or another one."""
+        if any(x.name == t.name for x in self.textures):
+            raise ValueError("there is a texture %s in this file already" % t.name)
+        t = copy.copy(t)
+        self.textures.append(t)
+        self.added.append(t)
+        return t
+
+    def _grown(self):
+        """The file with the infos of the added textures (they still point at the pictures they copy)."""
+        d, new = self.data, self.added
+        old = self.textures[:-len(new)]
+        parent = struct.unpack_from("<Q", d, old[0].info_off + 0x68)[0]
+        head = bytearray(d[:self.brtd_off])
+        head += b"\0" * (-len(head) % 16)
+        in_head, in_data = [], []                               # relocation entries: (position, structs, offsets, padding)
+        infos = []
+        for t in new:                                           # the info blocks, each with its pointer array behind it
+            at = len(head)
+            size = 0x2A0 + 8 * t.mips
+            size += -size % 16
+            block = bytearray(t.info) + struct.pack("<%dQ" % t.mips, *t.mip_offsets)
+            block += b"\0" * (size - len(block))
+            struct.pack_into("<II", block, 4, size, size)
+            struct.pack_into("<QQQ", block, 0x60, 0, parent, at + 0x2A0)
+            struct.pack_into("<QQ", block, 0x80, at + 0xA0, at + 0x1A0)
+            head += block
+            infos.append(at)
+            in_head += [(at + 0x60, 1, 3, 0), (at + 0x80, 1, 2, 0)]
+            in_data.append((at + 0x2A0, 1, t.mips, 0))
+        names = {t.name: struct.unpack_from("<Q", d, t.info_off + 0x60)[0] for t in old}
+        for t, at in zip(new, infos):
+            raw = t.name.encode("utf-8")
+            names[t.name] = len(head)
+            struct.pack_into("<Q", head, at + 0x60, len(head))
+            head += struct.pack("<H", len(raw)) + raw + b"\0"
+            head += b"\0" * (len(head) % 2)
+        head += b"\0" * (-len(head) % 8)
+        array = len(head)
+        every = [t.info_off for t in old] + infos
+        head += struct.pack("<%dQ" % len(every), *every)
+        for i in range(0, len(every), 255):
+            in_head.append((array + 8 * i, 1, min(255, len(every) - i), 0))
+        dic = len(head)
+        old_dic = struct.unpack_from("<Q", d, 0x38)[0]
+        empty = struct.unpack_from("<Q", d, old_dic + 16)[0]     # the root's name: the empty string
+        order = [t.name for t in self.textures]
+        head += b"_DIC" + struct.pack("<I", len(order))
+        for i, (bit, left, right) in enumerate(name_tree(order)):
+            head += struct.pack("<iHHQ", bit, left, right, names[order[i - 1]] if i else empty)
+        in_head.append((dic + 16, len(order) + 1, 1, 1))
+        end = len(head)
+        head += b"\0" * (-(len(head) + 0x10) % self.file_align)
+        struct.pack_into("<IQQ", head, 0x24, len(every), array, len(head))
+        struct.pack_into("<Q", head, 0x38, dic)
+        last = infos[-1]
+        struct.pack_into("<I", head, last + 4, len(head) - last)                        # the way to the next block: the pictures
+        before = max(t.info_off for t in old)
+        struct.pack_into("<I", head, before + 4, infos[0] - before)
+        shift = len(head) - self.brtd_off
+        # the relocation table: section 0 is everything before the pictures, section 1 the pictures
+        r = self.rlt_off
+        nsec = struct.unpack_from("<I", d, r + 8)[0]
+        secs = [list(struct.unpack_from("<QIIII", d, r + 16 + 24 * s)) for s in range(nsec)]
+        table = r + 16 + 24 * nsec
+        lists = [[struct.unpack_from("<IHBB", d, table + 8 * e) for e in range(s[3], s[3] + s[4])] for s in secs]
+        pictures = next(i for i, s in enumerate(secs) if s[1] == self.brtd_off)
+        lists[pictures] += in_data
+        lists[next(i for i, s in enumerate(secs) if s[1] == 0)] += in_head
+        out, first = bytearray(d[r:r + 16]), 0
+        for i, s in enumerate(secs):
+            if s[1] == 0:
+                s[2] = end
+            elif s[1] >= self.brtd_off:
+                s[1] += shift
+            s[3], s[4] = first, len(lists[i])
+            first += len(lists[i])
+            out += struct.pack("<QIIII", *s)
+        for e in [e for x in lists for e in x]:
+            out += struct.pack("<IHBB", *e)
+        out += b"\0" * (-len(out) % 8)
+        self.data = bytes(head) + d[self.brtd_off:self.rlt_off] + bytes(out)
+        self.brtd_off += shift
+        self.rlt_off += shift
+        for t, at in zip(new, infos):
+            t.info_off, t.ptrs_off = at, at + 0x2A0
+        self.added = []
+
     def build(self) -> bytes:
+        if self.added:
+            self._grown()
         d = self.data
         head = bytearray(d[:self.brtd_off + 0x10])
         body = bytearray()

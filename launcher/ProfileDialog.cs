@@ -16,16 +16,16 @@ public static class ProfileDialog
         var window = new Window
         {
             Title = "Profile " + name, Owner = owner, Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto },
-            Width = 520, Height = 520, ResizeMode = ResizeMode.CanResize, WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false,
-            Background = owner.TryFindResource("Cream") as Brush ?? new SolidColorBrush(Color.FromRgb(0xFF, 0xF8, 0xE1)), FontFamily = owner.FontFamily
+            Width = 540, Height = 590, ResizeMode = ResizeMode.CanResize, WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false
         };
+        LookTheme.Dress(window);
         TextBlock Heading(string t) => new() { Text = t, FontWeight = FontWeights.Bold, FontSize = 17, Margin = new Thickness(0, 12, 0, 4) };
-        var status = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 13, Margin = new Thickness(0, 8, 0, 0), Foreground = new SolidColorBrush(Color.FromRgb(0x6B, 0x55, 0x30)) };
+        var status = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 13, Margin = new Thickness(0, 8, 0, 0), Foreground = (Brush)Application.Current.Resources["Muted"] };
 
         panel.Children.Add(new TextBlock { Text = Profiles.HasIsland(dir) ? "An island save." : "No island yet: the game starts a new one.", FontSize = 13 });
         var top = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
-        Button Btn(string t, double w) => new() { Content = t, Width = w, Height = 36, Margin = new Thickness(0, 0, 8, 6) };
-        var bNew = Btn("New profile...", 130); var bImport = Btn("Import save...", 130); var bOpen = Btn("Open folder", 120);
+        Button Btn(string t, double w) => new() { Content = t, Width = w, Height = 40, FontSize = 14, Padding = new Thickness(6, 4, 6, 7), Margin = new Thickness(0, 0, 8, 6) };
+        var bNew = Btn("New profile...", 152); var bImport = Btn("Import save...", 152); var bOpen = Btn("Open folder", 134);
         bNew.Click += (_, _) => { window.Close(); newProfile(); };
         bImport.Click += (_, _) => { window.Close(); importProfile(); };
         bOpen.Click += (_, _) => { try { Process.Start(new ProcessStartInfo("explorer.exe", "\"" + dir + "\"") { UseShellExecute = false }); } catch (Exception) { } };
@@ -33,7 +33,7 @@ public static class ProfileDialog
         panel.Children.Add(top);
 
         panel.Children.Add(Heading("Mods"));
-        var noMods = new CheckBox { Content = "No mods on this profile (visits with mods ticked are refused)", IsChecked = Profiles.NoMods(dir), FontSize = 14 };
+        var noMods = new CheckBox { Content = new TextBlock { Text = "No mods on this profile (visits with mods ticked are refused)", TextWrapping = TextWrapping.Wrap }, IsChecked = Profiles.NoMods(dir), FontSize = 14 };
         noMods.Click += (_, _) =>
         {
             try { Profiles.SetNoMods(dir, noMods.IsChecked == true); status.Text = noMods.IsChecked == true ? "This profile now refuses mods." : "Mods are allowed on this profile again."; }
@@ -42,7 +42,7 @@ public static class ProfileDialog
         panel.Children.Add(noMods);
 
         panel.Children.Add(Heading("Backups"));
-        panel.Children.Add(new TextBlock { Text = "Made before each visit with mods (the last 5), and before each change the SDK makes to the save. Restoring keeps the current save as a backup first.",
+        panel.Children.Add(new TextBlock { Text = "Made before each visit with mods (the last 5), and before each change to the save (Miis, save editor, import). Restoring keeps the current save as a backup first.",
                                            TextWrapping = TextWrapping.Wrap, FontSize = 13 });
         var list = new ListBox { Height = 180, Margin = new Thickness(0, 6, 0, 6), FontSize = 13 };
         void Fill()

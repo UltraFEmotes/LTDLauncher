@@ -1,5 +1,5 @@
 """The game's saves (Mii.sav, Player.sav, Map.sav): Nintendo's "game data" format, read with the field list
-GameData/GameDataList.Product.100.byml.zs (each field: hash, type, array size, which save file; the names are not in it).
+GameData/GameDataList.Product.100.byml.zs (each field: hash, type, array size, which save file; a hash is murmur3 of the field's full name, see name_hash).
 
 Layout: u32 magic 0x01020304, u32 version, u32 offset of the data area; from 0x20 a table of (u32 hash, u32 value) up to
 the data area (small types inline, everything else an offset into the data area). In the data area:
@@ -19,6 +19,24 @@ MAGIC = 0x01020304
 WIDTH = {"IntArray": 4, "UIntArray": 4, "EnumArray": 4, "FloatArray": 4, "Int64Array": 8, "UInt64Array": 8,
          "WString32Array": 64, "WString64Array": 128, "String64Array": 64}
 INLINE = ("Bool", "Int", "UInt", "Float", "Enum")
+
+
+def murmur3_32(data, seed=0):
+    c1, c2, h, n = 0xcc9e2d51, 0x1b873593, seed, len(data) // 4
+    def mix(k):
+        k = (k * c1) & 0xffffffff; k = ((k << 15) | (k >> 17)) & 0xffffffff; return (k * c2) & 0xffffffff
+    for i in range(n):
+        h ^= mix(struct.unpack_from("<I", data, i * 4)[0]); h = ((h << 13) | (h >> 19)) & 0xffffffff; h = (h * 5 + 0xe6546b64) & 0xffffffff
+    tail = data[n * 4:]
+    if tail:
+        h ^= mix(int.from_bytes(tail, "little"))
+    h ^= len(data); h ^= h >> 16; h = (h * 0x85ebca6b) & 0xffffffff; h ^= h >> 13; h = (h * 0xc2b2ae35) & 0xffffffff
+    return h ^ (h >> 16)
+
+
+def name_hash(name):
+    """A field's hash from its full name (found December 2026), e.g. name_hash("Player.Money") = 0x365fab1f."""
+    return murmur3_32(name.encode("ascii"))
 
 
 class FieldList:
@@ -94,6 +112,22 @@ class Save:
         if len(value) != w:
             raise ValueError("field %08x: %d bytes, the save holds %d" % (h, len(value), w))
         self.data[v + 4 + slot * w:v + 4 + (slot + 1) * w] = value
+
+    def set_value(self, h, raw):
+        """A single (not per-slot) value: 4 bytes for the inline kinds, the whole 64 / 128 bytes of a text."""
+        t, v, e = self.table[h]
+        if t in INLINE:
+            if len(raw) != 4:
+                raise ValueError("field %08x: 4 bytes" % h)
+            for o in range(0x20, struct.unpack_from("<I", self.data, 8)[0], 8):
+                if struct.unpack_from("<I", self.data, o)[0] == h:
+                    self.data[o + 4:o + 8] = raw
+            self.table[h] = (t, struct.unpack("<I", raw)[0], e)
+            return
+        size = {"WString32": 64, "WString64": 128}[t]
+        if len(raw) != size:
+            raise ValueError("field %08x: %d bytes, the save holds %d" % (h, len(raw), size))
+        self.data[v:v + size] = raw
 
     def slot_record(self, slot):
         """Every per-slot value of a slot: {hash: value} (bytes, or 0/1 for flags)."""

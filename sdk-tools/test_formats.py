@@ -6,24 +6,32 @@ dump) every message archive of every language is also checked for byte-identical
 """
 import argparse
 import glob
+import json
+import zipfile
+import math
 import os
 from pathlib import Path
+import shutil
 import struct
 import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from ltdformats import zs, sarc, msbt, msbp, byml, bymljson, restbl, bntx, texenc, ltdtex, bwav, ainb  # noqa: E402
+from ltdformats import bflyt, bfres, zs, sarc, msbt, msbp, byml, bymljson, restbl, bntx, texenc, ltdtex, bwav, ainb, gamedata, miifile  # noqa: E402
 import ltdkit  # noqa: E402
 
 PASSED = 0
 
 
+class Failed(Exception):
+    """Not a SystemExit or ValueError: a check inside a try must not pass for the refusal that the try waits for."""
+
+
 def check(cond, label):
     global PASSED
     if not cond:
-        raise SystemExit("FAIL: " + label)
+        raise Failed("FAIL: " + label)
     PASSED += 1
     print("PASS: " + label)
 
@@ -171,6 +179,10 @@ def synthetic_textures():
               "%s encoder: the port's decoder reads it back at %.1f dB, no invalid blocks" % (name, psnr))
     flat = bytes((10, 200, 30, 255)) * (w * h)
     check(ltdtex.to_rgba8(0x7D, texenc.encode(0x7D, flat, w, h), w, h) == flat, "ASTC uniform blocks (void extent) decode exactly")
+    two = b"".join(bytes((255, 0, 0, 255) if x < 14 else (0, 0, 255, 255)) for y in range(32) for x in range(32))
+    for native in (True, False):
+        got = ltdtex.to_rgba8(0x79, texenc.encode_astc(two, 32, 32, 4, 4, native=native), 32, 32)
+        check(max(abs(p - q) for p, q in zip(got, two)) < 40, "ASTC: an edge from red to blue inside a block stays an edge (%s encoder)" % ("C" if native else "Python"))
     check(bntx.unapply_mapping(bntx.apply_mapping(bytes(range(8)), (2, 2, 2, 1)), (2, 2, 2, 1))[0::4] == bytes([0, 4])
           and bntx.apply_mapping(bytes([9, 0, 0, 0]), (1, 1, 1, 2)) == bytes([255, 255, 255, 9]), "channel mappings apply and invert")
 
@@ -418,6 +430,332 @@ def real(romfs):
         check(any(r["__RowId"].endswith("/ObjTestA.actor__AIAffordanceSetting.gyml") for r in aff),
               "ai clone gives the object's own affordance key its ActorAIAffordance row (without one the game froze while loading)")
 
+    with tempfile.TemporaryDirectory() as tmp:
+        clothes(romfs, Path(tmp))
+        mii_parts(romfs, Path(tmp))
+        layouts(romfs, Path(tmp))
+        models(romfs, Path(tmp))
+
+
+def clothes(romfs, tmp):
+    """cloth clone: a piece with a model of its own (cut to 2 colours) and one that shares its model, next to the game's own."""
+    mod, out = tmp / "cm", tmp / "cm" / "romfs"
+    run = lambda *a: ltdkit.main(["--romfs", romfs, "cloth", *map(str, a)])
+    run("clone", "cat-ear cap", "--as", "ClothTestCap", "--title", "Test cap", "--price", 4200, "--colors", 2, "--mod", mod, "--id", "TestCloth", "--lang", "USen")
+    run("clone", "ClothTopsYshirtLongCollege", "--as", "ClothTestShirt", "--mod", mod, "--lang", "USen")
+    rows = lambda table, root: byml.Document.parse(zs.read(Path(root) / ("RSDB/%s.Product.100.rstbl.byml.zs" % table))).root
+    kept, ordered = True, True
+    for table, n in (("Cloth", 2), ("ClothModelParam", 2), ("ClothParam", 2), ("Price", 2)):
+        old, new = rows(table, romfs), rows(table, out)
+        kept = kept and len(new) == len(old) + n and [r for r in new if r in old] == old
+        ordered = ordered and [ltdkit.row_order(r) for r in new] == sorted(ltdkit.row_order(r) for r in new)
+    check(kept and ordered, "cloth clone only ADDS rows: every piece of the game stays as it is, in the table's order")
+    cloth, models = {r["__RowId"]: r for r in rows("Cloth", out)}, {r["__RowId"]: r for r in rows("ClothModelParam", out)}
+    cap, shirt = cloth["ClothTestCap"], cloth["ClothTestShirt"]
+    cm, sm = models[cap["ModelHash"]], models[shirt["ModelHash"]]
+    look, print_ = cm["ModelUnit"]["ModelResName"], sm["ModelUnit"]["TextureProjectName"]
+    check(cap["KeyHash"] == ltdkit.murmur3_32(b"ClothTestCap") and 1078 <= cap["ClothIndex"] < 1200 and 1078 <= shirt["ClothIndex"] < 1200
+          and cap["ClothIndex"] != shirt["ClothIndex"] and len(cm["ColorVariation"]) == 2, "each piece gets a slot of its own after the game's, and --colors cuts the colours")
+    check(b"ClothHeadwearHatCatCap" not in zs.read(out / "Model" / (look + ".bfres.zs")) and len(look) == len("ClothHeadwearHatCatCap")
+          and bntx.Bntx.parse(zs.read(out / "Tex" / (look + "_Body_Alb.01.bntx.zs"))).textures[0].name == look + "_Body_Alb.01"
+          and not (out / "Tex" / (look + "_Body_Alb.02.bntx.zs")).exists() and (out / "Icon/ClothTestCap_01.bntx.zs").is_file() and not (out / "Icon/ClothTestCap_02.bntx.zs").exists(),
+          "a piece with its own model gets a renamed copy of the model, the pictures and the icons of its colours")
+    check(sm["ModelUnit"]["ModelResName"] == "ClothTopsYshirtLong" and print_ != "ClothTopsYshirtLongTexCollege" and list((out / "Tex").glob(print_ + "_*"))
+          and len(list((out / "Model").iterdir())) == 1, "a piece that shares its model keeps it and gets pictures of its own")
+    check(all(not (Path(romfs) / f.relative_to(out)).is_file() for d in ("Model", "Tex", "Icon") for f in (out / d).rglob("*") if f.is_file()),
+          "cloth clone writes no picture, icon or model over one of the game's")
+    s = sarc.Sarc.parse(zs.read(out / "Mals/USen.Product.100.sarc.zs"))
+    m = msbt.Msbt.parse(s.get("ReplaceMsg/ClothHeadwear_Name.msbt"), ltdkit.tag_names(s))
+    check(m.texts[m.index_of("ClothTestCap")].endswith("}}Test cap") and m.texts[m.index_of("ClothHeadwearHatCatCap")].endswith("cat-ear cap"), "its name is added, the original keeps its own")
+    entry = json.loads((mod / "mod.json").read_text(encoding="utf-8"))["clothes"]
+    check([(c["key"], c["index"], c["colors"]) for c in entry] == [("ClothTestCap", cap["ClothIndex"], 2), ("ClothTestShirt", shirt["ClothIndex"], len(sm["ColorVariation"]))],
+          "mod.json lists the clothes, their slots and colours for the launcher")
+    other = tmp / "other"
+    other.mkdir()
+    (other / "mod.json").write_text(json.dumps({"name": "Other", "clothes": [{"key": "ClothElse", "index": cap["ClothIndex"], "colors": 1, "give": 1}]}), encoding="utf-8")
+    for args, what in ((("clone", "cat-ear cap", "--as", "ClothTestCap", "--mod", mod), "the same key twice"), (("clone", "cat-ear cap", "--as", "ClothTestB", "--index", 1055, "--mod", mod), "a slot of the game's own clothes"),
+                       (("clone", "no such hat", "--as", "ClothTestB", "--mod", mod), "clothing the game does not have"), (("unlock", "--profile", tmp, "--mod", mod, "--mod", other), "two mods in one slot")):
+        try:
+            run(*args)
+            check(False, "cloth refuses " + what)
+        except SystemExit as e:
+            check(isinstance(e.code, str), "cloth refuses " + what)
+    tex = tmp / "cm" / "tex"
+    ltdkit.main(["--romfs", romfs, "tex", "export", "Tex/%s_Body_Alb*" % look, "--mod", str(mod), "--out", str(tex)])
+    check(len(list(tex.rglob("*.png"))) == 2 and not ltdkit.pack_tex(romfs, mod, tex), "pack leaves out copied pictures nobody painted (they are the game's)")
+    from PIL import Image
+    png = sorted(tex.rglob("*.png"))[0]
+    im = Image.open(png).convert("RGBA")
+    im.paste((255, 0, 0, 255), (0, 0, 64, 64))
+    im.save(png)
+    check(ltdkit.pack_tex(romfs, mod, tex) == [png], "pack keeps the one that was painted")
+
+
+def mii_parts(romfs, tmp):
+    """part clone: new eyes and a new mouth in two mods, then both mods at once."""
+    from PIL import Image
+    one, two = tmp / "pa", tmp / "pb"
+    run = lambda *a: ltdkit.main(["--romfs", romfs, *map(str, a)])
+    run("part", "clone", "Eye009", "--as", "EyeTestA", "--mod", one)
+    run("part", "clone", "Mouth001", "--as", "MouthTestA", "--mod", one)
+    run("part", "clone", "Eye001", "--as", "EyeTestB", "--mod", two)
+    pack, icons, table = ltdkit.PARTS_PACK, ltdkit.ICONS_PACK, ltdkit.PARTS_TABLE
+    rows = lambda root: byml.Document.parse(zs.read(Path(root) / table)).root
+    tex = lambda root, rel: {x.name: x for x in bntx.Bntx.parse(zs.read(Path(root) / rel)).textures}
+    order = lambda root: byml.Document.parse((Path(root) / (ltdkit.PARTS_ORDER % "Eye")).read_bytes()).root["Order"]
+    old, new = rows(romfs), rows(one / "romfs")
+    check(len(new) == len(old) + 2 and [r for r in new if r in old] == old and order(one / "romfs")[:-1] == order(romfs), "part clone only ADDS: every part of the game stays as it is")
+    a = next(r for r in new if r["FileName"] == "EyeTestA")
+    m = next(r for r in new if r["FileName"] == "MouthTestA")
+    check(80 < a["PartsIndex"] <= 254 and order(one / "romfs")[-1] == a["PartsIndex"] and a["Category"] == "Eye", "a new eye has a number of its own that fits in a Mii's look, and is in the Mii editor's list")
+    game, mine = tex(romfs, pack), tex(one / "romfs", pack)
+    check(set(mine) - set(game) == {"EyeTestA", "MouthTestA", "MouthTestA_NoLip"} and all(mine[n].blob == game[n].blob for n in game) and mine["EyeTestA"].blob == game["Eye009"].blob,
+          "its pictures are added to the shared file, the game's own are untouched")
+    check(m["NoLipTextureName"] == "MouthTestA_NoLip" and all(r[f] in tex(one / "romfs", icons) for r in (a, m) for f in ("EditorIconName", "EditorMaskIconName") if r[f]), "and so are its icons")
+    raw = zs.read(one / "romfs" / pack)
+    names, at = list(mine), struct.unpack_from("<Q", raw, 0x38)[0]
+    tree = [struct.unpack_from("<iHH", raw, at + 8 + 16 * i) for i in range(len(names) + 1)]
+    first = zs.read(Path(romfs) / pack)
+    at = struct.unpack_from("<Q", first, 0x38)[0]
+    check(all(bntx.find_name(tree, names, n) == i for i, n in enumerate(names)) and bntx.find_name(tree, names, "Eye999") == -1
+          and bntx.name_tree(list(game)) == [struct.unpack_from("<iHH", first, at + 8 + 16 * i) for i in range(len(game) + 1)], "every picture is found by name, and the name tree is built the way the game's is")
+    out = tmp / "pt"
+    run("tex", "export", pack, "--name", "EyeTestA", "--mod", one, "--out", out)
+    png = next(out.rglob("*.png"))
+    check(not ltdkit.pack_tex(romfs, one, out), "pack leaves out the copy nobody painted")
+    im = Image.open(png).convert("RGBA")
+    im.paste((255, 0, 0, 255), (0, 0, 64, 64))
+    im.save(png)
+    check(ltdkit.pack_tex(romfs, one, out) == [png], "pack keeps the painted one")
+    run("tex", "build", out, "--mod", one)
+    check(tex(one / "romfs", pack)["EyeTestA"].image().getpixel((9, 9)) == (255, 0, 0, 255), "a new part can be painted")
+    for args, what in ((("Eye009", "--as", "EyeTestA", "--mod", one), "the same name twice"), (("Eye009", "--as", "EyeTestC", "--index", 60, "--mod", one), "a number of the game's own parts"),
+                       (("Eye0099", "--as", "EyeTestC", "--mod", one), "a part the game does not have"), (("EyeNothing", "--as", "EyeTestC", "--mod", one), "the empty part")):
+        try:
+            run("part", "clone", *args)
+            check(False, "part clone refuses " + what)
+        except SystemExit as e:
+            check(isinstance(e.code, str), "part clone refuses " + what)
+    stage = tmp / "ps"
+    for d in (one, two):
+        shutil.copytree(d / "romfs", stage / d.name / "romfs")
+    run("merge-stage", stage)
+    left = {f.relative_to(stage / "pa/romfs").as_posix() for f in (stage / "pa/romfs").rglob("*") if f.is_file()}
+    both = tex(stage / "pa/romfs", pack)
+    check(not (stage / "pb/romfs" / pack).exists() and pack in left and {"EyeTestA", "EyeTestB", "MouthTestA"} <= set(both) and both["EyeTestA"].blob == tex(one / "romfs", pack)["EyeTestA"].blob
+          and all(both[n].blob == game[n].blob for n in game) and len(rows(stage / "pa/romfs")) == len(old) + 3, "two mods with new parts work together")
+    b = next(r for r in rows(two / "romfs") if r["FileName"] == "EyeTestB")
+    check(order(stage / "pa/romfs") == order(romfs) + [a["PartsIndex"], b["PartsIndex"]], "and the Mii editor lists the parts of both")
+    three = tmp / "pc"
+    run("part", "clone", "Eye001", "--as", "EyeTestC", "--index", a["PartsIndex"], "--mod", three)
+    for d in (one, three):
+        shutil.copytree(d / "romfs", tmp / "px" / d.name / "romfs")
+    try:
+        run("merge-stage", tmp / "px")
+        check(False, "two mods' parts with the same number are refused")
+    except SystemExit as e:
+        check("same number" in str(e.code), "two mods' parts with the same number are refused")
+
+
+def synthetic_layout():
+    """A menu with two pieces, one of them with a child: copies land after the original, children and all."""
+    piece = lambda kind, body: kind + struct.pack("<I", 8 + len(body)) + body
+    pane = lambda name, x: piece(b"pan1", bytes([1, 0, 0, 0]) + name.encode().ljust(32, b"\0") + struct.pack("<10f", x, 5, 0, 0, 0, 0, 1, 1, 30, 40))
+    parts = [piece(b"lyt1", b"\0" * 8), pane("RootPane", 0), piece(b"pas1", b""), pane("First", 10), piece(b"usd1", b"\0" * 4), piece(b"pas1", b""),
+             pane("Child", 1), piece(b"pae1", b""), pane("Second", 20), piece(b"pae1", b"")]
+    body = b"".join(parts)
+    data = struct.pack("<4s2sHIIHH", b"FLYT", b"\xff\xfe", 20, 0x9000000, 20 + len(body), len(parts), 0) + body
+    f = bflyt.Bflyt.parse(data)
+    check(f.build() == data and [(p.name, p.depth) for p in f.panes()] == [("RootPane", 0), ("First", 1), ("Child", 2), ("Second", 1)], "a menu's pieces are read, and written back the same")
+    f.clone("First", "Third", (7, -2), False)
+    again = bflyt.Bflyt.parse(f.build())
+    check([(p.name, p.depth) for p in again.panes()] == [("RootPane", 0), ("First", 1), ("Child", 2), ("Third", 1), ("Child", 2), ("Second", 1)]
+          and again.pane("Third").place == (17, 3) and not again.pane("Third").visible and again.pane("First").visible and again.pane("First").place == (10, 5), "a piece is copied with its children, moved and hidden; the original stays")
+    words = lambda mark: piece(b"txt1", (bytes([1, 0, 0, 0]) + b"T_Text_00".ljust(32, b"\0")).ljust(0x7C, b"\0")[:0x78] + struct.pack("<I", 0x88 if mark else 0) + b"\0" * 4 + mark)
+    holder = lambda *texts: piece(b"prt1", (bytes([1, 0, 0, 0]) + b"Button".ljust(32, b"\0")).ljust(0x4C, b"\0") + struct.pack("<3I", len(texts), 0, 0)
+                                  + b"".join(b"T_Text_00".ljust(28, b"\0") + struct.pack("<3I", 0x60 + 40 * len(texts) + 8 + sum(map(len, texts[:i])), 0, 0) for i in range(len(texts))) + b"Part_00\0" + b"".join(texts))
+    mark = lambda s: s[struct.unpack_from("<I", s, 0x80)[0]:].split(b"\0")[0] if struct.unpack_from("<I", s, 0x80)[0] else None
+    inside = lambda s: [s[at:at + struct.unpack_from("<I", s, at + 4)[0]] for at in (struct.unpack_from("<I", s, 0x60 + 40 * i + 28)[0] for i in range(struct.unpack_from("<I", s, 0x54)[0]))]
+    marked = bflyt.by_code(holder(words(b""), words(b"=../Other/T_Text_00\0"), words(b"")))
+    check(mark(bflyt.by_code(words(b""))) == b"@" and [mark(s) for s in inside(marked)] == [b"@"] * 3 and len(marked) == struct.unpack_from("<I", marked, 4)[0] and all(s[:4] == b"txt1" for s in inside(marked))
+          and bflyt.by_code(holder()) == holder(), "texts are marked for code, in a button with several of them too")
+    check(refused(f.clone, "First", "Second") and refused(f.clone, "First", "x" * 25) and refused(bflyt.Bflyt.parse, data + b"\0") and refused(bflyt.Bflyt.parse, b"FLYT"[::-1] + data[4:]), "names in use, long names and damaged menus are refused")
+
+
+def synthetic_models():
+    """OBJ in and out, and the maths of a bone's place."""
+    p = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 1.0, 0.0)]
+    square = (p, [(0.0, 0.0, 1.0)] * 4, [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)], [(0, 1, 2), (0, 2, 3)])
+    again = bfres.from_obj(bfres.to_obj({"Hair__mt_Hair": square, "Second": square}, "note"))
+    check(list(again) == ["Hair__mt_Hair", "Second"] and all(ltdkit.same_mesh(m, square) for m in again.values()), "OBJ: shapes come back the same, two in one file too")
+    plain = bfres.from_obj("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf -4 -3 -2 -1\n")[""]
+    check(len(plain[3]) == 2 and plain[2] is None and plain[1] == [(0.0, 0.0, 1.0)] * 4, "OBJ: a face with 4 corners, points counted from the end and no normals")
+    check(refused(bfres.from_obj, "v 0 0 0\nf 1 2 3\n") and refused(bfres.from_obj, "v 0 0\nv x 1 2\n"), "OBJ: a damaged file is refused")
+    check(bfres.tangents(*square) == [(1.0, 0.0, 0.0, 1.0)] * 4 or bfres.tangents(*square) == [(1.0, 0.0, 0.0, -1.0)] * 4, "tangents run along the picture")
+    m = [[0.0, -2.0, 0.0, 3.0], [2.0, 0.0, 0.0, 4.0], [0.0, 0.0, 2.0, 5.0]]
+    back = bfres.move(bfres.inverse(m), bfres.move(m, (0.25, -1.5, 7.0)))
+    check(max(abs(x - y) for x, y in zip(back, (0.25, -1.5, 7.0))) < 1e-9, "a bone's place can be undone")
+    points = [((i * 7919 % 101) / 101, (i * 104729 % 97) / 97, (i * 1299709 % 89) / 89) for i in range(300)]
+    ask = [(x * 1.4 - 0.2, y * 1.4 - 0.2, z * 1.4 - 0.2) for z, x, y in points[:60]]
+    check(all(abs(math.dist(points[n], q) - min(math.dist(o, q) for o in points)) < 1e-12 for n, q in zip(bfres.nearest(points, ask), ask)), "the nearest point is found, outside the shape too")
+
+
+def layouts(romfs, tmp):
+    """layout clone: one more button in the Mii editor's list, twice in the same mod."""
+    rel = ltdkit.layout_file(romfs, "MiiEditor_Global")
+    menu = lambda root: ltdkit.open_layout(root, None, rel)
+    for f in sorted((Path(romfs) / "Layout").glob("*.blarc.zs"))[::40]:
+        archive, _, layout = ltdkit.open_layout(romfs, None, "Layout/" + f.name)
+        check(archive.build() == zs.read(f) and layout.build() == archive.get(next(n for n in archive.names() if n.endswith(".bflyt"))), "%s built again without a change is the same file" % f.name.split(".")[0])
+    mod = tmp / "lay"
+    for src, new in (("L_BtnGlobal_02", "L_BtnGlobal_03"), ("L_BtnGlobal_03", "L_BtnGlobal_04")):
+        ltdkit.main(["--romfs", romfs, "layout", "clone", src, "--layout", "MiiEditor_Global", "--as", new, "--hidden", "--mod", str(mod), "--id", "TestLayout"])
+    ltdkit.main(["--romfs", romfs, "layout", "clone", "L_BtnXGender_01", "--layout", "MiiEditor_Gender_00", "--as", "L_BtnXGender_20", "--code-text", "--mod", str(mod)])
+    genders = ltdkit.open_layout(mod / "romfs", None, ltdkit.layout_file(romfs, "MiiEditor_Gender_00"))[2]
+    check(b"@\0" in genders.pane("L_BtnXGender_20").data and b"=../" not in genders.pane("L_BtnXGender_20").data and b"=../L_BtnXGender_00/T_Text_00" in genders.pane("L_BtnXGender_01").data, "a copied button can have its text filled in by code; the original keeps its own")
+    old, new = (menu(root)[2].panes() for root in (romfs, mod / "romfs"))
+    check([p.name for p in new if p.visible or p.kind == "ali1"] == [p.name for p in old if p.visible or p.kind == "ali1"] and [p.name for p in new if not p.visible][-2:] == ["L_BtnGlobal_03", "L_BtnGlobal_04"]
+          and [p.data for p in new if p.name in {o.name for o in old}] == [p.data for p in old], "new buttons are added after the game's own, which stay as they are")
+    for name in ("NoSuchMenu", "MiiEditor_Global"):
+        try:
+            ltdkit.main(["--romfs", romfs, "layout", "clone", "NoSuchPiece", "--layout", name, "--as", "X", "--mod", str(mod)])
+            check(False, "a piece or menu that is not there is refused")
+        except SystemExit as e:
+            check(isinstance(e.code, str), "a piece or menu that is not there is refused")
+
+
+def models(romfs, tmp):
+    """model export / build: a longer nose and a new hairstyle on copies, and a .ltdlmod that carries them with clothes and paint."""
+    mod, out = tmp / "mm", tmp / "mm" / "model"
+    run = lambda *a: ltdkit.main(["--romfs", romfs, *map(str, a)])
+    read = lambda root, name: bfres.Bfres.parse(zs.read(Path(root) / "Model" / (name + ".bfres.zs")))
+    for n in ("MiiHead00", "MiiNose03", "MiiHairAll010", "MiiGlass02", "ClothTopsYshirtLong"):
+        f = read(romfs, n)
+        check(f.shapes() and f.build() == f.data, "%s built again without a change is the same file" % n)
+    head, hair = read(romfs, "MiiHead00"), read(romfs, "MiiHairAll010")
+    top = lambda s: max(p[1] for p in s.placed()[0])
+    check(abs(top(head.shapes()[0]) - max(p[1] for p in head.shapes()[0].near()[0])) > 0.1 and top(head.shapes()[0]) < top(hair.shapes()[0]), "a head and hair are exported in the same place")
+    run("part", "clone", "Nose01", "--as", "NoseTestM", "--mod", mod, "--id", "TestModel")
+    run("part", "clone", "HairAll009", "--as", "HairTestM", "--mod", mod)
+    rows = lambda root: byml.Document.parse(zs.read(Path(root) / ltdkit.PARTS_TABLE)).root
+    row = lambda root, name: next(r for r in rows(root) if r["FileName"] == name)
+    look = lambda name, field="ModelUnit": row(mod / "romfs", name)[field]["Fmdb"].rsplit("/", 1)[-1][:-5]
+    nose, hat = look("NoseTestM"), look("HairTestM", "ModelUnitForHat")
+    check(row(mod / "romfs", "HairTestM")["ModelUnit"]["PhivePhcl"] == row(romfs, "HairAll009")["ModelUnit"]["PhivePhcl"] != "", "a copied hairstyle swings like the original")
+    run("model", "export", nose, "--mod", mod, "--out", out)
+    run("model", "export", look("HairTestM"), "--mod", mod, "--out", out)
+    files = {f.stem: f for f in out.rglob("*.obj")}
+    before = {f: f.read_bytes() for f in (mod / "romfs").rglob("*") if f.is_file()}
+    check({nose, look("HairTestM"), hat} <= set(files) and run("model", "build", out, "--mod", mod) == 1 and all(f.read_bytes() == b for f, b in before.items()), "exported and built without a change: nothing is written")
+    mesh = bfres.from_obj(files[nose].read_text(encoding="utf-8"))
+    name = next(n for n in mesh if n.startswith("Nose__"))
+    p, n, u, tri = mesh[name]
+    mesh[name] = ([(x, y, z * 3) for x, y, z in p] + [(0.0, 0.0, 1.0), (0.1, 0.0, 1.0), (0.0, 0.1, 1.0)], n + [(0.0, 0.0, 1.0)] * 3, u + [(0.5, 0.5)] * 3, tri + [(len(p), len(p) + 1, len(p) + 2)])
+    files[nose].write_text(bfres.to_obj(mesh), encoding="utf-8")
+    hats = bfres.from_obj(files[hat].read_text(encoding="utf-8"))
+    files[hat].write_text(bfres.to_obj({k: ([(x, y * 1.2, z) for x, y, z in m[0]], *m[1:]) for k, m in hats.items()}), encoding="utf-8")
+    run("model", "build", out, "--mod", mod)
+    new, old = read(mod / "romfs", nose), read(romfs, row(romfs, "Nose01")["ModelUnit"]["Fmdb"].rsplit("/", 1)[-1][:-5])
+    a, b = {s.name: s for s in new.shapes()}, {s.name: s for s in old.shapes()}
+    check(ltdkit.same_mesh(a[name].placed(), mesh[name]) and all(a[name].triangles(k) == a[name].triangles() for k in range(a[name].lods)) and new.build() == new.data, "the new shape is in the model, near and far")
+    check(all(a[k].buffers == b[k].buffers and [m["raw"] for m in a[k].meshes] == [m["raw"] for m in b[k].meshes] for k in b if k != name), "the model's other shapes stay as they are")
+    r = row(mod / "romfs", "HairTestM")
+    check(r["ModelUnitForHat"]["PhivePhcl"] == "" and r["ModelUnit"]["PhivePhcl"] != "" and [x for x in rows(mod / "romfs") if x["FileName"] not in ("NoseTestM", "HairTestM")] == rows(romfs), "a new shape stops swinging, everything else keeps its physics")
+    check(not any((Path(romfs) / "Model" / f.name).is_file() for f in (mod / "romfs/Model").iterdir()), "model build changes the copies, not the game's models")
+    text = files[nose].read_text(encoding="utf-8")
+    for bad, what in ((text.replace("o " + name, "o Something"), "an object that is no shape of the model"), (text.replace("o NoseLine", "o Nose__mt_Nose.001\no NoseLine") + "o %s.002\nf 1/1/1 2/2/2 3/3/3\n" % name, "two objects for one shape")):
+        files[nose].write_text(bad, encoding="utf-8")
+        try:
+            run("model", "build", out, "--mod", mod)
+            check(False, "model build refuses " + what)
+        except SystemExit as e:
+            check(isinstance(e.code, str), "model build refuses " + what)
+    files[nose].write_text(text, encoding="utf-8")
+    # the eyes and the mouth are on a sheet in front of the head: it follows a wider head
+    run("part", "clone", "Faceline00", "--as", "FaceTestM", "--mod", mod)
+    face = look("FaceTestM")
+    run("model", "export", face, "--mod", mod, "--out", out)
+    files[face] = next(out.rglob(face + ".obj"))
+    heads = bfres.from_obj(files[face].read_text(encoding="utf-8"))
+    skin, sheet = (next(n for n in heads if n.startswith(k)) for k in ("Head__", "Mask__"))
+    wide = ([(x * 1.6, y, z) for x, y, z in heads[skin][0]], *heads[skin][1:])
+    files[face].write_text(bfres.to_obj({skin: wide, sheet: heads[sheet]}), encoding="utf-8")
+    run("model", "build", out, "--mod", mod)
+    got = {s.name: s.placed() for s in read(mod / "romfs", face).shapes()}
+    check(bfres.covered(heads[sheet], heads[skin]) == 0 < bfres.covered(heads[sheet], wide) and bfres.covered(got[sheet], got[skin]) == 0
+          and all(abs(p[0] - q[0]) + abs(p[1] - q[1]) < 1e-5 for p, q in zip(got[sheet][0], heads[sheet][0])), "a wider head does not hide the eyes: their sheet moves to the front, and only that way")
+    done = (mod / "romfs/Model" / (face + ".bfres.zs")).read_bytes()
+    check(run("model", "build", out, "--mod", mod) == 1 and (mod / "romfs/Model" / (face + ".bfres.zs")).read_bytes() == done, "building again changes nothing")
+    # the whole way a player gets it: pack, then compile against their own game
+    from PIL import Image
+    run("cloth", "clone", "cat-ear cap", "--as", "ClothTestCap", "--title", "Test cap", "--colors", 1, "--mod", mod, "--lang", "USen")
+    run("part", "clone", "Eye009", "--as", "EyeTestM", "--mod", mod)
+    run("tex", "export", ltdkit.PARTS_PACK, "--name", "EyeTestM", "--mod", mod, "--out", mod / "tex")
+    png = next((mod / "tex").rglob("*.png"))
+    im = Image.open(png).convert("RGBA")
+    im.paste((255, 0, 0, 255), (0, 0, 64, 64))
+    im.save(png)
+    run("tex", "build", mod / "tex", "--mod", mod)
+    (mod / "recipe.json").write_text(json.dumps({"steps": [
+        {"do": "part clone", "source": "Nose01", "as": "NoseTestM"}, {"do": "part clone", "source": "HairAll009", "as": "HairTestM"},
+        {"do": "cloth clone", "source": "cat-ear cap", "as": "ClothTestCap", "title": "Test cap", "colors": 1, "lang": "USen"},
+        {"do": "part clone", "source": "Faceline00", "as": "FaceTestM"}, {"do": "part clone", "source": "Eye009", "as": "EyeTestM"}, {"do": "tex build", "dir": "tex"}, {"do": "model build", "dir": "model"}]}), encoding="utf-8")
+    (mod / "miis").mkdir()
+    (mod / "miis/a.ltd").write_bytes(made_up_mii().ltd())
+    (mod / "miis/notes.txt").write_text("not a Mii", encoding="utf-8")
+    run("pack", mod, "--out", tmp / "m.ltdlmod")
+    with zipfile.ZipFile(tmp / "m.ltdlmod") as z:
+        names = z.namelist()
+        packed = {n: bfres.from_obj(z.read(n).decode("utf-8")) for n in names if n.endswith(".obj")}
+    check(sorted(list(m) for m in packed.values()) == sorted([[name], list(hats), [skin]]) and len(names) == 7, "a .ltdlmod holds the changed shapes and pictures only")
+    run("compile", tmp / "m.ltdlmod", "--into", tmp / "kit")
+    built = tmp / "kit/TestModel"
+    check((built / "miis/a.ltd").read_bytes() == (mod / "miis/a.ltd").read_bytes() and len(list((built / "miis").iterdir())) == 1, "and the Mii files a code mod reads")
+    listing = lambda d: {f.relative_to(d).as_posix() for f in d.rglob("*") if f.is_file()}
+    differs = [f for f in sorted(listing(mod / "romfs")) if f.endswith(".zs") and (built / "romfs" / f).is_file() and zs.read(mod / "romfs" / f) != zs.read(built / "romfs" / f)]
+    alike = lambda f: all(s.name == o.name and s.strides == o.strides and ltdkit.same_mesh(s.near(), o.near()) for s, o in zip(*(bfres.Bfres.parse(zs.read(d / "romfs" / f)).shapes() for d in (mod, built))))
+    differs = [f for f in differs if not (f.startswith("Model/") and alike(f)) and not f.startswith("System/")]   # numbers are rounded in an OBJ file
+    check(listing(mod / "romfs") == listing(built / "romfs") and not differs, "and gives the same mod on the player's PC" + "".join(" " + f for f in differs))
+    mine, theirs = (json.loads((d / "mod.json").read_text(encoding="utf-8")) for d in (mod, built))
+    check(all(sorted(mine[k], key=str) == sorted(theirs[k], key=str) for k in ("clothes", "parts")), "with the same clothes and parts in its mod.json")
+
+
+def refused(fn, *a):
+    try:
+        fn(*a)
+    except ValueError:
+        return True
+    return False
+
+
+def made_up_mii():
+    details = [struct.pack("<i", v) for v in (3, 1, 8, 5, 2, 28, 25, 0, 28, 5)] + [struct.pack("<I", h) for h in (1, 2, 3, 4)] + [struct.pack("<i", v) for v in (1999, 29, 0, 2)]
+    paint = (miifile.ZSTD + b"canvas" * 9, miifile.ZSTD + b"texture" * 9)
+    return miifile.Mii(miifile.new_id() + bytes(range(136)), miifile.to_raw("Zo\u00eb \u30df\u30fc", 64), miifile.to_raw("", 128), details, [1, 0, 1], paint)
+
+
+def mii_files():
+    """A made-up Mii through .ltd and .ltdmii, and the files that must be refused (replacing a resident needs a real save: see the launcher)."""
+    check(gamedata.name_hash("Player.Money") == 0x365FAB1F and gamedata.name_hash("Mii.Name.Name") == 0x2499BFDA, "save fields are found by name")
+    check(miifile.PERSONAL[:2] == (0x43CD364F, 0xCD8DBAF8) and miifile.PAINT[:3] == (0x4C9819E4, 0xDECC8954, 0x23135BC5), "the Mii file's fields are ShareMii's")
+    ids = {miifile.new_id() for _ in range(200)}
+    check(len(ids) == 200 and all(i[8] & 0xC0 == 0x80 for i in ids), "new Mii ids carry the mark the game checks")
+    m = made_up_mii()
+    same = lambda a, b: (a.look, a.names, a.calls, a.details, a.love, a.paint) == (b.look, b.names, b.calls, b.details, b.love, b.paint)
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / "a.ltd").write_bytes(m.ltd())
+        check(same(miifile.Mii.read(d / "a.ltd"), m) and miifile.Mii.read(d / "a.ltd").name == "Zo\u00eb \u30df\u30fc", "a .ltd file comes back the same, face paint included")
+        fields = {miifile.APPEARANCE: m.look, miifile.NAME: m.names, miifile.CALL: m.calls, **dict(zip(miifile.PERSONAL, m.details))}
+        (d / "a.ltdmii").write_bytes(m.ltdmii(fields))
+        check(same(miifile.Mii.read(d / "a.ltdmii"), m), "a .ltdmii file comes back the same")
+        good, bad = miifile.Mii(m.look, m.names, m.calls, m.details, m.love).ltd(), 0
+        for data in (b"", b"{", b"[]", good[:200], b"\x09" + good[1:], good[:160] + struct.pack("<i", 9) + good[164:], good[:8] + bytes(16) + good[24:],
+                     good[:232] + bytes(64) + good[296:], b"\x03\x01\x01" + good[3:], b'{"format": "ltdsdk-mii", "fields": 3}'):
+            (d / "x.ltd").write_bytes(data)
+            bad += refused(miifile.Mii.read, d / "x.ltd")
+        check(bad == 10, "damaged Mii files are refused")
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -430,6 +768,9 @@ def main():
     synthetic_data()
     synthetic_textures()
     synthetic_sound()
+    synthetic_layout()
+    synthetic_models()
+    mii_files()
     if not a.synthetic_only:
         try:
             romfs = str(ltdkit.find_romfs(a.romfs))
@@ -443,4 +784,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Failed as e:
+        sys.exit(str(e))

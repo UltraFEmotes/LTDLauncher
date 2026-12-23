@@ -413,6 +413,31 @@ using (var framing = manager.Stage([NativeBridgeGate.FramingId],"1.0.0"))
     File.WriteAllText(Path.Combine(work, "tomodachi_play_crash.txt"), "=== 2026-12-18 06:36:16  HOST EXCEPTION 0xc0000005 at X\r\n");
     var crashed = SessionReport.Analyze(clean, 4, t0, DateTime.Now, work);
     Require(crashed.Outcome == SessionOutcome.Crashed && crashed.Details[0].Contains("HOST EXCEPTION"), "a crash report written during the session is reported as a crash");
+    {   // v0.2.0: the file that needs the Visual C++ Runtime, checked before a visit
+        var there = Path.Combine(native.Work, GameFiles.Compiler);
+        var had = File.Exists(there);
+        if (!had) File.WriteAllText(there, "fixture");
+        Require(GameFiles.Check(native, _ => 0) == GameFiles.Trouble.None && GameFiles.Check(native, _ => 126) == GameFiles.Trouble.Runtime
+            && GameFiles.Check(native, _ => 127) == GameFiles.Trouble.Runtime && GameFiles.Check(native, _ => 193) == GameFiles.Trouble.Damaged, "a missing or old Visual C++ Runtime is told apart from a damaged file");
+        if (!had)
+        {
+            Require(GameFiles.Check(native) == GameFiles.Trouble.Damaged, "a file that is no library is reported as damaged, without a message box of Windows");
+            File.Delete(there);
+            Require(GameFiles.Check(native, _ => 0) == GameFiles.Trouble.Missing, "a shader compiler that was removed is reported as missing");
+            var spare = Path.Combine(native.Build, "runtime", GameFiles.Compiler);
+            Directory.CreateDirectory(Path.GetDirectoryName(spare)!);
+            File.WriteAllText(spare, "fixture");
+            Require(GameFiles.Check(native, _ => 0) == GameFiles.Trouble.None && File.Exists(there), "a removed shader compiler is put back from the runtime package");
+            File.Delete(spare); File.Delete(there);
+        }
+        Require(GameFiles.RuntimeDownload.StartsWith("https://aka.ms/"), "the runtime comes from Microsoft's own address");
+    }
+    var fatal = Path.Combine(logs, "game_fatal.log");
+    File.WriteAllLines(fatal, new[] { "display: window made", "nvn_vk: FATAL: ssbu_glslang.dll cannot be loaded (build_glslang.bat makes it)" });
+    var stopped = SessionReport.Analyze(fatal, 3, t0, DateTime.Now, null);
+    Require(stopped.Outcome == SessionOutcome.Failed && stopped.Details[0].StartsWith(GameFiles.RuntimeText), "a game without the Visual C++ Runtime is reported in plain words");
+    File.WriteAllLines(fatal, new[] { "nvn_vk: FATAL: no Vulkan device" });
+    Require(SessionReport.Analyze(fatal, 3, t0, DateTime.Now, null).Details[0] == "no Vulkan device", "any other fatal line of the game comes first in the report");
     Require(SessionReport.FindLog(logs, t0) is not null && SessionReport.FindLog(logs, DateTime.Now.AddMinutes(5)) is null, "the session's own log is found by its time");
 }
 {
@@ -494,6 +519,61 @@ using (var framing = manager.Stage([NativeBridgeGate.FramingId],"1.0.0"))
     }
     foreach (var id in new[] { "demo.tableA", "demo.tableB" }) Directory.Delete(Path.Combine(manager.Source, id), true);
 }
+{   // v0.2.0: the mods an island was visited with, asked about when one of them is off
+    var island = Directory.CreateTempSubdirectory("ltd-visited-").FullName;
+    LocalMod Mod(string id, string extra)
+    {
+        var dir = Path.Combine(manager.Source, id);
+        Directory.CreateDirectory(Path.Combine(dir, "romfs"));
+        File.WriteAllText(Path.Combine(dir, "romfs", "a.txt"), "x");
+        File.WriteAllText(Path.Combine(dir, "mod.json"), "{\"id\":\"" + id + "\",\"name\":\"" + id + " name\",\"version\":\"0.1.0\",\"gameVersion\":\"1.0.0\",\"kind\":\"romfs\",\"entryPoint\":\"romfs\"" + extra + "}");
+        var found = manager.Scan().Available.Single(m => m.Manifest.Id == id);
+        Directory.Delete(dir, true);
+        return found;
+    }
+    var hat = Mod("demo.hat", ",\"clothes\":[{\"key\":\"ClothHeadwearMine\",\"index\":1100,\"colors\":2,\"give\":3}]");
+    var words = Mod("demo.words", "");
+    Require(hat.Manifest.Clothes is [{ Key: "ClothHeadwearMine", Index: 1100, Colors: 2, Give: 3 }] && ProjectMods.ClothesOf([hat, words]).Count == 1, "a mod's clothes are read from mod.json");
+    Require(VisitMemory.Missing(island, []).Count == 0, "a new island asks nothing");
+    VisitMemory.Remember(island, [hat, words]);
+    Require(VisitMemory.Missing(island, ["demo.hat", "DEMO.WORDS"]).Count == 0, "nothing is asked with the same mods on");
+    Require(VisitMemory.Missing(island, ["demo.words"]) is [{ Id: "demo.hat", Name: "demo.hat name", Clothes: true, Places: false }], "a mod that is off now is asked about, with what it means");
+    Require(VisitMemory.Outcome([new("a", "A", true, false)]).Contains("for good") && !VisitMemory.Outcome([new("a", "A", false, true)]).Contains("for good")
+        && VisitMemory.Outcome([new("a", "A", false, false)]).Contains("normal game"), "only buildings are said to be lost for good");
+    VisitMemory.Remember(island, []);
+    Require(VisitMemory.Read(island) is [{ Id: "demo.hat" }], "after a visit without them, only mods that left something on the island are still asked about");
+    VisitMemory.Forget(island, ["Demo.Hat"]);
+    Require(VisitMemory.Missing(island, []).Count == 0 && !File.Exists(Path.Combine(island, "visited-with.json")), "\"don't ask again\" is kept");
+    VisitMemory.Remember(island, [hat]);
+    Require(VisitMemory.Missing(island, []).Count == 1, "a visit with the mod starts the asking again");
+    VisitMemory.Forget(island, ["demo.hat"]);
+    const string eyeParts = ",\"parts\":[{\"key\":\"EyeMine\",\"type\":\"Eye\",\"index\":151}]";
+    LocalMod eyes = Mod("demo.eyes", eyeParts), same = Mod("demo.same", eyeParts.Replace("EyeMine", "EyeTheirs")), nose = Mod("demo.nose", eyeParts.Replace("Eye", "Nose"));
+    Require(eyes.Manifest.Parts is [{ Key: "EyeMine", Type: "Eye", Index: 151 }], "a mod's Mii parts are read from mod.json");
+    ProjectMods.CheckParts([eyes, nose, hat]);
+    var twice = "";
+    try { ProjectMods.CheckParts([eyes, same]); } catch (Exception e) { twice = e.Message; }
+    Require(twice.Contains("demo.eyes name") && twice.Contains("demo.same name"), "two mods with a part of the same type and number cannot be on together, and both are named: " + twice);
+    VisitMemory.Remember(island, [eyes]);
+    Require(VisitMemory.Missing(island, []) is [{ Id: "demo.eyes", Parts: true, Clothes: false, Places: false }] gone && VisitMemory.Outcome(gone).Contains("for good"), "a mod with Mii parts that is off is asked about: they are lost for good");
+    VisitMemory.Remember(island, []);
+    Require(VisitMemory.Read(island) is [{ Id: "demo.eyes", Parts: true }], "and it is asked again until the player says otherwise");
+    var shop = Mod("demo.shop", ",\"unlocks\":[{\"key\":\"ObjSDKFountain\",\"like\":\"ObjDrinkingFountain\"}]");
+    Require(VisitMemory.KeyHash("ObjSDKFountain") == 0xe3f02f80, "the save's number for a key");
+    Require(VisitMemory.OnIsland(island, [hat, shop, words]).Count == 0, "an island without a save has no mod buildings");
+    Directory.CreateDirectory(Path.Combine(island, "save"));
+    File.WriteAllBytes(Path.Combine(island, "save", "Map.sav"), [1, 0, 0, 0, .. BitConverter.GetBytes(0xe3f02f80u), 9]);
+    Require(VisitMemory.OnIsland(island, [hat, shop, words]) is [{ Id: "demo.shop", Places: true, Clothes: false }], "a mod's building is found in the save itself");
+    File.WriteAllBytes(Path.Combine(island, "save", "Map.sav"), [1, 0, 0, 0, 2, 0, 0, 0]);
+    Require(VisitMemory.OnIsland(island, [shop]).Count == 0, "a mod whose buildings are gone is not named");
+    foreach (var bad in new[] { "{", "[]", "null", "{\"mods\":null}", "{\"mods\":[null,{\"id\":\"\"},{\"name\":\"x\"},{\"id\":\"a\",\"name\":\"x\\u0007\"}]}" })
+    {
+        File.WriteAllText(Path.Combine(island, "visited-with.json"), bad);
+        Require(VisitMemory.Missing(island, []).Count == 0, "a damaged list of visits is ignored: " + bad);
+    }
+    Directory.Delete(island, true);
+}
+Console.WriteLine("mods of earlier visits: all checks above passed");
 {   // v0.9: mods declare unlocks; profiles refuse mods on request, list backups and restore them
     var dir = Path.Combine(manager.Source, "demo.unlocks");
     Directory.CreateDirectory(Path.Combine(dir, "romfs"));

@@ -3512,7 +3512,8 @@ static void dprof_mark(int part) { LONG64 t = tk(); g_dprof_t[part] += t - g_dpr
  * system and driver DLLs by nearest export).
  *   LTD_PROF=1                      the render thread
  *   LTD_PROF=LowPrio,AppJob,render  every thread whose (guest) name contains one of the words; "render" = the render thread
- * Off: nothing runs. */
+ * Off: nothing runs. Windows only: the Linux build has the empty stand-ins below. */
+#ifdef _WIN32
 #include <tlhelp32.h>
 void wd_addr(uint64_t pc, char *out, size_t n);
 const char *guest_thread_name_of(DWORD tid);
@@ -3669,6 +3670,11 @@ static void ltdp_report(void) {
         printf("\n");
     }
 }
+#else
+static const int g_ltdp_on = 0;
+static void ltdp_start_here(void) {}
+static void ltdp_report(void) {}
+#endif
 static void dprof_draw_done(void) {
     if (++g_dprof_n < 20000) return;
     LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
