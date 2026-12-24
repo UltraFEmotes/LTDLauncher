@@ -1,4 +1,4 @@
-<img src="assets/logo.png" alt="LTDLauncher logo" width="180">
+<img src="assets/banner.jpg" alt="LTDL: LTDLauncher + Mod SDK, with seven Miis in front of an island" width="800">
 
 # LTDLauncher
 
