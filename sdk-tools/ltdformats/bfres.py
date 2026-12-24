@@ -47,7 +47,8 @@ def _plain(fmt, scale=None):
 
 
 FORMATS = {0x518: _plain("3f"), 0x517: _plain("2f"), 0x519: _plain("4f"), 0x515: _plain("4e"), 0x512: _plain("2e"), 0x20E: (4, _dec_10, _enc_10),
-           0x109: _plain("2B", 255), 0x112: _plain("2H", 65535), 0x212: _plain("2h", 32767), 0x10B: _plain("4B", 255), 0x20B: _plain("4b", 127)}
+           0x109: _plain("2B", 255), 0x112: _plain("2H", 65535), 0x212: _plain("2h", 32767), 0x10B: _plain("4B", 255), 0x20B: _plain("4b", 127),
+           0x302: _plain("B"), 0x309: _plain("2B"), 0x30B: _plain("4B")}
 
 
 class Shape:
@@ -114,39 +115,84 @@ class Shape:
         m = self.file.bones(self.model)[self.bone] if self.skin == 0 else None
         return None if m is None or all(abs(x - y) < 1e-6 for r, s in zip(m, UNIT) for x, y in zip(r, s)) else m
 
+    def held(self):
+        """The bones every point hangs on: [[(bone, share), ...]]."""
+        if self.skin == 0:
+            return [[(self.bone, 1.0)]] * self.count
+        bones = self.file.moving(self.model)[0]
+        shares = self.rows("_w0") if "_w0" in self.attributes else [(1.0,)] * self.count
+        return [[(bones[int(i)], w) for i, w in zip(ids, row) if w > 0] or [(bones[int(ids[0])], 1.0)] for ids, row in zip(self.rows("_i0"), shares)]
+
+    def _own_space(self):
+        """For a shape whose points each hang on one bone: that bone's place, per point (they are stored in the bone's space)."""
+        bones, smooth = self.file.moving(self.model)
+        world = self.file.bones(self.model)
+        return [UNIT if int(i[0]) < smooth else world[bones[int(i[0])]] for i in self.rows("_i0")]
+
     def placed(self):
         """near(), where it sits in its model: a head and the hair of another model then fit together."""
+        if self.skin == 1:
+            used = sorted({i for t in self.triangles() for i in t})
+            at, own = {i: n for n, i in enumerate(used)}, self._own_space()
+            rows = {n: self.rows(n) for n in ("_p0", "_n0", "_u0") if n in self.attributes}
+            return ([move(own[i], rows["_p0"][i]) for i in used], [turn(own[i], rows["_n0"][i]) for i in used] if "_n0" in rows else None,
+                    [rows["_u0"][i][:2] for i in used] if "_u0" in rows else None, [tuple(at[i] for i in t) for t in self.triangles()])
         p, n, u, t = self.near()
         m = self.place()
         return (p, n, u, t) if m is None else ([move(m, x) for x in p], [turn(m, x) for x in n] if n else n, u, t)
 
-    def replace_placed(self, positions, normals, uvs, triangles):
+    def replace_placed(self, positions, normals, uvs, triangles, held=None, more=None):
         m = self.place()
         if m is not None:
             m = inverse(m)
             positions, normals = [move(m, x) for x in positions], [turn(m, x) for x in normals]
-        self.replace(positions, normals, uvs, triangles)
+        self.replace(positions, normals, uvs, triangles, held, more)
 
-    def replace(self, positions, normals, uvs, triangles):
+    def replace(self, positions, normals, uvs, triangles, held=None, more=None):
         """A new mesh for every distance. Tangents are worked out; whatever else a vertex has (bones, colours, ...) comes from the
-        nearest vertex of the old mesh."""
-        if self.skin == 1:
-            raise ValueError("%s: every vertex hangs on one bone of its own; the SDK can't replace this kind yet" % self.name)
+        nearest vertex of the old mesh. held: per point the numbers of its bones in the skeleton's list and their shares (see
+        rig.Rig.matrices), with the balls around them already in the file; more: other attributes, {"_u1": rows}. The points of a
+        shape that hang on one bone each are given in the model's space, all others as the file has them."""
         if not triangles:
             raise ValueError("%s: no faces" % self.name)
         if len(positions) > 65535:
             raise ValueError("%s: %d vertices, at most 65535" % (self.name, len(positions)))
         used = sorted({i for t in self.triangles() for i in t})
         old = self.rows("_p0")
+        if self.skin == 1:
+            old = [move(m, p) for m, p in zip(self._own_space(), old)]
         near = nearest([old[i][:3] for i in used], positions)
         near = [used[n] for n in near]
-        self.grown = max(math.dist(p, old[n][:3]) for p, n in zip(positions, near))
+        self.grown = 0.0 if held else max(math.dist(p, old[n][:3]) for p, n in zip(positions, near))
         if uvs is None and "_u0" in self.attributes:
             flat = self.rows("_u0")
             uvs = [flat[n][:2] for n in near]
-        made = {"_p0": positions, "_n0": normals, "_u0": uvs}
+        made = {"_p0": positions, "_n0": normals, "_u0": uvs, **(more or {})}
         if "_t0" in self.attributes:
             made["_t0"] = tangents(positions, normals, uvs, triangles)
+        if self.skin == 1:                                     # into the space of the bone each point hangs on
+            bones, smooth = self.file.moving(self.model)
+            if held is None:
+                rows = self.rows("_i0")
+                held = [[(k, 1.0)] for k in self._as_pieces([int(rows[n][0]) for n in near], positions, triangles, rows)]
+            back = {k: UNIT if k < smooth else inverse(self.file.bones(self.model)[bones[k]]) for k in {h[0][0] for h in held}}
+            made["_p0"] = [move(back[h[0][0]], p) for h, p in zip(held, positions)]
+            for name in ("_n0", "_t0"):
+                if made.get(name):
+                    made[name] = [turn(back[h[0][0]], v) + tuple(v[3:]) for h, v in zip(held, made[name])]
+        if held is not None and self.skin:
+            wide = {0x302: 1, 0x309: 2, 0x30B: 4}[self.attributes["_i0"][0]]
+            ids, shares = [], []
+            for h in held:
+                h = sorted(h, key=lambda x: -x[1])[:self.skin]
+                total = sum(w for _, w in h)
+                parts = [round(255 * w / total) for _, w in h]
+                parts[0] += 255 - sum(parts)
+                ids.append(tuple(k for k, _ in h) + (0,) * (wide - len(h)))
+                shares.append(tuple(x / 255 for x in parts) + (0.0,) * (wide - len(h)))
+            made["_i0"] = ids
+            if "_w0" in self.attributes:
+                made["_w0"] = shares
         out = []
         for buf, (stride, raw) in enumerate(zip(self.strides, self.buffers)):
             rows = [bytearray(raw[n * stride:n * stride + stride]) for n in near]
@@ -171,7 +217,32 @@ class Shape:
         hi = [max(p[c] for p in positions) for c in range(3)]
         self.box = [(a + b) / 2 for a, b in zip(lo, hi)] + [(b - a) / 2 for a, b in zip(lo, hi)]
         self.ball = self.box[:3] + [max(math.dist(p, self.box[:3]) for p in positions)]
+        if self.skin == 1:                                     # the boxes are in the bone's space, like the points
+            p = made["_p0"]
+            lo, hi = ([f(q[c] for q in p) for c in range(3)] for f in (min, max))
+            self.box = [(a + b) / 2 for a, b in zip(lo, hi)] + [(b - a) / 2 for a, b in zip(lo, hi)]
         self.changed = True
+
+    def _as_pieces(self, numbers, positions, triangles, rows):
+        """A solid thing hangs on one bone, not on two: when the old mesh is like that, every connected piece of the new one takes the
+        bone most of its points are near to."""
+        if any(len({rows[i][0] for i in t}) > 1 for t in self.triangles()):
+            return numbers
+        up, spot = list(range(len(positions))), {}
+        def top(i):
+            while up[i] != i:
+                up[i] = i = up[up[i]]
+            return i
+        for i, p in enumerate(positions):
+            up[top(i)] = top(spot.setdefault(tuple(round(x, 4) for x in p), i))
+        for a, b, c in triangles:
+            up[top(a)] = top(b)
+            up[top(b)] = top(c)
+        votes = {}
+        for i, k in enumerate(numbers):
+            v = votes.setdefault(top(i), {})
+            v[k] = v.get(k, 0) + 1
+        return [max(votes[top(i)], key=votes[top(i)].get) for i in range(len(numbers))]
 
 
 class Bfres:
@@ -182,11 +253,12 @@ class Bfres:
             raise ValueError("not a model file of this game (BFRES 10)")
         self.info, self.pool, self.rlt = u("Q", 0xB0)[0], u("Q", 0xA8)[0], u("I", 0x18)[0]
         self.models = []
-        if not self.info or self.data[self.rlt:self.rlt + 4] != b"_RLT":
+        first = u("Q", 0x28)[0]
+        if not self.info or self.data[self.rlt:self.rlt + 4] != b"_RLT":       # animations, or a skeleton alone (BodySkeleton)
             self.base = 0
+            self.models = [(self.string(u("Q", first + MODEL * m + 8)[0]), []) for m in range(u("H", 0xDC)[0])]
             return
         self.base = u("Q", self.info + 8)[0]
-        first = u("Q", 0x28)[0]
         for m in range(u("H", 0xDC)[0]):
             at = first + MODEL * m
             shapes = u("Q", at + 0x28)[0]
@@ -202,6 +274,14 @@ class Bfres:
     def shapes(self):
         return [s for _, shapes in self.models for s in shapes]
 
+    def moving(self, model):
+        """The bones that move points, in the order the points count them, and how many of them are smooth (points in the model's space;
+        the points of the others are in the bone's own space)."""
+        n = [m for m, _ in self.models].index(model)
+        k = self.u("Q", self.u("Q", 0x28)[0] + MODEL * n + 0x18)[0]
+        smooth, rigid = self.u("2H", k + 0x3A)
+        return self.u("%dH" % (smooth + rigid), self.u("Q", k + 0x18)[0]) if smooth + rigid else (), smooth
+
     def bones(self, model):
         """The bones of a model at rest, as 3x4 matrices in the model's space."""
         n = [m for m, _ in self.models].index(model)
@@ -213,12 +293,7 @@ class Bfres:
             b = first + BONE * i
             parent = self.u("h", b + 0x22)[0]
             sx, sy, sz, x, y, z, w, tx, ty, tz = self.u("10f", b + 0x30)
-            if flags & 0x1000:                                 # angles, else a quaternion
-                cx, cy, cz, sn, sm, sl = math.cos(x), math.cos(y), math.cos(z), math.sin(x), math.sin(y), math.sin(z)
-                r = [[cy * cz, sn * sm * cz - cx * sl, cx * sm * cz + sn * sl], [cy * sl, sn * sm * sl + cx * cz, cx * sm * sl - sn * cz], [-sm, sn * cy, cx * cy]]
-            else:
-                r = [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)], [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]
+            r = turned(x, y, z) if flags & 0x1000 else spun(x, y, z, w)
             m = [[r[a][0] * sx, r[a][1] * sy, r[a][2] * sz, (tx, ty, tz)[a]] for a in range(3)]
             if 0 <= parent < i:
                 q = out[parent]
@@ -227,6 +302,8 @@ class Bfres:
         return out
 
     def build(self):
+        if not self.base:
+            return self.data
         out = bytearray(self.data[:self.base])
         put = lambda fmt, at, *v: struct.pack_into("<" + fmt, out, at, *v)
         # index lists, in the file's order (a new shape has one list for all its distances)
@@ -287,6 +364,18 @@ class Bfres:
 
 
 UNIT = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+
+
+def turned(x, y, z):
+    """Three angles as a 3x3 matrix: first around x, then y, then z."""
+    cx, cy, cz, sn, sm, sl = math.cos(x), math.cos(y), math.cos(z), math.sin(x), math.sin(y), math.sin(z)
+    return [[cy * cz, sn * sm * cz - cx * sl, cx * sm * cz + sn * sl], [cy * sl, sn * sm * sl + cx * cz, cx * sm * sl - sn * cz], [-sm, sn * cy, cx * cy]]
+
+
+def spun(x, y, z, w):
+    """A quaternion as a 3x3 matrix."""
+    return [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)], [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]
 
 
 def move(m, p):

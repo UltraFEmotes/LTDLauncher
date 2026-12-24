@@ -5,7 +5,9 @@ dump) every message archive of every language is also checked for byte-identical
     native-test\\upstream\\deps\\python\\python.exe sdk-tools\\test_formats.py [--romfs <dumped romfs>]
 """
 import argparse
+import contextlib
 import glob
+import io
 import json
 import zipfile
 import math
@@ -18,7 +20,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from ltdformats import bflyt, bfres, zs, sarc, msbt, msbp, byml, bymljson, restbl, bntx, texenc, ltdtex, bwav, ainb, gamedata, miifile  # noqa: E402
+from ltdformats import bflyt, bfres, gltf, rig, zs, sarc, msbt, msbp, byml, bymljson, restbl, bntx, texenc, ltdtex, bwav, bars, ainb, gamedata, miifile, miilook  # noqa: E402
 import ltdkit  # noqa: E402
 
 PASSED = 0
@@ -208,7 +210,7 @@ def synthetic_sound():
     frames = (n // 14) * 8 + 1 + (n % 14 + 1) // 2
     check(c.offset == 0xC0 and b.channels[1].offset == 0xC0 + frames + (-(0xC0 + frames) % 0x40) and len(out) == b.channels[1].offset + frames,
           "BWAV layout: data at 0xC0, channels 0x40-aligned, the last frame cut to its nibbles")
-    check(c.loop_flag == 1 and c.loop_start == 14003 and c.loop_end == n and c.ps == out[c.offset + 1000 * 8]
+    check(c.loops and c.loop_start == 14003 and c.loop_end == n and c.ps == out[c.offset + 1000 * 8]
           and (c.hist1, c.hist2) == (back[0][14002], back[0][14001]) and b.crc == 0x1234 and [x.pan for x in b.channels] == [0, 1],
           "BWAV loop context, pans and CRC field written as the game's files hold them")
 
@@ -389,6 +391,9 @@ def real(romfs):
         check(all("ObjDrinkingFountain" not in n for n in pack.names()) and any("/ObjTestA." in v for v in refs)
               and all(sarc.Sarc.parse(zs.read(out / "Pack/Actor/ObjTestA.pack.zs")).get(n) for n in pack.names()),
               "place clone renames the pack's own files and the paths that point at them")
+        ltdkit.main(["--romfs", romfs, "place", "clone", "ObjRock", "--as", "ObjTestWithALongName", "--mod", str(mod)])
+        inside = [[t.name for t in bntx.Bntx.parse(zs.read(out / "Icon" / (n + ".bntx.zs"))).textures] for n in ("ObjTestA", "ObjTestWithALongName")]
+        check(inside == [["ObjTestA"], ["ObjTestWithALongName"]], "place clone gives the shop icon the copy's name inside too, short or long (the game mixes up icons with one name)")
         mt = restbl.Restbl.parse(zs.read(out / ltdkit.RESTBL_PATH))
         check(mt.get("Pack/Actor/ObjTestA.pack.zs") >= len(zs.read(out / "Pack/Actor/ObjTestA.pack.zs")) + 388,
               "place clone gives the new pack a size-table entry")
@@ -421,6 +426,36 @@ def real(romfs):
         check(mt2.get("Model/%s.bfres.zs" % newm) == game_t.get("Model/DrinkingFountain.bfres.zs")
               and mt2.get("Tex/%s_Body_Alb.00.bntx.zs" % newm) == game_t.get("Tex/DrinkingFountain_Body_Alb.00.bntx.zs"),
               "a copied model or texture takes its original's size-table entry (a model needs 1.03x to 2.77x its file size)")
+        from PIL import Image
+        paint = Path(tmp) / "paint" / "Tex" / (newm + "_Body_Alb.00.bntx.zs") / (newm + "_Body_Alb.00.png")
+        paint.parent.mkdir(parents=True)
+        lo = "Tex/Lo/%s.00.bntx.zs"
+        look = lambda root, rel: {t.name: t for t in bntx.Bntx.parse(zs.read(Path(root) / rel)).textures}
+        was = look(out, "Tex/%s_Body_Alb.00.bntx.zs" % newm)[newm + "_Body_Alb.00"]
+        size = (was.width * 2, was.height) if was.width < 2048 else (was.width // 2, was.height)
+        Image.new("RGBA", (12, 8), (200, 30, 30, 255)).save(paint)
+        try:
+            ltdkit.main(["--romfs", romfs, "tex", "build", str(Path(tmp) / "paint"), "--mod", str(mod)])
+            check(False, "tex build refuses a size a texture cannot have")
+        except SystemExit as e:
+            check("a new size is" in str(e), "tex build refuses a size a texture cannot have")
+        Image.new("RGBA", size, (200, 30, 30, 255)).save(paint)
+        far = look(out, lo % newm)
+        ltdkit.main(["--romfs", romfs, "tex", "build", str(Path(tmp) / "paint"), "--mod", str(mod)])
+        big, small = look(out, "Tex/%s_Body_Alb.00.bntx.zs" % newm)[newm + "_Body_Alb.00"], look(out, lo % newm)
+        red = lambda t: all(abs(a - b) < 6 for a, b in zip(t.image().resize((1, 1), Image.BOX).getpixel((0, 0)), (200, 30, 30, 255)))
+        check((big.width, big.height) == size and red(big), "tex build: a picture of a copy can have another size than the original")
+        check(red(small[newm + "_Body_Alb.00"]) and small[newm + "_Body_Alb.00"].width == far[newm + "_Body_Alb.00"].width
+              and all(small[n].blob == far[n].blob for n in far if n != newm + "_Body_Alb.00") and not (out / (lo % "DrinkingFountain")).exists(),
+              "tex build paints the small version (seen from far away) of a copy's picture too, and only that one")
+        mt3 = restbl.Restbl.parse(zs.read(out / ltdkit.RESTBL_PATH))
+        check(mt3.get(lo % newm) >= game_t.get(lo % "DrinkingFountain"), "the small version keeps its place in the size table")
+        ltdkit.main(["--romfs", romfs, "place", "clone", "FacilityItemShop", "--as", "FacilityTestBare", "--bare", "--mod", str(mod)])
+        shop = lambda root, key: {n.split("/")[1]: byml.Document.parse(s.get(n)).root for s in [sarc.Sarc.parse(zs.read(Path(root) / ("Pack/Actor/%s.pack.zs" % key)))]
+                                  for n in s.names() if n.startswith(("Component/MapObjectSubActor/", "Component/FacilityItemShopSetting/"))}
+        a, b = shop(romfs, "FacilityItemShop"), shop(out, "FacilityTestBare")
+        check(len(a["MapObjectSubActor"]["SubActorInfoHash"]) == 8 and b["MapObjectSubActor"]["SubActorInfoHash"] == [] == b["FacilityItemShopSetting"]["SubActorSetHashReplaceItem"]
+              and b["FacilityItemShopSetting"]["ActorHashPet"] == a["FacilityItemShopSetting"]["ActorHashPet"], "place clone --bare leaves out the shop's curtains and shelves")
         try:
             ltdkit.swap_name(b"\x05\x00ABCDE\x00xxABCDEyy", "ABCDE", "VWXYZ")
             check(False, "swap_name refuses an occurrence outside the string pool")
@@ -433,8 +468,87 @@ def real(romfs):
     with tempfile.TemporaryDirectory() as tmp:
         clothes(romfs, Path(tmp))
         mii_parts(romfs, Path(tmp))
+        textures(romfs, Path(tmp))
+        sounds(romfs, Path(tmp))
         layouts(romfs, Path(tmp))
         models(romfs, Path(tmp))
+        trees(romfs, Path(tmp))
+        rigs(romfs, Path(tmp))
+        buildings(romfs, Path(tmp))
+        examples(romfs, Path(tmp))
+
+
+def trees(romfs, tmp):
+    """ai build and tex clone: a new minigame's tree and pictures next to the game's own, from a file that holds only names and numbers."""
+    from ltdformats import treeedit
+    from ltdformats.ainbtree import AinbDoc, AinbTree
+    mod, src = tmp / "tm", tmp / "trees"
+    src.mkdir()
+    game = sarc.Sarc.parse(zs.read(os.path.join(romfs, ltdkit.AI_PACK)))
+    read = lambda name: game.get("AI/%s.root.ainb" % name)
+    check(treeedit.build({"tree": "DemoPR000116", "from": "DemoPR000116"}, read) == read("DemoPR000116"), "a tree with no edits is the game's, byte for byte")
+    spec = {"tree": "DemoTestTree", "from": "DemoPR000116", "uses": {"dice": "DemoPR000118"}, "edit": [
+        {"do": "input", "node": 3, "name": "MessageLabel", "value": "TestTree_Start"},
+        {"do": "choice", "node": 4, "answer": "Choice02", "to": 20},
+        {"do": "copy", "node": 17, "as": "pick"},
+        {"do": "unlink", "node": "pick", "kind": "transition"},
+        {"do": "copy", "node": 37, "of": "dice", "as": "roll", "links": False},
+        {"do": "input", "node": "roll", "name": "IntMax", "value": 2},
+        {"do": "ask", "node": "pick", "query": "roll", "inputs": {"Input": 0}},
+        {"do": "link", "node": 17, "kind": "child", "n": 1, "to": "pick"}]}
+    (src / "a.json").write_text(json.dumps(spec), encoding="utf-8")
+    ltdkit.main(["--romfs", romfs, "ai", "build", str(src), "--mod", str(mod), "--id", "TestTrees"])
+    built = sarc.Sarc.parse(zs.read(mod / "romfs" / ltdkit.AI_PACK))
+    data = built.get("AI/DemoTestTree.root.ainb")
+    t = AinbTree(data)
+    n = len(AinbTree(read("DemoPR000116")).nodes)
+    check(t.name == "DemoTestTree.root" and len(t.nodes) == n + 2 and "'TestTree_Start'" in t.describe() and "Choice02" in t.describe()
+          and "Input <- node %d output 0" % (n + 1) in t.describe() and AinbDoc.parse(data).build() == data, "ai build makes the new tree with its edits")
+    check(all(built.get(x) == game.get(x) for x in game.names()) and len(built.names()) == len(game.names()) + 1, "ai build leaves every tree of the game as it is")
+    edit = lambda *e: dict(spec, edit=list(e))
+    wrong = [edit({"do": "input", "node": 9999, "name": "MessageLabel", "value": "x"}), edit({"do": "input", "node": 3, "name": "NoSuch", "value": "x"}), edit({"do": "fly"}), edit("input"),
+             edit({"do": "link", "node": 4, "kind": "transition", "n": 9, "to": 1}), edit({"do": "link", "node": 4, "kind": "nothing", "to": 1}), edit({"do": "copy", "node": 3, "of": "nobody", "as": "x"}),
+             edit({"do": "unlink", "node": "nobody", "kind": "child"}), edit({"do": "input", "node": 3, "name": "MessageLabel"}), dict(spec, tree="../x"), dict(spec, more=1), dict(spec, uses=["a"]), []]
+    check(all(refused(treeedit.build, w, read) for w in wrong), "ai build refuses edits that make no sense")
+    try:
+        ltdkit.main(["--romfs", romfs, "ai", "build", str(src), "--mod", str(mod)])
+        check(False, "ai build refuses a tree that is there already")
+    except SystemExit as e:
+        check("already" in str(e.code), "ai build refuses a tree that is there already")
+    icon = "Icon/Treasure_9VDryBattery.bntx.zs"
+    ltdkit.main(["--romfs", romfs, "tex", "clone", icon, "--as", "Treasure_Test", "--mod", str(mod)])
+    b = bntx.Bntx.parse(zs.read(mod / "romfs/Icon/Treasure_Test.bntx.zs"))
+    check([x.name for x in b.textures] == ["Treasure_Test"] and not (mod / "romfs" / icon).exists() and ltdkit.recorded_copies(mod)["Icon/Treasure_Test.bntx.zs"] == icon, "tex clone gives a picture a new name next to the original")
+    long = "Treasure_ANameThatIsMuchLongerThanTheOldOne"
+    ltdkit.main(["--romfs", romfs, "tex", "clone", icon, "--as", long, "--mod", str(mod)])
+    raw, stock = zs.read(mod / "romfs/Icon" / (long + ".bntx.zs")), bntx.Bntx.parse(zs.read(Path(romfs) / icon)).textures[0]
+    b = bntx.Bntx.parse(raw)
+    at = struct.unpack_from("<Q", raw, 0x38)[0]
+    tree = [struct.unpack_from("<iHH", raw, at + 8 + 16 * i) for i in range(2)]
+    name_at = struct.unpack_from("<Q", raw, at + 8 + 16 + 8)[0]
+    check([x.name for x in b.textures] == [long] and bntx.find_name(tree, [long], long) == 0 and raw[at:at + 4] == b"_DIC" and name_at == struct.unpack_from("<Q", raw, b.textures[0].info_off + 0x60)[0],
+          "a picture can get a longer name than it had, and is found by it")
+    check(b.textures[0].blob == stock.blob and b.textures[0].image().tobytes() == stock.image().tobytes() and struct.unpack_from("<I", raw, 0x1C)[0] == len(raw), "and still holds the same picture")
+    again = bntx.Bntx.parse(raw)
+    again.rename(long, "Short")
+    again = bntx.Bntx.parse(again.build())
+    check([x.name for x in again.textures] == ["Short"] and again.textures[0].blob == stock.blob, "and can be renamed once more")
+    for bad in ("Treasure With Spaces", "../Treasure", "Treasure_Test"):
+        try:
+            ltdkit.main(["--romfs", romfs, "tex", "clone", icon, "--as", bad, "--mod", str(mod)])
+            check(False, "tex clone refuses the name " + bad)
+        except SystemExit as e:
+            check(isinstance(e.code, str), "tex clone refuses the name " + bad)
+    # pack and compile: the tree file travels as it is, the game's trees do not
+    pkg = tmp / "tp"
+    (pkg / "ai").mkdir(parents=True)
+    (pkg / "ai/a.json").write_text(json.dumps(spec), encoding="utf-8")
+    (pkg / "mod.json").write_text(json.dumps({"id": "TestTrees", "name": "Trees", "version": "1.0.0", "gameVersion": "1.0.0"}), encoding="utf-8")
+    ltdkit.main(["--romfs", romfs, "pack", str(pkg), "--out", str(tmp / "t.ltdlmod")])
+    with zipfile.ZipFile(tmp / "t.ltdlmod") as z:
+        check(sorted(z.namelist()) == ["ai/a.json", "mod.json", "recipe.json"], "a mod with a tree packs only the modder's file")
+    ltdkit.main(["--romfs", romfs, "compile", str(tmp / "t.ltdlmod"), "--into", str(tmp / "ti")])
+    check(AinbTree(sarc.Sarc.parse(zs.read(tmp / "ti/TestTrees/romfs" / ltdkit.AI_PACK)).get("AI/DemoTestTree.root.ainb")).describe() == t.describe(), "and builds the same tree on the player's PC")
 
 
 def clothes(romfs, tmp):
@@ -600,6 +714,143 @@ def synthetic_models():
     check(all(abs(math.dist(points[n], q) - min(math.dist(o, q) for o in points)) < 1e-12 for n, q in zip(bfres.nearest(points, ask), ask)), "the nearest point is found, outside the shape too")
 
 
+def textures(romfs, tmp):
+    """tex build with another size and another format, for the game's own textures; the small versions; merging."""
+    from PIL import Image
+    run = lambda *a: ltdkit.main(["--romfs", romfs, *map(str, a)])
+    read = lambda root, rel: {t.name: t for t in bntx.Bntx.parse(zs.read(Path(root) / rel)).textures}
+    name = "DrinkingFountain_Body_Alb.00"
+    rel, lo = "Tex/%s.bntx.zs" % name, "Tex/Lo/DrinkingFountain.00.bntx.zs"
+    was = read(romfs, rel)[name]
+    art = tmp / "tx"
+    png = art / rel / (name + ".png")
+    png.parent.mkdir(parents=True)
+
+    def picture(w, h):
+        im = Image.new("RGBA", (w, h), (40, 90, 200, 255))
+        im.paste((220, 200, 30, 255), (0, 0, w // 2, h // 2))
+        im.save(png)
+        return im
+    picture(was.width // 2, was.height // 2)
+    try:
+        run("tex", "build", art, "--mod", tmp / "tx0")
+        check(False, "another size for one of the game's textures needs --resize")
+    except SystemExit as e:
+        check("--resize" in str(e) and not (tmp / "tx0" / "romfs").exists(), "another size for one of the game's textures needs --resize")
+    run("tex", "build", art, "--mod", tmp / "tx1", "--resize", "--id", "TestTexOne")
+    t = read(tmp / "tx1" / "romfs", rel)[name]
+    px = t.image().getpixel((3, 3))
+    check((t.width, t.height, t.gfx) == (was.width // 2, was.height // 2, was.gfx) and abs(px[0] - 220) < 8 and abs(px[2] - 30) < 8, "tex build --resize: the game's texture gets the size of the PNG")
+    s, g = read(tmp / "tx1" / "romfs", lo)[name], read(romfs, lo)[name]
+    px = s.image().getpixel((s.width - 2, s.height - 2))
+    check((s.width, s.height) == (g.width, g.height) and abs(px[2] - 200) < 10, "the small version of one of the game's own textures is painted, too")
+    im = picture(was.width, was.height)
+    run("tex", "build", art, "--mod", tmp / "tx2", "--format", "RGBA8", "--id", "TestTexTwo")
+    t = read(tmp / "tx2" / "romfs", rel)[name]
+    check(bntx.gfx_name(t.gfx) == "RGBA8_SRGB" and t.image().tobytes() == im.tobytes(), "tex build --format RGBA8: every dot reads back as it was painted")
+    one = next(((c, n, x) for c in sorted((Path(romfs) / "Layout").glob("*.blarc.zs"))[:60] for n, b in ltdkit.open_textures(romfs, "Layout/" + c.name)[0] for x in b.textures
+                if x.supported() and x.gfx >> 8 == 0x1D and x.channels[0] == bntx.ONE and x.width >= 32), None)
+    check(one is not None, "a one-colour picture in the menus to try")
+    c, inner, x = one
+    x.reformat("ASTC_4x4")
+    flag = Image.new("RGBA", (x.width, x.height), (200, 40, 40, 255))
+    x.replace(flag)
+    px = x.image().getpixel((5, 5))
+    check(abs(px[0] - 200) < 6 and abs(px[1] - 40) < 6 and x.channels == (2, 3, 4, 5), "a one-colour picture (BC4) can hold all colours in another format")
+    b = bntx.Bntx.parse(zs.read(Path(romfs) / rel))
+    b.textures[0].resize(16, 8)
+    b.textures[0].replace(Image.new("RGBA", (16, 8), (9, 200, 9, 255)))
+    t = bntx.Bntx.parse(b.build()).textures[0]
+    check((t.width, t.height, t.mips) == (16, 8, 5) and t.image().getpixel((8, 4))[1] > 190 and t._layout() is not None, "a tiny size keeps only the mips that fit")
+    try:
+        b.textures[0].resize(100, 8)
+        check(False, "a size that is not a power of two is refused")
+    except ValueError:
+        check(True, "a size that is not a power of two is refused")
+    base, own = zs.read(Path(romfs) / rel), zs.read(tmp / "tx1" / "romfs" / rel)
+    t = bntx.Bntx.parse(ltdkit.merge_textures(base, [own, base], ["One", "Two"], rel)).textures[0]
+    check(t.width == was.width // 2 and t.blob == bntx.Bntx.parse(own).textures[0].blob, "merging keeps a texture's new size")
+
+
+def sounds(romfs, tmp):
+    """The six archives of short sounds, replaced sounds, the beginnings of streams, two mods in one archive, packing."""
+    import array
+    import math
+    import wave
+    root = Path(romfs) / "Sound" / "Resource"
+    same = heads = total = 0
+    where = {}
+    for rel in ltdkit.sound_archives(romfs):
+        data = zs.read(Path(romfs) / rel)
+        b = bars.Bars.parse(data)
+        same += b.build() == data
+        for s in b.sounds:
+            where[s.name] = rel
+            old = b.wave(s.name)
+            if bars.is_head(old):
+                total += 1
+                new = bars.head_of((root / "Stream" / (s.name + ".bwav")).read_bytes(), old)
+                heads += old[:len(new)] == new and not old[len(new):].strip(b"\0")
+    check(same == 6 and len(where) == 2003, "short sounds: the six .bars archives build again byte for byte")
+    check(heads == total == 946, "the beginning of a stream that an archive holds is made from the stream byte for byte")
+
+    def tone(path, seconds, hz, rate=44100, channels=1):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(channels); w.setsampwidth(2); w.setframerate(rate)
+            w.writeframes(array.array("h", (int(9000 * math.sin(2 * math.pi * hz * i / rate)) for i in range(int(seconds * rate)) for _ in range(channels))).tobytes())
+    run = lambda *a: ltdkit.main(["--romfs", romfs, *map(str, a)])
+    system = "Sound/Resource/System_Static.Product.100.bars.zs"
+    one, two = tmp / "s1", tmp / "s2"
+    run("sound", "export", "SE_UI_Undo", "--out", one / "wav")
+    undo = one / "wav" / system / "SE_UI_Undo.bwav.wav"
+    check(undo.is_file() and run("sound", "build", one / "wav", "--mod", tmp / "none") == 1 and not (tmp / "none").exists(), "sound export writes a short sound; unchanged, it makes no mod")
+    tone(undo, 1.5, 660)
+    run("sound", "build", one / "wav", "--mod", one / "mod", "--id", "TestSoundsOne")
+    game, mine = (bars.Bars.parse(zs.read(Path(r) / system)) for r in (romfs, one / "mod" / "romfs"))
+    b = bwav.Bwav.parse(mine.wave("SE_UI_Undo"))
+    check(b.samples == 72000 and b.rate == 48000 and not b.channels[0].loops and all(mine.wave(s.name).rstrip(b"\0") == game.wave(s.name).rstrip(b"\0") for s in game.sounds if s.name != "SE_UI_Undo"),
+          "a short sound gets another length and does not start to loop; the others stay")
+    meta = mine.get("SE_UI_Undo").meta
+    at = int.from_bytes(meta[0x10:0x14], "little")
+    n = int.from_bytes(meta[at + 0x14:at + 0x16], "little")
+    peak, last = struct.unpack_from("<f", meta, at + 4)[0], struct.unpack_from("<If", meta, at + 0x1C + 8 * (n - 1))
+    check(abs(peak - 9000 / 32768) < 0.001 and last == (72000, 0.0) and len(meta) == len(game.get("SE_UI_Undo").meta), "its loudness data tell the new length and peak")
+    table = restbl.Restbl.parse(zs.read(one / "mod" / "romfs" / ltdkit.RESTBL_PATH))
+    old = restbl.Restbl.parse(zs.read(os.path.join(romfs, ltdkit.RESTBL_PATH)))
+    check(table.get(system) > old.get(system), "the grown sound archive gets a larger size-table entry")
+
+    stream = "BGM_Demo_Propose_Intro_01"                       # does not loop
+    tone(two / "wav" / system / "SE_UI_Redo.bwav.wav", 0.3, 880)
+    tone(two / "wav" / "Sound/Resource/Stream" / (stream + ".bwav.wav"), 2, 330, 48000, 2)
+    run("sound", "build", two / "wav", "--mod", two / "mod", "--id", "TestSoundsTwo")
+    full = (two / "mod" / "romfs" / "Sound/Resource/Stream" / (stream + ".bwav")).read_bytes()
+    head = bars.Bars.parse(zs.read(two / "mod" / "romfs" / where[stream])).wave(stream)
+    f, h = bwav.Bwav.parse(full), bwav.Bwav.parse(head)
+    check(bars.is_head(head) and h.samples == f.samples and not f.channels[0].loops and head[0xC0:0x2C0] == full[0xC0:0x2C0], "a replaced stream brings its own beginning, and one that does not loop still does not")
+    stage = tmp / "sstage"
+    for name, src in (("A", one), ("B", two)):
+        shutil.copytree(src / "mod" / "romfs", stage / name / "romfs")
+    run("merge-stage", stage)
+    both = bars.Bars.parse(zs.read(stage / "A" / "romfs" / system))
+    check(bwav.Bwav.parse(both.wave("SE_UI_Undo")).samples == 72000 and bwav.Bwav.parse(both.wave("SE_UI_Redo")).samples == 14400 and not (stage / "B" / "romfs" / system).exists(),
+          "two mods that replace different short sounds are combined")
+    try:
+        other = bars.Bars.parse(zs.read(Path(romfs) / system))
+        other.replace("SE_UI_Undo", two_waves := both.wave("SE_UI_Redo"))
+        ltdkit.merge_file(romfs, system, [zs.store(mine.build()), zs.store(other.build())], ["One", "Two"])
+        check(False, "two mods with the same short sound clash")
+    except ltdkit.MergeClash as e:
+        check("SE_UI_Undo" in str(e) and two_waves, "two mods with the same short sound clash")
+    pkg = tmp / "spkg"
+    shutil.copytree(one / "wav", pkg / "sound")
+    run("sound", "export", "SE_UI_Redo", "--out", pkg / "sound")
+    (pkg / "mod.json").write_text(json.dumps({"id": "TestSoundPack", "name": "Test", "version": "1.0", "gameVersion": "1.0.0", "kind": "romfs"}))
+    run("pack", pkg, "--out", tmp / "s.ltdlmod")
+    names = zipfile.ZipFile(tmp / "s.ltdlmod").namelist()
+    check(any("SE_UI_Undo" in n for n in names) and not any("SE_UI_Redo" in n for n in names), "a pack leaves out a sound that was exported and not changed (it is the game's)")
+
+
 def layouts(romfs, tmp):
     """layout clone: one more button in the Mii editor's list, twice in the same mod."""
     rel = ltdkit.layout_file(romfs, "MiiEditor_Global")
@@ -720,6 +971,157 @@ def models(romfs, tmp):
     check(all(sorted(mine[k], key=str) == sorted(theirs[k], key=str) for k in ("clothes", "parts")), "with the same clothes and parts in its mod.json")
 
 
+def rigs(romfs, tmp):
+    """Bones and animations: a model and its .glb, and a Mii's walk with another arm."""
+    run = lambda *a: ltdkit.main(["--romfs", romfs, *map(str, a)])
+    raw = lambda name, root=romfs: zs.read(Path(root) / "Model" / (name + ".bfres.zs"))
+    for n in ("Supermarket", "PhotoStudio", "BodySkeleton"):
+        if not (Path(romfs) / "Model" / (n + ".bfres.zs")).is_file():
+            continue
+        data = raw(n)
+        r = rig.Rig(data)
+        check(r.build() == data and bfres.Bfres.parse(data).build() == data, "%s: read and built without a change is the same file" % n)
+    data = raw("Supermarket")
+    r, model = rig.Rig(data), rig.Rig(data).models()[0]
+    old = r.bones(model)
+    r.add_bones(model, [("TestArm", 0, (1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0)), ("TestHand", len(old), (1.0, 1.0, 1.0, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0))])
+    turn = [(0, 0.0, 0.1), (30, 3.0, 0.1), (60, 6.0, 0.1)]
+    r.set_animation("TestTurn", 60, True, {"TestArm": ((None,) * 3 + (0.0,) * 3 + (None,) * 3, {4: turn}, 0)})
+    again = rig.Rig(r.build())
+    check(again.bones(model)[:len(old)] == old and [b[:2] for b in again.bones(model)[len(old):]] == [("TestArm", 0), ("TestHand", len(old))], "new bones are behind the old ones")
+    numbers, curves, _ = again.tracks("TestTurn")["TestArm"]
+    check(again.animations()["TestTurn"][1:] == (60, True) and abs(rig.value(curves[4], 30) - 3) < 1e-3 and abs(rig.value(curves[4], 15) - 1.5) < 0.05, "a new animation moves a new bone")
+    check([len(s.near()[0]) for s in bfres.Bfres.parse(r.build()).shapes()] == [len(s.near()[0]) for s in bfres.Bfres.parse(data).shapes()], "the shapes are still all there")
+    out, mod = tmp / "rg", tmp / "rgmod"
+    run("model", "export", "Supermarket", "--rig", "--out", out)
+    glb = next(out.rglob("*.glb"))
+    check(run("model", "build", out, "--mod", mod) == 1 and not (mod / "romfs").exists(), "a model exported with its bones and built without a change: nothing is written")
+    glb.unlink()
+    # a Mii's walk
+    film = "Model/AnimationProduct.bfres.zs"
+    for n in ("Walk", "WaitHandOnWaistH0W0"):
+        run("model", "export", "AnimationProduct", "--rig", "--animation", n, "--out", out)
+    check(sorted(p.stem for p in out.rglob("*.glb")) == ["WaitHandOnWaistH0W0", "Walk"] and run("model", "build", out, "--mod", mod) == 1 and not (mod / "romfs").exists(), "animations of the Miis: the same")
+    walk = next(out.rglob("Walk.glb"))
+    before = walk.read_bytes()
+
+    def edited(blob, change):                                  # a .glb with another content
+        size = struct.unpack_from("<I", blob, 12)[0]
+        doc, body = json.loads(blob[20:20 + size]), bytearray(blob[28 + size:])
+        change(doc, body)
+        text = json.dumps(doc).encode()
+        text += b" " * (-len(text) % 4)
+        return struct.pack("<3I", 0x46546C67, 2, 28 + len(text) + len(body)) + struct.pack("<2I", len(text), 0x4E4F534A) + text + struct.pack("<2I", len(body), 0x004E4942) + body
+
+    def lift(doc, body):                                       # the left arm keeps still, turned to another side
+        node = next(k for k, x in enumerate(doc["nodes"]) if x["name"] == "Arm_1_L")
+        moves = doc["animations"][0]
+        for c in moves["channels"]:
+            if c["target"] == {"node": node, "path": "rotation"}:
+                a = doc["accessors"][moves["samplers"][c["sampler"]]["output"]]
+                at = doc["bufferViews"][a["bufferView"]].get("byteOffset", 0) + a.get("byteOffset", 0)
+                for k in range(a["count"]):
+                    struct.pack_into("<4f", body, at + 16 * k, 0.0, 0.6, 0.0, 0.8)
+    walk.write_bytes(edited(before, lift))
+    run("model", "build", out, "--mod", mod)
+    a, b = rig.Rig(raw("AnimationProduct")), rig.Rig(raw("AnimationProduct", mod / "romfs"))
+    x, y = a.tracks("Walk"), b.tracks("Walk")
+    rest = (1.0,) * 3 + (0.0,) * 6
+    far = lambda p, q: max(abs(v - w) for f in range(33) for m, o in zip(rig.matrix(rig.pose(p, rest, f)), rig.matrix(rig.pose(q, rest, f))) for v, w in zip(m, o))
+    check(list(x) == list(y) and [k for k in x if far(x[k], y[k]) > 1e-4] == ["Arm_1_L"] and not y["Arm_1_L"][1], "only the arm that was changed in the .glb is different")
+    check(any(v[2] for v in y.values()) and all(x[k][2] == y[k][2] for k in x), "every bone keeps its own size flag (without it, tall and wide Miis lose their heads)")
+    check(a.animations().keys() == b.animations().keys() and all(a.tracks(n) == b.tracks(n) for n in ("WalkAngry", "WaitHandOnWaistH0W0", "GreetHand") if n in a.animations()), "the other animations stay as they are")
+    check(len(b.data) > len(a.data) and run("model", "build", out, "--mod", mod) == 1, "building again changes nothing")
+    walk.rename(walk.with_name("WalkMine.glb"))
+    run("model", "build", out, "--mod", mod)
+    c = rig.Rig(raw("AnimationProduct", mod / "romfs"))
+    check(set(c.animations()) - set(a.animations()) == {"WalkMine"} and c.animations()["WalkMine"][1] == a.animations()["Walk"][1], "a file with a new name adds an animation")
+
+    def more(doc, body):
+        doc["nodes"].append({"name": "Tail"})
+        next(n for n in doc["nodes"] if n["name"] == "Arm_1_L").setdefault("children", []).append(len(doc["nodes"]) - 1)
+        for s in doc["skins"]:
+            s["joints"].append(len(doc["nodes"]) - 1)
+            s.pop("inverseBindMatrices", None)
+    walk.write_bytes(edited(before, more))
+    try:
+        run("model", "build", out, "--mod", mod)
+        check(False, "a new bone for a Mii is refused")
+    except SystemExit as e:
+        check("Tail" in str(e.code), "a new bone for a Mii is refused")
+
+
+def buildings(romfs, tmp):
+    """The example own-buildings: packed from its sources, compiled as on a player's PC."""
+    run = lambda *a: ltdkit.main(["--romfs", romfs, *map(str, a)])
+    src, name = tmp / "own", "OwnBuildings"
+    shutil.copytree(HERE / "examples" / "own-buildings", src, ignore=shutil.ignore_patterns("*.dll", "*.so", "romfs"))
+    run("pack", src, "--out", tmp / "own.ltdlmod")
+    with zipfile.ZipFile(tmp / "own.ltdlmod") as z:
+        inside = z.namelist()
+        glb = next(z.read(n) for n in inside if n.endswith(".glb"))
+        says, recipe = json.loads(z.read("mod.json"))["description"], json.loads(z.read("recipe.json"))
+        later = dict(recipe, sdk="99.0.0", steps=[{"do": "dance build", "dir": "dance"}])
+        rest = {n: z.read(n) for n in inside if n != "recipe.json"}
+    needs = ltdkit.NEEDS % ltdkit.VERSION
+    check(says.endswith(needs) and recipe["sdk"] == ltdkit.VERSION, "the package says which LTDSDK it needs")
+    for step in ("dance build", "place clone"):                # a step, and an option, that this LTDSDK does not know
+        later["steps"] = [{"do": step, "source": "FacilitySupermarket", "as": "FacilityX", "dance": "yes"}]
+        with zipfile.ZipFile(tmp / "later.ltdlmod", "w") as z:
+            for n, raw in {**rest, "recipe.json": json.dumps(later).encode()}.items():
+                z.writestr(n, raw)
+        try:
+            run("compile", tmp / "later.ltdlmod", "--into", tmp / "later")
+            check(False, "a mod of a later LTDSDK is refused")
+        except SystemExit as e:
+            check("made with LTDSDK 99.0.0" in str(e.code).splitlines()[-1], "a mod of a later LTDSDK: the last line says what to do (%s)" % step)
+    check(not any(n.endswith((".zs", ".dll", ".so", ".bgyml")) for n in inside) and "settings.txt" in " ".join(inside), "the example's package holds sources only: " + ", ".join(sorted(Path(n).name for n in inside)))
+    check(sorted(p.name for p in gltf.Scene(glb).parts) == sorted(p.name for p in gltf.Scene(next(src.rglob("*.glb")).read_bytes()).parts), "and only the example's own objects of the model")
+    run("compile", tmp / "own.ltdlmod", "--into", tmp / "kit")
+    mod = tmp / "kit" / name
+    root = mod / "romfs"
+    check(json.loads((mod / "mod.json").read_text(encoding="utf-8"))["description"] == says[:-len(needs)].strip(), "which is not in the list of mods any more")
+    pack = lambda key: sarc.Sarc.parse(zs.read(root / ("Pack/Actor/%s.pack.zs" % key)))
+    rows = {r["Key"]: r for r in byml.Document.parse(zs.read(root / "RSDB/Actor.Product.100.rstbl.byml.zs")).root}
+    info = next(m for m in byml.Document.parse(zs.read(root / "RSDB/ModelInfo.Product.100.rstbl.byml.zs")).root if m["__RowId"] == rows["FacilityCornerCafe"]["ComponentsKey"]["ModelInfoRef"])
+    look = info["Fmdb"].split("/")[-3]
+    new, old = rig.Rig(zs.read(root / "Model" / (look + ".bfres.zs"))), rig.Rig(zs.read(Path(romfs) / "Model/Supermarket.bfres.zs"))
+    a, b = ([x[0] for x in r.bones(r.models()[0])] for r in (old, new))
+    shapes = lambda r: [s.name for s in bfres.Bfres.parse(r.build()).shapes()]
+    check(look != "Supermarket" and b[:len(a)] == a and sorted(b[len(a):]) == ["Cup", "Spoon"] and sorted(set(shapes(new)) - set(shapes(old))) == ["Coffee", "Coffee__Cup"] and set(shapes(old)) < set(shapes(new)) and "Auto" in new.animations(), "the cafe has a model of its own with new bones, shapes and an animation")
+    cafe = pack("FacilityCornerCafe")
+    lamps = [byml.Document.parse(cafe.get(n)).root for n in cafe.names() if n.startswith("Component/SwitchOnOffSetting/")]
+    play = byml.Document.parse(cafe.get(ltdkit.ANIMATION_SETTING % "FacilityCornerCafe")).root
+    check(all(x["ASSlot"] == 1 for x in lamps) and play["AnimInfo"]["Auto"]["Array"][0]["SkeletalAnim"] == "Auto", "it plays the animation, and its lamps leave it alone")
+    text = {lang: ltdkit.load_archive(root, lang) for lang in ltdkit.LANGS}
+    names = {lang: msbt.Msbt.parse(s.get("ReplaceMsg/MapObjectFacility_Name.msbt")) for lang, s in text.items()}
+    check(all({"OwnBuildings_CornerCafe", "OwnBuildings_JudgmentBay"} <= set(m.labels.values()) for m in names.values()), "both have a name in all %d languages" % len(names))
+    signs = {x.name[len(look):]: (x.width, x.height, bntx.gfx_name(x.gfx)) for p in (root / "Tex").glob(look + "*Sign*.bntx.zs") for x in bntx.Bntx.parse(zs.read(p)).textures}
+    check(signs["_FloorSignDeco_Alb"] == (2048, 2048, "ASTC_4x4_SRGB") and signs["_FloorSignDeco_Nrm"][2] == "BC5_SNORM", "the sign has the size and the format of the recipe, its relief keeps the game's")
+    listed = {u["key"] for u in json.loads((mod / "mod.json").read_text(encoding="utf-8")).get("unlocks", [])}
+    check({"FacilityCornerCafe", "FacilityJudgmentBay"} <= set(rows) and listed == {"FacilityCornerCafe", "FacilityJudgmentBay"}, "and the launcher knows what to unlock")
+    check((mod / ltdkit.PLUGIN).is_file() and (mod / "settings.txt").is_file(), "the code is built, with its settings next to it")
+
+
+def examples(romfs, tmp):
+    """Every example packs with everything it needs, and builds from its package."""
+    run = lambda *a: ltdkit.main(["--romfs", romfs, *map(str, a)])
+    for src in sorted(p.parent for p in (HERE / "examples").glob("*/mod.json")):
+        if src.name == "own-buildings":                        # (has a part of its own)
+            continue
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            run("pack", src, "--out", tmp / (src.name + ".ltdlmod"))
+        with zipfile.ZipFile(tmp / (src.name + ".ltdlmod")) as z:
+            inside = set(z.namelist())
+        check({p.relative_to(src).as_posix() for p in (src / "code/src").rglob("*") if p.is_file()} <= inside and "NOT in the package" not in said.getvalue(), "%s: all of its code is in the package" % src.name)
+        with contextlib.redirect_stdout(said):
+            run("compile", tmp / (src.name + ".ltdlmod"), "--into", tmp / "ex")
+        built = next(p.parent for p in (tmp / "ex").glob("*/mod.json") if json.loads(p.read_text(encoding="utf-8"))["compiledFrom"]["file"] == src.name + ".ltdlmod")
+        check((built / ltdkit.PLUGIN).is_file(), "%s: builds from its package" % src.name)
+        check(("Needs LTDSDK" in json.loads(zipfile.ZipFile(tmp / (src.name + ".ltdlmod")).read("mod.json"))["description"]) == (src.name in ("free-mii-parts", "code-probe")), "%s: says what it needs" % src.name)
+
+
 def refused(fn, *a):
     try:
         fn(*a)
@@ -757,11 +1159,51 @@ def mii_files():
         check(bad == 10, "damaged Mii files are refused")
 
 
+def mii_look():
+    """A Mii's look and what goes beyond the editor's limits (miilook.py). The numbers in front of the lines were made by the example mod in the game."""
+    for number, words in ((0x0C8540EA, "eyes.left.colour=#00FF66"), (0x35946777, "eyes.left.colour=#00FF66 eyes.left.height=-5"),
+                          (0x11A55B32, "eyebrows.size=5 eyebrows.rotation=22 eyebrows.spacing=11 ears.spacing=-4 ears.height=-16"),
+                          (0xCEF72EBE, "eyes.left.colour=#00FF66 eyes.left.size=2 eyes.left.stretch=2 eyes.rotation=8 eyes.left.rotation=2 eyes.left.spacing=2 eyes.left.height=-4")):
+        extras = miilook.read_words(words)
+        check(miilook.number_of(extras) == number and miilook.words_of(extras) == words, "an extras line gets the same number as in the game: %08x" % number)
+    look = bytearray(miifile.new_id() + "no name".encode("utf-16-le").ljust(22, b"\0") + bytes(114))
+    for f in miilook.FIELDS.values():
+        look[f["offset"]] = f["min"]
+    look = bytes(look)
+    new, more = miilook.change(look, {}, {"eye_height": "-5", "left_eye_colour": "#FF0000", "eyebrow_size": "8", "hair_colour": "#F00C0A", "mouth_spacing": "3", "right_eye_size": "4"})
+    check(miilook.get(new)["eye_height"] == 0 and miilook.get(new)["eyebrow_size"] == 8 and miilook.get(new)["hair_colour"] == 20, "the look keeps the nearest numbers the game knows")
+    check(miilook.words_of(more) == "hair.colour=#F00C0A eyes.left.colour=#FF0000 eyes.right.size=4 eyes.height=-5 mouth.spacing=3", "and the extras hold the rest")
+    check(miilook.show_extras(more) == {"hair_colour": "#F00C0A", "left_eye_colour": "#FF0000", "right_eye_size": "+4", "eye_height": "-5", "mouth_spacing": "+3"}, "with the names of mii set")
+    again, less = miilook.change(new, more, {"eye_height": "7", "left_eye_colour": "off", "right_eye_size": "0", "hair_colour": "4", "mouth_spacing": "0"})
+    check(miilook.get(again)["eye_height"] == 7 and miilook.get(again)["hair_colour"] == 4 and less == {}, "normal numbers take the extras away again")
+    bad = sum(refused(miilook.change, look, {}, {k: v}) for k, v in (("eye_height", "-61"), ("eye_colour", "#12345"), ("eye_colour", "100"), ("left_nose_size", "2"), ("eyes_up", "1"), ("eye_size", "big"),
+                                                                     ("beard_size", "2"), ("mole_colour", "#112233"), ("eye_height", "off")))
+    check(bad == 9, "wrong names, colours and numbers are refused")
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / miilook.EXTRAS_FILE
+        number = miilook.add_line(f, more)
+        check(miilook.add_line(f, more) == number and len(f.read_text().splitlines()) == 1 and miilook.read_lines(f) == {number: more}, "the same extras are written once")
+        f.write_text("%08x eyes.height=9\n" % number)
+        check(miilook.add_line(f, more) == number + 1 and len(miilook.read_lines(f)) == 2, "a number that is taken by other extras is not used")
+    named = miilook.with_ticket(new, number)
+    check(miilook.ticket(named) == number and named[16:38].decode("utf-16-le") == "FM%08x\0" % number and miilook.with_ticket(named, 0) == new, "the look's inner name holds the number, and gets its old words back")
+    check(miilook.ticket(new) == 0 and miilook.with_ticket(new, 0) == new, "a look without extras stays as it is")
+    check(miilook.read_words("eyes.left.colour=#FF0000 nose.left.size=3 eyes.size=99 rm.x=1 hair.size=2 eyes.colour=red mole.spacing=-4") == {("eyes", "colour", "left"): 0xFF0000, ("mole", "spacing", ""): -4},
+          "what is no extra is left out of somebody else's file")
+    check(len(miilook.COMMON) == 100 and miilook.nearest(0xFFFFFF) == 99 and miilook.nearest(0x010101) == 8, "the game's 100 colours")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--romfs")
     ap.add_argument("--synthetic-only", action="store_true")
+    ap.add_argument("--part", help="only one part of the tests with the game's files: clothes, mii_parts, textures, sounds, layouts, models, trees, rigs, buildings, examples")
     a = ap.parse_args()
+    if a.part:
+        with tempfile.TemporaryDirectory() as tmp:
+            globals()[a.part](str(ltdkit.find_romfs(a.romfs)), Path(tmp))
+        print("%d checks passed (only %s)" % (PASSED, a.part))
+        return
     synthetic()
     ltdlmod_patches()
     merge_checks()
@@ -771,6 +1213,7 @@ def main():
     synthetic_layout()
     synthetic_models()
     mii_files()
+    mii_look()
     if not a.synthetic_only:
         try:
             romfs = str(ltdkit.find_romfs(a.romfs))

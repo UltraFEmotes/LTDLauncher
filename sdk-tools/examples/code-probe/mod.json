@@ -1,0 +1,9 @@
+{
+  "id": "CodeProbe",
+  "name": "Code Probe",
+  "version": "1.0.0",
+  "gameVersion": "1.0.0",
+  "description": "For people who write code mods: look into the running game. Not for normal play.",
+  "kind": "native",
+  "entryPoint": "plugin.dll"
+}

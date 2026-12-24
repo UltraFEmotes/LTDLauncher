@@ -1,0 +1,10 @@
+{"steps": [
+  {"do": "place clone", "source": "FacilitySupermarket", "as": "FacilityCornerCafe", "shop": "CornerCafe", "price": 500, "label": "OwnBuildings_CornerCafe"},
+  {"do": "place look", "key": "FacilityCornerCafe"},
+  {"do": "tex build", "dir": "tex", "resize": true, "format": "ASTC_4x4"},
+  {"do": "model build", "dir": "model"},
+  {"do": "place play", "key": "FacilityCornerCafe"},
+  {"do": "place clone", "source": "FacilityPhotoStudio", "as": "FacilityJudgmentBay", "code": "JudgmentBay", "price": 500, "label": "OwnBuildings_JudgmentBay"},
+  {"do": "text build", "dir": "text", "lang": "all"},
+  {"do": "code build"}
+]}

@@ -1,0 +1,9 @@
+{
+  "id": "OwnBuildings",
+  "name": "Own Buildings",
+  "version": "1.0.0",
+  "gameVersion": "1.0.0",
+  "description": "A cafe with its own stock, and Judgment Bay: Miis bring their quarrels and you decide.",
+  "kind": "native",
+  "entryPoint": "plugin.dll"
+}

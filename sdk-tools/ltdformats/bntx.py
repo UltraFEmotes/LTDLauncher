@@ -12,7 +12,8 @@ tried first: the game's UI did not show it.) build() rebuilds the data block and
 
 add() puts one more texture in a container, as a copy of one that is there, under a new name. Everything that was in the file
 keeps its place; build() writes the new infos behind the old ones, with a longer pointer array and a new name dictionary (_DIC,
-the tree the game finds a texture's name with) and their relocation entries.
+the tree the game finds a texture's name with) and their relocation entries. rename() gives a texture another name of any length the
+same way: the new name and a new dictionary go behind what is there.
 """
 import copy
 import struct
@@ -29,6 +30,7 @@ _PLAIN = {0x02: {UNORM: 0x01, SNORM: 0x02, UINT: 0x03, SINT: 0x04},
           0x20: {UNORM: 0x4D, SRGB: 0x4E}}
 GFX_NAMES = {0x02: "R8", 0x09: "RG8", 0x0B: "RGBA8", 0x0C: "BGRA8", 0x1A: "BC1", 0x1B: "BC2", 0x1C: "BC3", 0x1D: "BC4", 0x1E: "BC5",
              0x1F: "BC6H", 0x20: "BC7"}
+WRITABLE = (0x02, 0x09, 0x0B, 0x0C, 0x1A, 0x1C, 0x1D, 0x1E)            # texenc has an encoder for these, and for every ASTC
 _ASTC = ["4x4", "5x4", "5x5", "6x5", "6x6", "8x5", "8x6", "8x8", "10x5", "10x6", "10x8", "10x10", "12x10", "12x12"]
 KIND_NAMES = {UNORM: "UNORM", SNORM: "SNORM", UINT: "UINT", SINT: "SINT", FLOAT: "FLOAT", SRGB: "SRGB", UFLOAT: "UFLOAT"}
 
@@ -51,6 +53,10 @@ def gfx_name(gfx):
 ZERO, ONE, SRC_R, SRC_G, SRC_B, SRC_A = 0, 1, 2, 3, 4, 5
 
 
+class CannotHold(ValueError):
+    """A format for colours was asked for a texture of another kind (a relief), or the other way round."""
+
+
 class Texture:
     def __init__(self, bntx, info_off):
         d = bntx.data
@@ -65,6 +71,7 @@ class Texture:
         self.blob = d[self.mip_offsets[0]:self.mip_offsets[0] + self.size]
         self.info = d[info_off:info_off + 0x2A0]
         self.replaced = False
+        self.room = self.mips                                   # the file has a place for this many mip offsets
 
     @property
     def nvn(self):
@@ -112,6 +119,53 @@ class Texture:
         raw, w, h = self.raw_rgba(0)
         return Image.frombytes("RGBA", (w, h), apply_mapping(raw, self.channels))
 
+    def _again(self):
+        """An empty texture of this size and format, with the mips that fit."""
+        self.mips = min(self.mips, max(self.width, self.height).bit_length())
+        L = ltdtex.layout(self.nvn, self.width, self.height, self.mips, self.layout & 7)
+        self.size, self.blob = L.data_size, bytes(L.data_size)
+        self._new_rel = [L.lvl_offset[i] for i in range(self.mips)]
+        self.mip_offsets = [self.mip_offsets[0] + o for o in self._new_rel]
+        self.replaced = True
+
+    def resize(self, width, height):
+        """The texture gets another size (black until replace() fills it): as many mips as before, or fewer when it is too small for them."""
+        if not self.supported():
+            raise ValueError("%s cannot be resized: %s" % (self.name, self.why_not()))
+        if any(n < 4 or n > 4096 or n & (n - 1) for n in (width, height)):
+            raise ValueError("%s: a new size is 4, 8, 16, ... 4096 wide and high" % self.name)
+        self.width, self.height = width, height
+        self._again()
+
+    def reformat(self, name):
+        """The texture gets another format, by the name before the _ of gfx_name() (black until replace() fills it). Whether it holds
+        colours (SRGB) or plain numbers (UNORM) stays. A format with all channels gives a one-colour picture all of them."""
+        if not self.supported():
+            raise ValueError("%s cannot get another format: %s" % (self.name, self.why_not()))
+        kinds = {v: t for t, v in GFX_NAMES.items() if t in WRITABLE}
+        kinds.update({"ASTC_" + v: 0x2D + i for i, v in enumerate(_ASTC)})
+        if name.upper().replace("X", "x") not in kinds:
+            raise ValueError("unknown format %r; one of %s" % (name, ", ".join(kinds)))
+        kind = kinds[name.upper().replace("X", "x")]
+        gfx = kind << 8 | (self.gfx & 0xFF)
+        if nvn_of(gfx) is None:
+            raise CannotHold("%s: %s cannot hold what %s holds" % (self.name, name, gfx_name(self.gfx)))
+        self.gfx = gfx
+        few = {0x02: 1, 0x1D: 1, 0x09: 2, 0x1E: 2}.get(kind)          # one or two channels
+        plain = (SRC_R, SRC_G, SRC_B, SRC_A)
+        want = plain if few is None else tuple(plain[i] if i < few else ONE if i == 3 else ZERO for i in range(4))
+        if few is None or any(c > SRC_R + few - 1 for c in self.channels):
+            self.mapping = sum(c << 8 * i for i, c in enumerate(want))
+        self._again()
+
+    def take(self, other):
+        """Everything of another texture but its name and its place in the file."""
+        if other.mips > self.room:
+            raise ValueError("%s has more mips than there is room for" % other.name)
+        self.gfx, self.width, self.height, self.layout, self.mapping, self.mips, self.size = other.gfx, other.width, other.height, other.layout, other.mapping, other.mips, other.size
+        self._new_rel = [o - other.mip_offsets[0] for o in other.mip_offsets]
+        self.mip_offsets = [self.mip_offsets[0] + o for o in self._new_rel]
+        self.blob, self.replaced = other.blob, True
     def replace(self, img):
         """Store img (PIL image, the texture's size) in the texture's own format, with a generated mip chain."""
         from PIL import Image
@@ -237,6 +291,36 @@ class Bntx:
         self.added.append(t)
         return t
 
+    def rename(self, name, new):
+        """The texture called name is called new from now on."""
+        if self.added:
+            self._grown()
+        t = self.get(name)
+        if any(x.name == new for x in self.textures):
+            raise ValueError("there is a texture %s in this file already" % new)
+        head = bytearray(self.data[:self.brtd_off])
+        head += b"\0" * (-len(head) % 16)
+        names = {x.name: struct.unpack_from("<Q", head, x.info_off + 0x60)[0] for x in self.textures}
+        t.name, names[new] = new, len(head)
+        struct.pack_into("<Q", head, t.info_off + 0x60, len(head))
+        raw = new.encode("utf-8")
+        head += struct.pack("<H", len(raw)) + raw + b"\0"
+        head += b"\0" * (-len(head) % 8)
+        entry = self._dictionary(head, names)
+        self._put(head, len(head), [entry], [], max(x.info_off for x in self.textures))
+
+    def _dictionary(self, head, names):
+        """A new _DIC block at the end of head, for the textures as they are now; returns its relocation entry."""
+        dic = len(head)
+        old_dic = struct.unpack_from("<Q", self.data, 0x38)[0]
+        empty = struct.unpack_from("<Q", self.data, old_dic + 16)[0]     # the root's name: the empty string
+        order = [t.name for t in self.textures]
+        head += b"_DIC" + struct.pack("<I", len(order))
+        for i, (bit, left, right) in enumerate(name_tree(order)):
+            head += struct.pack("<iHHQ", bit, left, right, names[order[i - 1]] if i else empty)
+        struct.pack_into("<Q", head, 0x38, dic)
+        return dic + 16, len(order) + 1, 1, 1
+
     def _grown(self):
         """The file with the infos of the added textures (they still point at the pictures they copy)."""
         d, new = self.data, self.added
@@ -272,22 +356,21 @@ class Bntx:
         head += struct.pack("<%dQ" % len(every), *every)
         for i in range(0, len(every), 255):
             in_head.append((array + 8 * i, 1, min(255, len(every) - i), 0))
-        dic = len(head)
-        old_dic = struct.unpack_from("<Q", d, 0x38)[0]
-        empty = struct.unpack_from("<Q", d, old_dic + 16)[0]     # the root's name: the empty string
-        order = [t.name for t in self.textures]
-        head += b"_DIC" + struct.pack("<I", len(order))
-        for i, (bit, left, right) in enumerate(name_tree(order)):
-            head += struct.pack("<iHHQ", bit, left, right, names[order[i - 1]] if i else empty)
-        in_head.append((dic + 16, len(order) + 1, 1, 1))
-        end = len(head)
-        head += b"\0" * (-(len(head) + 0x10) % self.file_align)
-        struct.pack_into("<IQQ", head, 0x24, len(every), array, len(head))
-        struct.pack_into("<Q", head, 0x38, dic)
-        last = infos[-1]
-        struct.pack_into("<I", head, last + 4, len(head) - last)                        # the way to the next block: the pictures
+        in_head.append(self._dictionary(head, names))
+        struct.pack_into("<IQ", head, 0x24, len(every), array)
         before = max(t.info_off for t in old)
         struct.pack_into("<I", head, before + 4, infos[0] - before)
+        self._put(head, len(head), in_head, in_data, infos[-1])
+        for t, at in zip(new, infos):
+            t.info_off, t.ptrs_off = at, at + 0x2A0
+        self.added = []
+
+    def _put(self, head, end, in_head, in_data, last):
+        """The file with this longer first part (used up to end); last: the info block the pictures come after."""
+        d = self.data
+        head += b"\0" * (-(len(head) + 0x10) % self.file_align)
+        struct.pack_into("<Q", head, 0x30, len(head))
+        struct.pack_into("<I", head, last + 4, len(head) - last)                        # the way to the next block: the pictures
         shift = len(head) - self.brtd_off
         # the relocation table: section 0 is everything before the pictures, section 1 the pictures
         r = self.rlt_off
@@ -313,9 +396,6 @@ class Bntx:
         self.data = bytes(head) + d[self.brtd_off:self.rlt_off] + bytes(out)
         self.brtd_off += shift
         self.rlt_off += shift
-        for t, at in zip(new, infos):
-            t.info_off, t.ptrs_off = at, at + 0x2A0
-        self.added = []
 
     def build(self) -> bytes:
         if self.added:
@@ -329,10 +409,14 @@ class Bntx:
             body += b"\0" * pad
             pos += pad
             rel = t._new_rel if t.replaced else [o - t.mip_offsets[0] for o in t.mip_offsets]
-            struct.pack_into("<%dQ" % t.mips, head, t.ptrs_off, *[pos + r for r in rel])
+            rel = rel + [rel[-1]] * (t.room - len(rel))
+            struct.pack_into("<%dQ" % t.room, head, t.ptrs_off, *[pos + r for r in rel])
+            struct.pack_into("<H", head, t.info_off + 0x16, t.mips)
             struct.pack_into("<I", head, t.info_off + 0x1C, t.gfx)
+            struct.pack_into("<ii", head, t.info_off + 0x24, t.width, t.height)
             struct.pack_into("<i", head, t.info_off + 0x34, t.layout)
             struct.pack_into("<I", head, t.info_off + 0x50, t.size)
+            struct.pack_into("<I", head, t.info_off + 0x58, t.mapping)
             body += t.blob
             pos += len(t.blob)
         body += b"\0" * (-pos % self.file_align)

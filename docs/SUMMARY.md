@@ -1,6 +1,7 @@
 # Table of contents
 
 * [LTDSDK](README.md)
+* [What's new](whats-new.md)
 
 ## Getting started
 

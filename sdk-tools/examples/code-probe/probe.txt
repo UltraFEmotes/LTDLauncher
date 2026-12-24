@@ -1,0 +1,2 @@
+# Write commands here while the game runs, one per line. The first lines of code/src/probe.c explain them. For example:
+# hook 0x71020118f0 5 invitation

@@ -23,4 +23,8 @@ So do Mii parts and models: `{"do": "part clone", "source": "Eye009", "as": "Eye
 
 And copies of menu pieces: `{"do": "layout clone", "source": "L_BtnGlobal_02", "layout": "MiiEditor_Global", "as": "L_BtnGlobal_03", "hidden": true}`.
 
+Newer steps and options: `{"do": "place play", "key": "FacilityMyShop"}`, `"shop"` and `"code"` for `place clone`, `"resize": true` and `"format": "ASTC_4x4"` for `tex build`, and `"lang": "all"` for `text build`, which puts your text into all 13 languages.
+
+`sdk-tools/examples/own-buildings/recipe.json` uses most of them.
+
 Order matters: copy a place, a piece of clothing or a Mii part before you paint or reshape it. A recipe cannot change a save or a folder outside the mod.

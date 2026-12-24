@@ -1,0 +1,5 @@
+# The names of the two buildings (the labels of recipe.json), in every language.
+@ OwnBuildings_CornerCafe
+Corner Café
+@ OwnBuildings_JudgmentBay
+Judgment Bay

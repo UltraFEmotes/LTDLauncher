@@ -163,9 +163,10 @@ static int read_set(Set *to, const char *s, const char *end) {
     }
     to->base = is(s, end, "are") ? 2 : 0;
     int n = 0;
-    for (int i = 0; i < 3; i += 2) {                    /* Xe/Xem */
+    for (int i = 0; i < 2; i++) {                       /* Xe/Xem; It/Its when the first two are the same */
+        const uint16_t *w = to->word[!i ? 0 : same(to->word[0], to->word[2]) ? 1 : 2];
         if (i) to->label[n++] = '/';
-        for (int k = 0; to->word[i][k]; k++) to->label[n++] = k ? to->word[i][k] : capital(to->word[i][k]);
+        for (int k = 0; w[k]; k++) to->label[n++] = k ? w[k] : capital(w[k]);
     }
     to->label[n] = 0;
     return 1;

@@ -13,17 +13,17 @@ This is unofficial fan tooling, not connected to Nintendo. It contains no game f
 | Change what is written or said | [Text and dialogue](guides/text.md) |
 | Change prices, weather, settings and lists | [Game data](guides/data.md) |
 | Repaint something | [Textures](guides/textures.md) |
-| Replace music or ambience | [Sounds](guides/sounds.md) |
-| Add a building or object | [Places and objects](guides/places.md) |
+| Replace music or sound effects | [Sounds](guides/sounds.md) |
+| Add a building, a shop or an object | [Places and objects](guides/places.md) |
 | Add clothes | [Clothing](guides/clothing.md) |
-| Add hair, eyes, glasses and other Mii parts | [Mii parts](guides/mii-parts.md) |
-| Change a 3D model in Blender | [3D models](guides/models.md) |
+| Add Mii parts, or free them from their limits and colours | [Mii parts](guides/mii-parts.md) |
+| Change a 3D model, or how Miis move, in Blender | [3D models](guides/models.md) |
 | Add genders, pronouns or starter Miis | [Menus](guides/menus.md) |
 | Give an object its own Mii behaviour | [Mii behaviour](guides/behaviour.md) |
 | Add a minigame | [Minigames](guides/minigames.md) |
 | Hook the game's code | [Code mods](guides/code.md) |
 
-New here? Start with [Your first mod](getting-started/first-mod.md).
+New here? Start with [Your first mod](getting-started/first-mod.md). Been here before? See [What's new](whats-new.md).
 
 Only here for the launcher? See [Saves](launcher/saves.md), [Miis](launcher/miis.md), [Look](launcher/look.md) and [Linux](getting-started/linux.md).
 

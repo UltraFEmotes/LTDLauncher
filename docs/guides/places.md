@@ -32,6 +32,34 @@ The build menu shows only unlocked things. Put this in `mod.json`, and the launc
 
 The game loads fine without your mod, but it **removes your buildings and objects for good** as soon as it saves. The launcher warns before such a visit and backs the save up first, so it can be restored under **Saves**.
 
-## Limits
+## A shop with its own stock
 
-A copied shop opens the same shop as the original, with the same stock. A shop with its own stock or screen is not possible yet.
+A plain copy of a shop sells what the original sells. With `--shop` it becomes a shop of its own:
+
+```powershell
+ltdkit place clone FacilitySupermarket --as FacilityMyCafe --shop MyCafe --price 500 --label MyCafe_Name --mod .\mod-kit\MyPlace
+```
+
+The stock comes from a small code mod that is already written: `sdk-tools/examples/own-buildings`. Copy the folder, and list the goods in `settings.txt` under the name you gave to `--shop`:
+
+```text
+shop: MyCafe = ApplePie, AppleJuice, Bacon
+```
+
+`ltdkit food list` shows the names. The first four are also the Daily Specials. Your goods are for sale even if the island has not discovered them yet.
+
+## A building that does something
+
+With `--code`, entering the building runs your own code instead: a court, a quiz, a lottery, whatever you write.
+
+```powershell
+ltdkit place clone FacilityPhotoStudio --as FacilityMyCourt --code MyCourt --price 500 --label MyCourt_Name --mod .\mod-kit\MyPlace
+```
+
+`ltdscene.h` has the game's own windows, questions, lists and money ready for you: see [Code mods](code.md#windows-questions-and-money). The example `own-buildings` has a small court, Judgment Bay, where two Miis have a quarrel and the player is the judge.
+
+`--bare` leaves out the smaller things that belong to the original, such as the tables of the restaurant.
+
+## Something that moves
+
+Add an animation in Blender and let the building play it: see [3D models](models.md#add-bones-objects-and-animations).

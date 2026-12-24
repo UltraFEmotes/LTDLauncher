@@ -7,6 +7,8 @@
 *.sav
 *.bntx
 *.zs
+# (in an example, a folder has the name of the game file it changes; the files in it are ours)
+!sdk-tools/examples/**/*.zs/
 *.elf
 *.nso
 *.ltdlmod

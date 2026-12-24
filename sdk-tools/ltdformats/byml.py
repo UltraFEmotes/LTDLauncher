@@ -8,6 +8,7 @@ parse() gives plain Python values with the BYML type kept where Python cannot te
 build() writes them back in Nintendo's layout; Document keeps a file's version, byte order and whether equal subtrees
 were shared, so unchanged files rebuild byte for byte (the tests count how many do). Every rebuild parses back equal.
 """
+import hashlib
 import struct
 
 T_STR, T_BIN, T_FILE = 0xA0, 0xA1, 0xA2
@@ -148,13 +149,28 @@ class Document:
     @classmethod
     def parse(cls, data: bytes) -> "Document":
         r = _Reader(data)
-        doc = cls(r.node(r.root) if r.root else None, r.version, r.e == ">")
-        if build(doc.root, doc.version, doc.big_endian, True) != data and build(doc.root, doc.version, doc.big_endian, False) == data:
-            doc.share = False
+        doc = cls(r.node(r.root) if r.root else None, r.version, r.e == ">", None)
+        doc.source = data                            # (how it was written is worked out when it is written again)
         return doc
 
     def build(self) -> bytes:
-        return build(self.root, self.version, self.big_endian, self.share)
+        if self.share is None:
+            self.share = _shares(self.source)
+        data = build(self.root, self.version, self.big_endian, self.share)
+        _SHARES[hashlib.sha1(data).digest()] = self.share
+        return data
+
+
+_SHARES = {}                                         # files read or written before: are equal parts written once?
+
+
+def _shares(data):
+    key = hashlib.sha1(data).digest()
+    if key not in _SHARES:
+        r = _Reader(data)
+        root, big = (r.node(r.root) if r.root else None), r.e == ">"
+        _SHARES[key] = build(root, r.version, big, True) == data or build(root, r.version, big, False) != data
+    return _SHARES[key]
 
 
 def parse(data: bytes):
@@ -165,6 +181,11 @@ def parse(data: bytes):
 
 # ---------------------------------------------------------------- writing
 def _type(v):
+    t = _TYPES.get(type(v))
+    return t if t is not None else _type_of(v)
+
+
+def _type_of(v):
     if isinstance(v, bool):
         return T_BOOL
     if v is None:
@@ -194,19 +215,26 @@ def _type(v):
     raise TypeError("no BYML type for %r" % type(v))
 
 
+_TYPES = {bool: T_BOOL, type(None): T_NULL, str: T_STR, U32: T_UINT, S64: T_INT64, U64: T_UINT64, int: T_INT, F64: T_DOUBLE, float: T_FLOAT, dict: T_DICT, list: T_ARRAY}
+
+
 def _container(t):
     return t in (T_ARRAY, T_DICT, T_HASH32, T_HASH64)
 
 
-def _bytes_key(v):
-    """Identity of a subtree for de-duplication (equal subtrees are written once, as Nintendo's writer does)."""
+def _bytes_key(v, known, numbers):
+    """Identity of a subtree for de-duplication (equal subtrees are written once, as Nintendo's writer does). A container's is a
+    number, the same for equal ones; known: those worked out already, by id (the tree stays alive meanwhile)."""
     t = _type(v)
-    if t == T_ARRAY:
-        return (t, tuple(_bytes_key(x) for x in v))
-    if t == T_DICT:
-        return (t, tuple(sorted((k, _bytes_key(x)) for k, x in v.items())))
-    if t in (T_HASH32, T_HASH64):
-        return (t, tuple(sorted((k, _bytes_key(x)) for k, x in v.items())))
+    if _container(t):
+        n = known.get(id(v))
+        if n is None:
+            if t == T_ARRAY:
+                key = (t, tuple([_bytes_key(x, known, numbers) for x in v]))
+            else:
+                key = (t, tuple([(k, _bytes_key(v[k], known, numbers)) for k in sorted(v)]))
+            n = known[id(v)] = numbers.setdefault(key, len(numbers))
+        return (t, n)
     if t == T_FLOAT:
         return (t, struct.pack("<f", v))
     if t == T_DOUBLE:
@@ -260,7 +288,7 @@ def build(root, version=7, big_endian=False, share=True) -> bytes:
     soff = strtab(strlist)
     align(4)
 
-    written = {}
+    written, known, numbers = {}, {}, {}
 
     def scalar(v, t):
         if t == T_STR:
@@ -279,7 +307,7 @@ def build(root, version=7, big_endian=False, share=True) -> bytes:
 
     def write_node(v):
         """Writes a non-inline node (a container, binary or 64-bit value) with its children; returns its offset."""
-        key = _bytes_key(v) if share else id(v)
+        key = _bytes_key(v, known, numbers) if share else id(v)
         if key in written:
             return written[key]
         t = _type(v)

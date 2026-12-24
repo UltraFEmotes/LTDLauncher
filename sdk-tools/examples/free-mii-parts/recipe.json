@@ -1,0 +1,5 @@
+{"steps": [
+  {"do": "layout clone", "source": "L_Key_01", "layout": "MiiEditor_EditorSpace_00", "as": "L_Key_03", "code-text": true},
+  {"do": "layout clone", "source": "L_Key_01", "layout": "MiiEditor_EditorSpace_00", "as": "L_Key_04", "code-text": true},
+  {"do": "code build"}
+]}

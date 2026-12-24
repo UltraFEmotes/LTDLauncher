@@ -1,0 +1,9 @@
+{
+  "id": "FreeMiiParts",
+  "name": "Free Mii Parts",
+  "version": "1.0.0",
+  "gameVersion": "1.0.0",
+  "description": "Two eye colours, any colour for every part, and parts that go past the game's limits, in the game's own Mii editor.",
+  "kind": "native",
+  "entryPoint": "plugin.dll"
+}

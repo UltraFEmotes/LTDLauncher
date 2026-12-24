@@ -1,0 +1,2 @@
+# What the shops of this mod sell. The name is the one after --shop (recipe.json); the goods are keys: ltdkit food list.
+shop: CornerCafe = ApplePie, AppleJuice, AisuKaferate, Bacon, AppleCrumble, Anpan

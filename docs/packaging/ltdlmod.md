@@ -22,6 +22,7 @@ Drop it on LTDLauncher, or use **Mods > Install**. It is built on the player's P
 
 ## Before you share it
 
+* If it uses something from LTDSDK 0.2.1 or later, players need that version too. `pack` tells you, and adds it to the description.
 * Test it on an island that never had your mod.
 * Put your name and a short description in `mod.json`.
 * Use only art, sound and code you may share.

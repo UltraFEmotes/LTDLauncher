@@ -9,6 +9,7 @@ take an RGBA8 texture in place of a BC4 one: tested 18 Dec 2026). Pure Python; q
 Input: RGBA8 bytes of one level (w*h*4, stored channel order). Output: the level's blocks in rows (linear, before swizzle).
 """
 import ctypes
+import functools
 import math
 import random
 import sys
@@ -487,6 +488,11 @@ def _params(m):
     return p
 
 
+@functools.lru_cache(maxsize=None)
+def _all_params(bw, bh, alpha):
+    return [_params(_AstcMode(bw, bh, cfg, alpha)) for cfg in astc_configs(bw, bh, 8 if alpha else 6)]
+
+
 def encode_astc(rgba, w, h, bw, bh, sample=96, native=True):
     rgba = bytes(rgba)
     alpha = rgba[3::4].count(255) != w * h
@@ -499,8 +505,7 @@ def encode_astc(rgba, w, h, bw, bh, sample=96, native=True):
     probe = sorted(rng.sample(range(wb * hb), min(sample * 2, wb * hb)))
     which = (ctypes.c_int * len(probe))(*probe)
     best, best_err = None, None
-    for cfg in astc_configs(bw, bh, nvals):
-        p = _params(_AstcMode(bw, bh, cfg, alpha))
+    for p in _all_params(bw, bh, alpha):
         err = L.astc_encode(rgba, w, h, ctypes.byref(p), None, which, len(probe))
         if best_err is None or err < best_err:
             best, best_err = p, err

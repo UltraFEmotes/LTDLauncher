@@ -29,3 +29,5 @@ A label the game does not have is added as a new message. It shows only where so
 ## Languages
 
 Use `--lang`: `USen`, `USes`, `USfr`, `EUen`, `EUde`, `EUes`, `EUfr`, `EUit`, `EUnl`, `JPja`, `KRko`, `CNzh`, `TWzh`. The game reads only the language it is set to.
+
+New names should show in every language. `ltdkit text build .\my-text --lang all` puts the same text into all 13. To translate some, add folders named after the language inside: `my-text/EUde/ReplaceMsg/...`.

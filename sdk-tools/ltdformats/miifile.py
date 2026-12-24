@@ -48,6 +48,7 @@ class Mii:
     """One Mii out of a file or a save. details is None for a look-only file (ShareMii version 1)."""
     def __init__(self, look, names=None, calls=None, details=None, love=None, paint=None):
         self.look, self.names, self.calls, self.details, self.love, self.paint = look, names, calls, details, love, paint
+        self.free_parts = ""                                  # what goes beyond the editor's limits (miilook.py); only .ltdmii has it
 
     @property
     def name(self):
@@ -74,6 +75,8 @@ class Mii:
     def ltdmii(self, record):
         out = {"format": "ltdsdk-mii", "version": 2, "game": "1.0.0", "name": self.name,
                "fields": {"%08x" % h: (v if isinstance(v, int) else v.hex()) for h, v in record.items()}, "love": self.love}
+        if self.free_parts:
+            out["free_parts"] = self.free_parts
         if self.paint:
             out["face_paint"] = [base64.b64encode(p).decode() for p in self.paint]
         return (json.dumps(out, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
@@ -96,7 +99,9 @@ class Mii:
                 raise ValueError
             f = {int(k, 16): (v if isinstance(v, int) else bytes.fromhex(v)) for k, v in d["fields"].items()}
             paint = tuple(base64.b64decode(p, validate=True) for p in d["face_paint"]) if d.get("face_paint") else None
-            return cls(f[APPEARANCE], f[NAME], f[CALL], [f[h] for h in PERSONAL], [int(bool(x)) for x in d["love"]] if d.get("love") else None, paint)
+            m = cls(f[APPEARANCE], f[NAME], f[CALL], [f[h] for h in PERSONAL], [int(bool(x)) for x in d["love"]] if d.get("love") else None, paint)
+            m.free_parts = d["free_parts"] if isinstance(d.get("free_parts"), str) else ""
+            return m
         except (ValueError, KeyError, TypeError, AttributeError, UnicodeDecodeError):
             raise ValueError("That is not a Mii file (.ltdmii), or it is damaged.") from None
 

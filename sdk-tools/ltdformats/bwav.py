@@ -2,7 +2,7 @@
 
 Header: "BWAV", byte order, version 1, a CRC32 (of what is not known: the SDK keeps the original value), a prefetch flag
 and the channel count; then 0x4C bytes per channel: codec (0 PCM16, 1 DSP-ADPCM), pan, sample rate, sample counts, the
-16 DSP coefficients, data offsets, loop flag, loop end, loop start and the initial predictor/history. Channel data is
+16 DSP coefficients, data offsets, a 1, loop end (0xFFFFFFFF: it does not loop), loop start and the initial predictor/history. Channel data is
 aligned to 0x40. 1623 of the game's 1625 stream channels are DSP-ADPCM. The stream player plays them as DSP-ADPCM
 whatever the codec field says (a PCM16 stream came out as clipped noise, 18 Dec 2026), so import encodes DSP-ADPCM
 (with_adpcm, native/ltdaudio.c). The loop context (ps, hist1, hist2) is the header of the frame holding the loop start
@@ -12,6 +12,7 @@ import array
 import struct
 
 PCM16, DSPADPCM = 0, 1
+NO_LOOP = 0xFFFFFFFF
 
 
 class Channel:
@@ -19,7 +20,8 @@ class Channel:
         o = 0x10 + 0x4C * i
         self.codec, self.pan, self.rate, self.samples, _ = struct.unpack_from("<HHIII", d, o)
         self.coefs = struct.unpack_from("<16h", d, o + 0x10)
-        self.offset, _, self.loop_flag, self.loop_end, self.loop_start = struct.unpack_from("<IIIII", d, o + 0x30)
+        self.offset, _, _, self.loop_end, self.loop_start = struct.unpack_from("<IIIII", d, o + 0x30)
+        self.loops = self.loop_end != NO_LOOP
         self.ps, self.hist1, self.hist2 = struct.unpack_from("<Hhh", d, o + 0x44)
 
 
@@ -45,7 +47,7 @@ class Bwav:
 
     def describe(self):
         c = self.channels[0]
-        loop = "loop %.2f-%.2f s" % (c.loop_start / c.rate, c.loop_end / c.rate) if c.loop_flag else "no loop"
+        loop = "loop %.2f-%.2f s" % (c.loop_start / c.rate, c.loop_end / c.rate) if c.loops else "no loop"
         codec = {PCM16: "PCM16", DSPADPCM: "DSP-ADPCM"}.get(c.codec, "codec %d" % c.codec)
         return "%6.1f s  %d ch  %5d Hz  %-9s %s" % (c.samples / c.rate, len(self.channels), c.rate, codec, loop)
 
@@ -94,7 +96,7 @@ class Bwav:
         n = len(channels[0])
         if any(len(c) != n for c in channels):
             raise ValueError("channels of different lengths")
-        looped = any(c.loop_flag for c in self.channels)
+        looped = any(c.loops for c in self.channels)
         start, end = loop if loop else (0, n)
         if not 0 <= start < end <= n:
             raise ValueError("bad loop points %r for %d samples" % (loop, n))
@@ -107,7 +109,7 @@ class Bwav:
             pos += 2 * n
         for i, (ch, off) in enumerate(zip(self.channels, offsets)):
             head += struct.pack("<HHIII", PCM16, ch.pan, rate, n, n) + b"\0" * 32
-            head += struct.pack("<IIIII", off, off, 1 if looped or loop else 0, end, start) + struct.pack("<Hhh", 0, 0, 0) + b"\0\0"
+            head += struct.pack("<IIIII", off, off, 1, end if looped or loop else NO_LOOP, start) + struct.pack("<Hhh", 0, 0, 0) + b"\0\0"
         out = bytearray(head)
         for c, off in zip(channels, offsets):
             out += b"\0" * (off - len(out))
@@ -124,7 +126,7 @@ def with_adpcm(original, channels, rate, loop=None):
     n = len(channels[0])
     if any(len(c) != n for c in channels):
         raise ValueError("channels of different lengths")
-    looped = any(c.loop_flag for c in original.channels) or loop is not None
+    looped = any(c.loops for c in original.channels) or loop is not None
     start, end = loop if loop else (0, n)
     if not 0 <= start < end <= n:
         raise ValueError("bad loop points %r for %d samples" % (loop, n))
@@ -141,7 +143,7 @@ def with_adpcm(original, channels, rate, loop=None):
         h1 = dec[start - 1] if start >= 1 else 0
         h2 = dec[start - 2] if start >= 2 else 0
         head += struct.pack("<HHIII", DSPADPCM, ch.pan, rate, n, n) + struct.pack("<16h", *coefs)
-        head += struct.pack("<IIIII", off, off, 1 if looped else 0, end, start) + struct.pack("<Hhh", ps, h1, h2) + b"\0\0"
+        head += struct.pack("<IIIII", off, off, 1, end if looped else NO_LOOP, start) + struct.pack("<Hhh", ps, h1, h2) + b"\0\0"
     out = bytearray(head)
     for (frames, _, _), off in zip(encoded, offsets):
         out += b"\0" * (off - len(out))

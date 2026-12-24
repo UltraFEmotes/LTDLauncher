@@ -128,22 +128,51 @@ int atoi(const char *s);
 double atof(const char *s);
 long strtol(const char *s, char **end, int base);
 unsigned long long strtoull(const char *s, char **end, int base);
+char *strcpy(char *d, const char *s); char *strncpy(char *d, const char *s, size_t n);
+char *strcat(char *d, const char *s); char *strncat(char *d, const char *s, size_t n);
+char *strrchr(const char *s, int c); char *strtok(char *s, const char *sep);
+size_t strcspn(const char *s, const char *set); size_t strspn(const char *s, const char *set);
+double strtod(const char *s, char **end); float strtof(const char *s, char **end);
+unsigned long strtoul(const char *s, char **end, int base); long long strtoll(const char *s, char **end, int base);
+int tolower(int c); int toupper(int c); int isalpha(int c); int isdigit(int c); int isspace(int c);
+void qsort(void *p, size_t n, size_t size, int (*order)(const void *, const void *));
+void *bsearch(const void *key, const void *p, size_t n, size_t size, int (*order)(const void *, const void *));
+int rand(void); void srand(unsigned seed); int abs(int v);
 float sqrtf(float x); float sinf(float x); float cosf(float x); float floorf(float x); float fabsf(float x);
 double sqrt(double x); double sin(double x); double cos(double x); double floor(double x); double fabs(double x);
+float powf(float x, float y); float expf(float x); float logf(float x); float log2f(float x); float log10f(float x);
+float fmodf(float x, float y); float tanf(float x); float asinf(float x); float acosf(float x); float atanf(float x); float atan2f(float y, float x);
+float ceilf(float x); float roundf(float x); long lroundf(float x); float cbrtf(float x);
+double pow(double x, double y); double exp(double x); double log(double x); double fmod(double x, double y); double tan(double x);
+double atan(double x); double atan2(double y, double x); double ceil(double x); double round(double x); double hypot(double x, double y);
 typedef struct _iobuf FILE;
 FILE *fopen(const char *path, const char *mode);
 size_t fread(void *p, size_t size, size_t n, FILE *f);
 size_t fwrite(const void *p, size_t size, size_t n, FILE *f);
 char *fgets(char *s, int n, FILE *f);
 int fclose(FILE *f);
+int fputs(const char *s, FILE *f); int fseek(FILE *f, long offset, int from); long ftell(FILE *f); int fflush(FILE *f); int feof(FILE *f);
+int remove(const char *path); int rename(const char *from, const char *to); int _mkdir(const char *path); char *getenv(const char *name);
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+long long _time64(long long *t);
+static inline long long ltd_time(void) { return _time64(0); }        /* the real clock, seconds since 1970 */
 __declspec(dllimport) void __stdcall Sleep(unsigned long ms);
 __declspec(dllimport) unsigned long __stdcall GetTickCount(void);
+__declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
 __declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char *name, char *out, unsigned long size);
 #else
+static inline long long ltd_time(void) { return (long long)time(0); }
 static inline void Sleep(unsigned long ms) { struct timespec t = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L}; nanosleep(&t, 0); }
 static inline unsigned long GetTickCount(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (unsigned long)(uint32_t)((uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u); }
 #endif
 
+/* The game runs on several threads. For a value with one copy per thread write __thread in front of it; around data that
+ * two threads may change at once: static LtdLock lock; ltd_lock(&lock); ... ltd_unlock(&lock); */
+typedef volatile int LtdLock;
+static inline void ltd_lock(LtdLock *l) { while (__sync_lock_test_and_set(l, 1)) while (*l) __builtin_ia32_pause(); }
+static inline void ltd_unlock(LtdLock *l) { __sync_lock_release(l); }
 /* Read a small text file of your mod's folder (e.g. settings) into buf; returns its length, or -1. */
 static inline int ltd_read_mod_file(const LtdApi *api, const char *name, char *buf, int size) {
     char path[600];
