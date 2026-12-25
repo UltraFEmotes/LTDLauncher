@@ -34,7 +34,7 @@ static void wdp(const char *fmt, ...) {
     char b[1400];
     va_list ap;
     va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
-    fputs(b, stdout);
+    fputs(b, stdout); fflush(stdout);
     if (g_wd_fp) fputs(b, g_wd_fp);
 }
 static int wd_sym_cmp(const void *a, const void *b) { const WdSym *x = a, *y = b; return x->rva < y->rva ? -1 : x->rva > y->rva; }

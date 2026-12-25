@@ -133,6 +133,9 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
     D.has_fault = D.has_fault && D.fault.deviceFault; D.fault.deviceFaultVendorBinary = VK_FALSE;
     D.has_vids = D.has_vids && D.vids.vertexInputDynamicState; D.has_cbc = D.has_cbc && D.cbc.customBorderColors && D.cbc.customBorderColorWithoutFormat;
     D.has_pv = D.has_pv && D.pv.provokingVertexLast; D.has_iu8 = D.has_iu8 && D.iu8.indexTypeUint8; D.has_plr = D.has_plr && D.plr.primitiveTopologyListRestart;
+#ifdef __APPLE__
+    D.has_iu8 = 0;                                 /* Metal has no 8-bit indices: MoltenVK widens the bound buffer from the offset to its END at every such draw, up to 512 MB each with our ring (index8_ref does it) */
+#endif
     /* session 4: blend / mask / polygon / multisample state out of the pipeline key, only when the GPU has ALL of these (else all stay in the key) */
     D.has_eds3 = D.has_eds3 && D.eds3.extendedDynamicState3ColorBlendEnable && D.eds3.extendedDynamicState3ColorBlendEquation && D.eds3.extendedDynamicState3ColorWriteMask && D.eds3.extendedDynamicState3PolygonMode &&
                  D.eds3.extendedDynamicState3AlphaToCoverageEnable && D.eds3.extendedDynamicState3SampleMask && (D.eds3.extendedDynamicState3DepthClampEnable || !D.f2.features.depthClamp);
@@ -412,7 +415,11 @@ static struct { int n, fight, last_what; uint8_t kind[PT_MAX]; LONG64 d0; } g_pt
  * libraries; made = compiled at the draw or waited for; newsig = the pass signature (render-target formats) was new. */
 static LONG64 g_fu_fr_n, g_fu_fr_linked, g_fu_fr_made, g_fu_fr_tk, g_fu_fr_newsig;
 static LONG64 g_fu_frames, g_fu_total, g_fu_linked, g_fu_made, g_fu_newsig, g_fu_tk, g_fu_slow, g_fu_fight_frames, g_fu_fight_slow, g_fu_slow_tex;
+#ifdef __APPLE__
+#define VK_SPLIT_DEFAULT 30                        /* LTD 26 Dec 2026: the game waits for each frame's fence, so processor and GPU took turns; handed over in portions the GPU works while the rest is recorded. MacBook, 8 GB, 720p: 48 -> 57 fps */
+#else
 #define VK_SPLIT_DEFAULT 0
+#endif
 static LONG64 g_tl_t0, g_tl_first, g_tl_last, g_tl_sum[8], g_tl_n;      /* sums: 0 first submission, 1 last submission, 2 present job, 3 fence waits (count), 4 fence wait ticks, 5 end of a fence wait after the batch start */
 static void slot_wait(Slot *s) {
     if (!s->pending) return;
@@ -663,6 +670,7 @@ typedef struct VView { EView e; int vtype, attach; VkImageView view; struct VVie
 struct VTex {
     uint32_t magic; Tex *t; VkImage img; VMem mem; VkFormat fmt; VkImageLayout layout; VkFlags aspect;
     int w, h, d, levels, layers, samples, expand, decode, is3d, feedback, bpb, bw, bh;
+    int bc7;                                       /* decode 1: the image is BC7, packed on the GPU (asd_flush) */
     int rs; float sx, sy;                          /* track O: rs = 1 when the image is scaled from the game's texture, smaller or larger (w, h are the image's; sx, sy = image / game; PR #8) */
     VView *views; VTex *next, *prev;
     VTex *shadow; int shadow_ok;                   /* 2026-10-21 (AMD render bugs): a copy of this depth target for the shaders that sample it while it is bound (depth_copy_on) */
@@ -801,7 +809,7 @@ static void probe_pass(void) {                       /* TEST (SSBU_VK_UILOG): af
     if (uil == -2) uil = getenv("SSBU_VK_UILOG") ? atoi(getenv("SSBU_VK_UILOG")) : -1;
     if (uil <= 0 || g_battle_frames != uil || busy) return;
     Tex *pt = R.ncol ? R.col[0].tex : NULL;
-    VTex *pv = pt && !pt->dead ? pt->vk : NULL;
+    VTex *pv = pt && !pt->gone ? pt->vk : NULL;
     if (!pv || pv->decode || pv->expand || pv->samples > 1 || pv->bpb > 8 || pt->b.width < 3 || pt->b.height < 3) { printf("nvn_vk_pp: pass %d: (not read)\n", np++); return; }
     busy = 1;
     uint8_t px[256];
@@ -1153,6 +1161,197 @@ static void bcd_flush(void) {                      /* (no pass open) decodes the
     g_bcd_texels = g_bcd_wgs = 0; g_bcd_dispatches++;
     if (bcd_check_on()) bcd_check(n);
 }
+/* ---- ASTC on GPUs that have none, which is every desktop GPU (LTD 2026-12-26). On Vulkan every level was decoded by the CPU at the
+ * texture's first draw, on the render thread with the thread pool's help: 12-26 ms of every frame while the island streams in (a
+ * 2048x2048 texture 50-97 ms), taken from the game's own threads too, and kept as RGBA8, four times the size on the console and
+ * more: 3 GB on an island. Now, as the OpenGL back end does (nvn_gl_astc.c), the blocks go into the stream ring and
+ * astc_decode.comp decodes the queued levels into g_asd_tex; from there they are copied into the RGBA8 image, or, for a texture of
+ * 256x256 texels and up (the small ones, icons above all, stay exact), packed as BC7 by bc7_encode.comp (g_asd_out) and copied into a BC7 image: a quarter of the memory and of
+ * what the GPU reads. LTD_VK_ASTC_GPU=0: the CPU, as before; LTD_VK_ASTC_BC7=0: RGBA8. LTD_VK_ASTC_CHECK=1 (TEST): each level is
+ * waited for and compared with the CPU's decode, the BC7 ones as a signal to noise ratio. */
+#include "astc_vk_spv.h"
+#define ASD_TEXELS ((uint32_t)4 << 20)             /* g_asd_tex: 16 MB; a larger level goes in parts (4 block rows at a time: whole BC7 rows too) */
+#define ASD_BLOCKS ((uint32_t)320 << 10)           /* g_asd_out: 5 MB of BC7 blocks */
+static VkPipeline g_asd_pipe[2];                   /* the decoder, the BC7 encoder */
+static VkPipelineLayout g_asd_pl;
+static VkDescriptorSetLayout g_asd_dl;
+static VkBuffer g_asd_tex, g_asd_out;
+static VMem g_asd_tex_mem, g_asd_out_mem;
+static int32_t g_asd_lv[64][12];                   /* astc_decode.comp's level table ([6]: the first block, in g_asd_off until asd_flush) */
+static uint32_t g_asd_en[64][8];                   /* bc7_encode.comp's */
+static uint64_t g_asd_off[64], g_asd_lo, g_asd_hi; /* where the levels' blocks lie in the ring */
+static struct { VTex *vt; int level, layer, y, w, h; uint32_t texel, block; int bc7; } g_asd_cp[64];
+static int g_asd_n, g_asd_ne;
+static uint32_t g_asd_texels, g_asd_blocks, g_asd_wgs, g_asd_ewgs;
+static LONG64 g_asd_levels, g_asd_dispatches, g_asd_bc7_images, g_asd_plain_n;
+static int asd_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("LTD_VK_ASTC_GPU"); on = !(e && e[0] == '0'); } return on; }
+static int asd_check_on(void) { static int on = -1; if (on < 0) on = getenv("LTD_VK_ASTC_CHECK") && atoi(getenv("LTD_VK_ASTC_CHECK")); return on; }
+static int asd_bc7_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LTD_VK_ASTC_BC7"); on = !(e && e[0] == '0') && !g_no_bc && fmt_supported(VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT); }
+    return on;
+}
+static int asd_can(const Tex *t) { return asd_on() && t->b.format >= 0x79 && t->b.format <= 0x94 && t->b.target != 2 && !(t->b.flags & 0x10); }      /* ASTC, not 3D */
+static int asd_bc7(const Tex *t) { return asd_can(t) && asd_bc7_on() && !t->no_bc7 && t->b.width >= 4 && t->b.height >= 4 && t->b.width * t->b.height >= 256 * 256; }
+static void asd_flush(void);
+static void asd_put(Tex *t, int level, int layer, int w, int h, int d, const void *data, size_t size, int rgba8, int64_t row_stride) {      /* a level's ASTC blocks, queued */
+    VTex *vt = g_put_vt;
+    const TexFormat *tf = tex_format(t->b.format);
+    (void)d; (void)rgba8; (void)row_stride;
+    if (level >= vt->levels || (uint32_t)layer >= (uint32_t)vt->layers || w <= 0 || h <= 0) return;
+    const int bw = tf->bw, bh = tf->bh, wb = (w + bw - 1) / bw, hb = (h + bh - 1) / bh;
+    if (size < (size_t)wb * (size_t)hb * 16) { static int n; if (n++ < 5) printf("nvn_vk: ASTC level %dx%d of %zu bytes: too few for its blocks; not decoded\n", w, h, size); return; }
+    if (((R.ring_pos + RING_ALIGN - 1) & ~(uint64_t)(RING_ALIGN - 1)) + size > R.ring_size) asd_flush();      /* (a wrap: the queued blocks first) */
+    const uint64_t off = ring_raw(data, size);
+    pass_end(); cmd_begin();
+    R.upload_bytes += (LONG64)size;
+    int per = (int)(ASD_TEXELS / ((uint32_t)w * (uint32_t)bh)) & ~3;
+    if (per < 4) { nvn_vk_missing("an ASTC texture wider than the GPU decoder's buffer"); return; }
+    for (int r0 = 0; r0 < hb; r0 += per) {
+        const int nr = hb - r0 < per ? hb - r0 : per, y = r0 * bh, th = h - y < nr * bh ? h - y : nr * bh;
+        const uint32_t texels = (uint32_t)w * (uint32_t)th, nblk = (uint32_t)(nr * wb), nb7 = vt->bc7 ? (uint32_t)((w + 3) / 4) * (uint32_t)((th + 3) / 4) : 0;
+        const uint64_t s = off + (uint64_t)r0 * (uint64_t)wb * 16, e = s + (uint64_t)nblk * 16;
+        if (g_asd_n && (g_asd_n == 64 || g_asd_texels + texels > ASD_TEXELS || g_asd_blocks + nb7 > ASD_BLOCKS)) asd_flush();
+        if (!g_asd_n || s < g_asd_lo) g_asd_lo = s;
+        if (!g_asd_n || e > g_asd_hi) g_asd_hi = e;
+        int32_t *l = g_asd_lv[g_asd_n];
+        g_asd_off[g_asd_n] = s;
+        l[0] = w; l[1] = th; l[2] = wb; l[3] = nr; l[4] = (int32_t)g_asd_wgs; l[5] = (int32_t)nblk; l[6] = 0; l[7] = (int32_t)g_asd_texels; l[8] = bw; l[9] = bh; l[10] = tf->srgb; l[11] = 0;
+        if (vt->bc7) {
+            uint32_t *q = g_asd_en[g_asd_ne++];
+            q[0] = (uint32_t)w; q[1] = (uint32_t)th; q[2] = g_asd_texels; q[3] = g_asd_blocks; q[4] = g_asd_ewgs; q[5] = nb7; q[6] = q[7] = 0;
+            g_asd_ewgs += (nb7 + 63) / 64;
+        }
+        g_asd_cp[g_asd_n].vt = vt; g_asd_cp[g_asd_n].level = level; g_asd_cp[g_asd_n].layer = layer; g_asd_cp[g_asd_n].y = y; g_asd_cp[g_asd_n].w = w; g_asd_cp[g_asd_n].h = th;
+        g_asd_cp[g_asd_n].texel = g_asd_texels; g_asd_cp[g_asd_n].block = g_asd_blocks; g_asd_cp[g_asd_n].bc7 = vt->bc7;
+        g_asd_texels += texels; g_asd_blocks += nb7; g_asd_wgs += (nblk + 63) / 64; g_asd_n++; g_asd_levels++;
+    }
+}
+static VkBuffer asd_buf(uint64_t size, VkFlags usage, VMem *mem) {      /* in the GPU's own memory (the check reads it: then in memory the CPU sees) */
+    if (asd_check_on()) return vbuf_new(size, usage, mem);
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    VkBuffer b;
+    VkMemoryRequirements rq;
+    bi.size = size; bi.usage = usage; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VKC(vkCreateBuffer(V.device, &bi, NULL, &b));
+    vkGetBufferMemoryRequirements(V.device, b, &rq);
+    *mem = vmem_alloc(rq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 1);
+    VKC(vkBindBufferMemory(V.device, b, mem->mem, mem->off));
+    return b;
+}
+static void asd_check(int n) {                     /* TEST ONLY */
+    static LONG64 levels, bad, blk7; static double se[2], cnt[2], worst[2] = {99, 99};
+    static uint8_t *ref, *b7; static size_t cap;
+    cmd_wait_all(); cmd_begin();
+    for (int i = 0; i < n; i++) {
+        const int w = g_asd_cp[i].w, h = g_asd_cp[i].h, nf = g_asd_cp[i].vt->t->b.format, srgb = nf >= 0x87;
+        const size_t nb = (size_t)w * h * 4;
+        const uint8_t *got = (const uint8_t *)g_asd_tex_mem.map + (size_t)g_asd_cp[i].texel * 4;
+        if (nb > cap) { cap = nb; ref = realloc(ref, cap); b7 = realloc(b7, cap); }
+        tex_decode_rgba8(nf, (const uint8_t *)R.ring_mem.map + g_asd_off[i], w, h, ref);
+        levels++;
+        if (memcmp(ref, got, nb)) { size_t k = 0, dn = 0; for (size_t j = nb; j-- > 0; ) if (ref[j] != got[j]) { k = j; dn++; } if (bad++ < 10) printf("ASD CHECK: %dx%d format 0x%x level %d: %zu bytes differ, the first at %zu (%u, CPU %u)\n", w, h, nf, g_asd_cp[i].level, dn, k, got[k], ref[k]); }
+        if (g_asd_cp[i].bc7) {
+            double e = 0;
+            tex_decode_rgba8(0x4D, (const uint8_t *)g_asd_out_mem.map + (size_t)g_asd_cp[i].block * 16, w, h, b7);
+            for (size_t j = 0; j < nb; j++) { double v = (double)b7[j] - ref[j]; e += v * v; }
+            double psnr = e > 0 ? 10.0 * log10(255.0 * 255.0 * (double)nb / e) : 99.0;
+            se[srgb] += e; cnt[srgb] += (double)nb; blk7++;
+            if (w * h >= 4096 && psnr < worst[srgb]) { worst[srgb] = psnr; printf("ASD CHECK: BC7 lowest so far (%s): %.1f dB, %dx%d format 0x%x level %d\n", srgb ? "colours" : "data", psnr, w, h, nf, g_asd_cp[i].level); }
+        }
+        if (levels % 500 == 0) printf("ASD CHECK: %lld levels, %lld not the CPU's; %lld as BC7: colours %.1f dB, data %.1f dB\n", (long long)levels, (long long)bad, (long long)blk7,
+                                      se[1] > 0 ? 10.0 * log10(65025.0 * cnt[1] / se[1]) : 0.0, se[0] > 0 ? 10.0 * log10(65025.0 * cnt[0] / se[0]) : 0.0);
+    }
+}
+static void asd_bind(int pipe, VkBuffer a, uint64_t aoff, uint64_t an, uint64_t toff, uint64_t tn, VkBuffer o, uint32_t n) {
+    VkDescriptorSet set = set_alloc(g_asd_dl);
+    VkDescriptorBufferInfo bi[3] = {{a, aoff, an}, {R.ring, toff, tn}, {o, 0, VK_WHOLE_SIZE}};
+    VkWriteDescriptorSet w[3];
+    int32_t pc[4] = {(int32_t)n, 0, 0, 0};
+    memset(w, 0, sizeof w);
+    for (int i = 0; i < 3; i++) { w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[i].dstSet = set; w[i].dstBinding = (uint32_t)i; w[i].descriptorCount = 1; w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo = &bi[i]; }
+    vkUpdateDescriptorSets(V.device, 3, w, 0, NULL);
+    vkCmdBindPipeline(R.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_asd_pipe[pipe]);
+    vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_asd_pl, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(R.cmd, g_asd_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+}
+static void asd_flush(void) {                      /* (no pass open) the queued levels into their images */
+    if (!g_asd_n) return;
+    if (!g_asd_pipe[0]) {
+        VkDescriptorSetLayoutBinding b[3];
+        VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+        VkPipelineLayoutCreateInfo pi = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        memset(b, 0, sizeof b);
+        for (int i = 0; i < 3; i++) { b[i].binding = (uint32_t)i; b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; b[i].descriptorCount = 1; b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; }
+        li.bindingCount = 3; li.pBindings = b;
+        VKC(vkCreateDescriptorSetLayout(V.device, &li, NULL, &g_asd_dl));
+        pi.setLayoutCount = 1; pi.pSetLayouts = &g_asd_dl; pi.pushConstantRangeCount = 1; pi.pPushConstantRanges = &pr;
+        VKC(vkCreatePipelineLayout(V.device, &pi, NULL, &g_asd_pl));
+        for (int i = 0; i < 2; i++) {
+            VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            mi.codeSize = i ? sizeof k_bc7_encode_spv : sizeof k_astc_vk_spv; mi.pCode = i ? k_bc7_encode_spv : k_astc_vk_spv;
+            ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; ci.stage.pName = "main"; ci.layout = g_asd_pl;
+            VKC(vkCreateShaderModule(V.device, &mi, NULL, &ci.stage.module));
+            VKC(vkCreateComputePipelines(V.device, VK_NULL_HANDLE, 1, &ci, NULL, &g_asd_pipe[i]));
+            vkDestroyShaderModule(V.device, ci.stage.module, NULL);
+        }
+        g_asd_tex = asd_buf((uint64_t)ASD_TEXELS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &g_asd_tex_mem);
+        g_asd_out = asd_buf((uint64_t)ASD_BLOCKS * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &g_asd_out_mem);
+        printf("nvn_vk: ASTC textures decoded on the GPU%s%s\n", asd_bc7_on() ? ", large ones kept as BC7" : "", asd_check_on() ? " (LTD_VK_ASTC_CHECK: each level compared with the CPU's)" : "");
+    }
+    const int n = g_asd_n, ne = g_asd_ne;
+    const uint64_t al = V.props.limits.minStorageBufferOffsetAlignment > 16 ? V.props.limits.minStorageBufferOffsetAlignment : 16, lo = g_asd_lo / al * al;
+    for (int i = 0; i < n; i++) g_asd_lv[i][6] = (int32_t)((g_asd_off[i] - lo) / 16);
+    g_asd_n = g_asd_ne = 0;
+    uint8_t *both = (uint8_t *)alloca((size_t)n * sizeof g_asd_lv[0] + 256 + (size_t)(ne + 1) * sizeof g_asd_en[0]);
+    const uint64_t n1 = (uint64_t)n * sizeof g_asd_lv[0], at2 = (n1 + 255) & ~255ull, n2 = (uint64_t)ne * sizeof g_asd_en[0];      /* one piece: a wrap cannot come between them */
+    memcpy(both, g_asd_lv, (size_t)n1); if (ne) memcpy(both + at2, g_asd_en, (size_t)n2);
+    const uint64_t toff = ring_raw(both, ne ? at2 + n2 : n1);      /* may submit: none of the queued work is recorded yet */
+    pass_end(); cmd_begin();
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};      /* the last copies out of both buffers first */
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    CKPT_OP("ASTC decode (levels, work groups)", 0, n, g_asd_wgs, 0);
+    asd_bind(0, R.ring, lo, g_asd_hi - lo, toff, n1, g_asd_tex, (uint32_t)n);
+    vkCmdDispatch(R.cmd, g_asd_wgs, 1, 1);
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    if (ne) {
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        CKPT_OP("BC7 encode (levels, work groups)", 0, ne, g_asd_ewgs, 0);
+        asd_bind(1, g_asd_tex, 0, VK_WHOLE_SIZE, toff + at2, n2, g_asd_out, (uint32_t)ne);
+        vkCmdDispatch(R.cmd, g_asd_ewgs, 1, 1);
+    }
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    for (int i = 0; i < n; i++) {
+        VTex *vt = g_asd_cp[i].vt;
+        VkBufferImageCopy c;
+        memset(&c, 0, sizeof c);
+        c.bufferOffset = g_asd_cp[i].bc7 ? (uint64_t)g_asd_cp[i].block * 16 : (uint64_t)g_asd_cp[i].texel * 4;
+        c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; c.imageSubresource.mipLevel = (uint32_t)g_asd_cp[i].level;
+        c.imageSubresource.baseArrayLayer = (uint32_t)g_asd_cp[i].layer; c.imageSubresource.layerCount = 1;
+        c.imageOffset.y = g_asd_cp[i].y; c.imageExtent.width = (uint32_t)g_asd_cp[i].w; c.imageExtent.height = (uint32_t)g_asd_cp[i].h; c.imageExtent.depth = 1;
+        vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdCopyBufferToImage(R.cmd, g_asd_cp[i].bc7 ? g_asd_out : g_asd_tex, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    }
+    g_asd_texels = g_asd_blocks = g_asd_wgs = g_asd_ewgs = 0; g_asd_dispatches++;
+    if (asd_check_on()) asd_check(n);
+}
+/* Copies between textures work on RGBA8 texels: a BC7 image is made again without BC7 before the first one (its texels still are what the
+ * game's memory holds: the GPU has not written it). */
+static VTex *vt_get(Tex *t);
+static void asd_plain(Tex *t) {
+    VTex *vt = t->vk;
+    if (!asd_bc7(t) || t->no_bc7) return;
+    t->no_bc7 = 1;
+    if (!vt || !vt->bc7) return;
+    if (g_asd_plain_n++ < 8) printf("nvn_vk: texture %dx%d format 0x%x takes part in a copy: made again without BC7\n", t->b.width, t->b.height, t->b.format);
+    vk_drop(K_TEX, t);
+    t->uploaded = 0;
+}
 /* Copy-backs of such textures (issue #12's face paint: a BC1 texture copied into memory the CPU reads, saved from there):
  * the image holds texels, so the blocks the GPU wrote (a compressed render target's level, a copy) are kept in VTex.bk too. */
 static uint64_t bk_level(VTex *vt, int level, uint64_t *size) {      /* level's offset in bk (layer 0's levels, packed) */
@@ -1242,7 +1441,9 @@ static VTex *vt_get2(Tex *t, int sync) {
         vt->magic = 0x56544558; vt->t = t;
         vt->fmt = tex_vkfmt(b->format, &vt->expand, &vt->decode);
         if (!vt->fmt || !nvn_front_fmt(b->format, &f)) { static char msg[80]; snprintf(msg, sizeof msg, "texture format 0x%x", b->format); nvn_vk_missing(msg); vt->fmt = VK_FORMAT_R8G8B8A8_UNORM; nvn_front_fmt(0x25, &f); }
+        if (vt->decode == 1 && asd_bc7(t)) { vt->bc7 = 1; vt->fmt = b->format >= 0x87 ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK; g_asd_bc7_images++; }
         vt->bpb = vt->decode ? 4 : vt->expand ? f.bpb / 3 * 4 : f.bpb; vt->bw = vt->decode ? 1 : f.bw; vt->bh = vt->decode ? 1 : f.bh;
+        if (vt->bc7) { vt->bpb = 16; vt->bw = vt->bh = 4; }
         vt->aspect = fmt_aspect(vt->fmt);
         vt->w = b->width > 0 ? b->width : 1; vt->h = b->height > 0 ? b->height : 1; vt->d = b->depth > 0 ? b->depth : 1;
         vt->levels = nvn_front_tex_levels(t); vt->layers = nvn_front_tex_layers(t); vt->samples = b->samples > 1 ? b->samples : 1; vt->is3d = b->target == 2;
@@ -1308,8 +1509,9 @@ static VTex *vt_get2(Tex *t, int sync) {
         if (!tu0) tu0 = tk();
         g_put_vt = vt;
         cmd_begin();
-        if (!nvn_front_tex_read(t, vt->decode == 1, vt_put)) { static int n; if (n++ < 20) printf("nvn_vk: texture %dx%d format 0x%x: its memory is not readable; not uploaded\n", t->b.width, t->b.height, t->b.format); }
-        bcd_flush();
+        const int asd = vt->decode == 1 && (vt->bc7 || asd_can(t));
+        if (!nvn_front_tex_read(t, vt->decode == 1 && !asd, asd ? asd_put : vt_put)) { static int n; if (n++ < 20) printf("nvn_vk: texture %dx%d format 0x%x: its memory is not readable; not uploaded\n", t->b.width, t->b.height, t->b.format); }
+        bcd_flush(); asd_flush();
         vt->bk_ok = 0;                             /* (decode 2) the guest memory's blocks again */
         R.uploads++;
     }
@@ -1370,7 +1572,7 @@ static int alias_copy(Tex *from, Tex *to) {          /* every level and layer of
 }
 static void alias_refresh_vk(Tex *t, int done) {     /* before t is sampled, copied from or shown (done: the frame is drawn, a bound target counts) */
     Tex *a = t->alias_from;
-    if (!a || !alias_on() || a->dead || a->rt_tick <= t->alias_tick || a->rt_tick <= t->rt_tick || !a->vk || !t->vk || a->vk == t->vk) return;
+    if (!a || !alias_on() || a->gone || a->rt_tick <= t->alias_tick || a->rt_tick <= t->rt_tick || !a->vk || !t->vk || a->vk == t->vk) return;
     if (!done) { if (R.depth.tex == a) return; for (int i = 0; i < R.ncol; i++) if (R.col[i].tex == a) return; }      /* still being drawn: later */
     if (alias_copy(a, t)) t->alias_tick = a->rt_tick;
 }
@@ -1400,6 +1602,7 @@ static int fight_recent(void);                     /* nvn_vk_m4.c */
 static void present_progress(float frac);          /* session 11: the held loading screen presented again with the progress bar (defined above vk_present) */
 static LONG64 g_ovl_presents, g_ovl_frames;        /* extra presents of a held loading screen; normal frames drawn with the thin bar */
 static int holdlog_on(void);
+Tex *volatile g_vk_ahead_tex;
 static void tex_ahead(LONG64 frame) {
     static int on = -1;
     static Tex *done_head;
@@ -1437,7 +1640,11 @@ static void tex_ahead(LONG64 frame) {
             if (probe.decode == 1) { t->ahead_seen = -1; continue; }
         }
         LONG64 b0 = R.upload_bytes;
+        static volatile LONG fence;
+        g_vk_ahead_tex = t; InterlockedIncrement(&fence);      /* nvnTextureFinalize sets `dead`, then looks here (and waits): one of the two sees the other */
+        if (t->dead) { g_vk_ahead_tex = NULL; t->ahead_seen = -1; continue; }
         vt_get(t);
+        g_vk_ahead_tex = NULL;
         t->ahead_seen = -1; taken++;
         g_ta_n++; g_ta_bytes += R.upload_bytes - b0;
     }
@@ -1694,7 +1901,11 @@ typedef struct VStage {
 } VStage;
 /* M4 (design section 5): what a stage needs to become a module again without the translator and glslang, in
  * ..\cache\vk\stage\<stage>_<hash of machine code, constants, variant, translator version>.st */
+#ifdef __APPLE__
+#define MX_VK_VERSION 104u                      /* macOS: exact vertex positions (mx_translate.c VK_INVARIANT) */
+#else
 #define MX_VK_VERSION 4u                           /* part of the stage hash: change it when mx_translate's Vulkan text changes */
+#endif
 typedef struct { uint32_t magic; int32_t stage, code_len; uint32_t key[4], fo; uint64_t spv; uint32_t cbufs, ssbos, ssbo_w, images, dep, tex_units, in_attr, out_attr; int32_t uses_alpha, nsmp; VSmp smp[64]; } StageRec;
 static CRITICAL_SECTION g_sh_lock;                 /* the stage and pipeline tables while the start-up workers run */
 static VkPipelineCache g_pcache;
@@ -2095,7 +2306,7 @@ static int pass_begin(void) {
     for (int i = 0; i < R.ncol; i++) {
         Tex *t = R.col[i].tex;
         ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO; ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        if (!t || t->dead) continue;
+        if (!t || t->gone) continue;
         VTex *vt = vt_get(t);
         if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { nvn_vk_missing("a depth format bound as colour target"); continue; }
         alias_pull_vk(t); nvn_front_rt_note(t); rt_note_cpu_read_vk(t, target_level(&R.col[i]));
@@ -2111,7 +2322,7 @@ static int pass_begin(void) {
         ca[i].imageView = target_view(&R.col[i], vt); ca[i].imageLayout = vt->layout;
         if (!w) { w = lvl_(vt->w, target_level(&R.col[i])); h = lvl_(vt->h, target_level(&R.col[i])); if (vt->rs) { R.pass_rs = 1; R.pass_sx = vt->sx; R.pass_sy = vt->sy; } }
     }
-    if (R.depth.tex && !R.depth.tex->dead) {
+    if (R.depth.tex && !R.depth.tex->gone) {
         VTex *vt = vt_get(R.depth.tex);
         alias_pull_vk(R.depth.tex); nvn_front_rt_note(R.depth.tex);
         R.depth.tex->gpu_written = 1;
@@ -2133,7 +2344,7 @@ static int pass_begin(void) {
         static int uil = -2, np;
         if (uil == -2) uil = getenv("SSBU_VK_UILOG") ? atoi(getenv("SSBU_VK_UILOG")) : -1;
         if (uil > 0 && g_battle_frames == uil) {
-            Tex *c0 = R.ncol ? R.col[0].tex : NULL, *dt = R.depth.tex && !R.depth.tex->dead ? R.depth.tex : NULL;
+            Tex *c0 = R.ncol ? R.col[0].tex : NULL, *dt = R.depth.tex && !R.depth.tex->gone ? R.depth.tex : NULL;
             { extern Tex *g_probe_tex[64]; extern int g_probe_n; int k = 0; while (k < g_probe_n && g_probe_tex[k] != c0) k++; if (c0 && k == g_probe_n && g_probe_n < 64) g_probe_tex[g_probe_n++] = c0; }      /* TEST: read back at the present */
             printf("nvn_vk_ui: pass %d: %d colour, first %dx%d format 0x%x level %d%s%s | depth %dx%d format 0x%x%s | image size of the pass %dx%d | %lld draws so far, %lld dispatches so far\n", np++, R.ncol,
                    c0 ? c0->b.width : 0, c0 ? c0->b.height : 0, c0 ? (int)c0->b.format : 0, c0 ? target_level(&R.col[0]) : 0, c0 && wintex_is(c0) ? " WINDOW TEXTURE" : "", c0 && c0->vk && ((VTex *)c0->vk)->rs ? " (scaled)" : "",
@@ -2203,7 +2414,7 @@ static int g_ndtex;
  *     reached the top and the bottom of the pipe, which names what the GPU was executing.
  * With the markers off the draw path does nothing more than before (every addition here is behind D.has_ckpt). */
 typedef struct { uint16_t fmt, w, h, d; uint8_t lv, target, dim, unit, stage, dummy; } DTexInfo;      /* what a draw sampled: one entry per entry of g_dtex */
-static DTexInfo g_dtex_info[140];
+static DTexInfo g_dtex_info[640];
 typedef struct { LONG64 frame; uint32_t seq; uint8_t kind, prim, itype, ntex; int prog; uint32_t vs, fs; uint64_t vs_hb, fs_hb; uint32_t count, inst, first; int32_t base; uint64_t serial; const char *what; uint64_t obj; DTexInfo tex[12]; } DrawRec;
 #define DREC_N 16384
 static DrawRec g_drec[DREC_N];                     /* 256 bytes a record, a ring (zero-filled: only the pages written take memory) */
@@ -2482,7 +2693,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
             static int n; const uint32_t tid = (uint32_t)rm_nh & 0xfffff; TexPool *tp = R.tpool;
             Tex *old = tp && tid < (uint32_t)tp->count ? tp->e[tid].tex : NULL;
             if (n++ < 3000) printf("ltd_dummy: t%lu frame %lld prog #%d stage %d unit %u handle %llx: %s %dx%d fmt 0x%x levels %d into %dx%d\n", GetTickCount(), (long long)nvn_front_frame_next(), R.prog[s] ? R.prog[s]->serial : -1, s, u, (unsigned long long)rm_nh,
-                                   old ? old->dead ? "FREED texture" : "live texture?" : "empty slot", old ? old->b.width : 0, old ? old->b.height : 0, old ? old->b.format : 0, old ? old->b.levels : 0, R.ncol && R.col[0].tex ? R.col[0].tex->b.width : 0, R.ncol && R.col[0].tex ? R.col[0].tex->b.height : 0);
+                                   old ? old->gone ? "FREED texture" : "live texture?" : "empty slot", old ? old->b.width : 0, old ? old->b.height : 0, old ? old->b.format : 0, old ? old->b.levels : 0, R.ncol && R.col[0].tex ? R.col[0].tex->b.width : 0, R.ncol && R.col[0].tex ? R.col[0].tex->b.height : 0);
         }
     }
     DTexInfo *di = D.has_ckpt ? &g_dtex_info[g_ndtex] : NULL;      /* PR #32: for the device loss report, only with the markers on */
@@ -2497,11 +2708,11 @@ static void resolve_sampler(int s, VStage *v, int i) {
                    (long long)nvn_front_frame_next(), c0 ? "col0" : d0 ? "depth" : "none", c0 ? c0->b.width : d0 ? d0->b.width : 0, c0 ? c0->b.height : d0 ? d0->b.height : 0, c0 ? c0->b.format : d0 ? d0->b.format : 0, c0 ? c0->b.levels : 0, (void *)(c0 ? c0 : d0), c0 && wintex_is(c0) ? " WINDOW" : "",
                    s, u, r & 1 ? "tex" : "NONE", t && (r & 1) ? t->b.width : 0, t && (r & 1) ? t->b.height : 0, t && (r & 1) ? t->b.depth : 0, t && (r & 1) ? t->b.format : 0, t && (r & 1) ? t->b.target : 0, t && (r & 1) ? t->b.levels : 0,
                    (view.set & 0x80) ? "" : "(whole)", (view.set & 0x81) == 0x81 ? view.lvl0 : -1, (view.set & 0x81) == 0x81 ? view.nlvl : -1, (view.set & 0x84) == 0x84 ? view.format : 0,
-                   t && (r & 1) ? t->rt_tick : 0, t && (r & 1) ? (void *)t->alias_from : NULL, t && (r & 1) ? t->gpu_written : 0, t && (r & 1) ? (void *)t->mem : NULL, t && (r & 1) && t->dead ? " DEAD" : "");
+                   t && (r & 1) ? t->rt_tick : 0, t && (r & 1) ? (void *)t->alias_from : NULL, t && (r & 1) ? t->gpu_written : 0, t && (r & 1) ? (void *)t->mem : NULL, t && (r & 1) && t->gone ? " DEAD" : "");
         }
         if (uil > 0 && g_battle_frames == uil && c0 && wintex_is(c0))
             printf("nvn_vk_windraw: stage %d sampler %d unit %u: handle %llx -> %d: %s %dx%d format 0x%x target %d%s rt_tick %lld alias_from %p\n", s, i, u, (unsigned long long)(u < 32 ? R.nvn_tex[s][u] : 0), r,
-                   t ? "texture" : "none", t ? t->b.width : 0, t ? t->b.height : 0, t ? t->b.format : 0, t ? t->b.target : 0, t && t->dead ? " DEAD" : "", t ? t->rt_tick : 0, t ? (void *)t->alias_from : NULL);
+                   t ? "texture" : "none", t ? t->b.width : 0, t ? t->b.height : 0, t ? t->b.format : 0, t ? t->b.target : 0, t && t->gone ? " DEAD" : "", t ? t->rt_tick : 0, t ? (void *)t->alias_from : NULL);
     }
     if (r & 1) {
         if (t->alias_from) alias_refresh_vk(t, 0);
@@ -2879,6 +3090,11 @@ static void cb_kept_land(CB *c, int cause) {
  * read of an overlapping range, a new compute buffer over it or a guest-memory command first makes the copy finish
  * (submit if it is still being recorded, wait) and lands it: what guest memory holds when anything looks is the same. */
 static int g_cb_async = -1;
+/* LTD 26 Dec 2026: the copy above is for memory the processor reads slowly. Where the buffers are in cached memory (Apple's chips,
+ * and others that share their memory with the processor) an aged buffer is read as it is, once its submission has finished; until
+ * then it stays kept. The copy was recorded into the running frame, and a dispatch over a part of the same range then had to wait
+ * for the GPU to finish everything before it: 36 % of the render thread on a MacBook. LTD_VK_CB_DIRECT=0: the copy as before. */
+static int g_cb_direct = -1, g_cb_fast_read;       /* g_cb_fast_read: the buffers are in cached memory (cb_new) */
 static LONG64 g_ck_async, g_ck_async_forced, g_ck_dropped, g_ck_drawn;
 static uint32_t g_cb_batch = 1;                    /* counts batches (vk_submit) */
 static void cb_stg_ensure(CB *c) {               /* the buffer in ordinary (cached) memory a GPU copy of the CB lands in */
@@ -2992,18 +3208,29 @@ static int cb_guest_wrote(CB *k) {
 static void cb_kept_all(int cause) { for (int i = 0; i < 256 && g_cb_nkept; i++) { if (g_cb[i].state == 3) cb_kept_land(&g_cb[i], cause); else if (g_cb[i].state == 4) cb_land_force(&g_cb[i], cause); } }
 static void cb_kept_age(void) {                    /* at the start of a batch */
     static int lim = -1;
-    if (lim < 0) lim = getenv("SSBU_VK_CBAGE") && atoi(getenv("SSBU_VK_CBAGE")) > 0 ? atoi(getenv("SSBU_VK_CBAGE")) : 2;      /* batches a kept buffer may stay without a dispatch into it */
+    if (lim < 0) lim = getenv("SSBU_VK_CBAGE") && atoi(getenv("SSBU_VK_CBAGE")) > 0 ? atoi(getenv("SSBU_VK_CBAGE")) : 3;      /* frames a kept buffer may stay without a dispatch into it */
+    /* (Batches, 2 of them, until 2026-12-26: Tomodachi Life sends four or five a frame and dispatches into the same ranges in turn, so
+     * every buffer was copied back in the frame that made it and filled from guest memory in the next: 22 a frame, each a wait for
+     * the GPU.) */
+    static long long aged;
+    const int next_frame = aged != nvn_front_frame_next();
+    aged = nvn_front_frame_next();
     if (g_cb_async < 0) g_cb_async = !(getenv("SSBU_VK_CBASYNC") && !atoi(getenv("SSBU_VK_CBASYNC")));
     cb_landing_poll();
+    if (g_cb_direct < 0) g_cb_direct = !(getenv("LTD_VK_CB_DIRECT") && !atoi(getenv("LTD_VK_CB_DIRECT")));
+    int direct = g_cb_direct && g_cb_fast_read;
+    if (direct) for (int i = 0; i < NSLOT; i++) if (R.slot[i].pending && vkGetFenceStatus(V.device, R.slot[i].fence) == VK_SUCCESS) slot_wait(&R.slot[i]);      /* finished ones only: never waits */
     for (int i = 0; i < 256 && g_cb_nkept; i++) {
         CB *c = &g_cb[i];
         if (c->state == 3 && c->touch) { c->touch = 0; c->age = 0; c->kserial = R.serial + 1; continue; }      /* drawn from in the last batch: every command of that batch is in a submission up to this number */
-        if (c->state != 3 || ++c->age <= lim) continue;
+        if (c->state != 3 || !next_frame || ++c->age <= lim) continue;
         if (!c->stale) {                           /* compute never wrote it: guest memory holds the same bytes: nothing to copy */
             cg_unguard(i);
             c->state = 0; c->dirty = 0; c->busy = c->kserial; g_ck_dropped++;
             if (--g_cb_nkept == 0) { g_kept_lo = ~0ull; g_kept_hi = 0; }
         } else if (cb_droplate()) cb_drop(c);
+        else if (direct && R.done >= c->kserial) cb_kept_land(c, 0);
+        else if (direct && c->age <= lim + 8) continue;      /* not finished yet: at a later batch */
         else if (g_cb_async) { g_ck_land[0]++; cb_land_start(c); }
         else cb_kept_land(c, 0);
     }
@@ -3123,12 +3350,20 @@ static void cb_batch_start(void) {
     g_cb_epoch++;
     R.gen++;
 }
+static int pick_busy(uint64_t addr, uint64_t size);
 /* PR #41 (v1Ta44): finalization runs in queue order, while the guest storage still exists. Drain every overlapping CB,
  * including state 4 (an asynchronous landing). Never use the per-batch kept index here: cb_sync can add entries to it
  * after that index was built. Unrelated kept buffers retain their GPU-side contents and their reuse opportunity. */
 static int cb_in_range(const CB *c, const Range *r) {
     if (!c->size || !r->size) return 0;
     return c->addr >= r->addr ? c->addr - r->addr < r->size : r->addr - c->addr < c->size;
+}
+/* Any thread, without a lock (nvn_front_memory_retire): what may still land in the range was dispatched before the fence the game waited
+ * for before it frees the memory, so its entry was made long ago; an entry in use again for another range has landed. */
+int nvn_vk_memory_busy(uint64_t addr, uint64_t size) {
+    const Range r = {addr, size};
+    for (int i = 0; i < 256; i++) if (g_cb[i].state && cb_in_range(&g_cb[i], &r)) return 1;
+    return pick_busy(addr, size);
 }
 void nvn_vk_memory_retire(void *arg) {
     const Range *range = arg;
@@ -3152,6 +3387,21 @@ static void cb_batch_end(void) {
  * (it never goes down): entries above it have state 0, so stopping there finds exactly what the walk over all 256 found,
  * in the same order. SSBU_VK_CBSCAN=0 = the walk over all 256 as before. */
 static int g_cb_hi, g_cb_scan = -1, g_cb_bound = -1;
+/* LTD 26 Dec 2026: nearly every range a draw names has nothing to do with a compute buffer, but once some are kept their bounds span
+ * much of the heap: three to four ranges of every draw went through three walks over the list, and cb_assemble copied each of them
+ * into the ring before it saw that there was nothing to put together (Tomodachi Life's island: about 13000 such copies a frame).
+ * So the ranges alone are asked first. An entry's range changes only in cb_new; one that is free again may still answer "touches",
+ * and the walks then decide as before. */
+static struct { uint64_t lo, hi; } g_cb_rng[256];
+static int g_cb_skip = -1;                         /* LTD_VK_CB_SKIP=0: as before */
+static int cb_untouched(uint64_t addr, uint64_t size) {
+    const uint64_t end = addr + size;
+    if (g_cb_skip < 0) g_cb_skip = !(getenv("LTD_VK_CB_SKIP") && !atoi(getenv("LTD_VK_CB_SKIP")));
+    if (!g_cb_skip) return 0;
+    if (!(g_cb_live && addr < g_live_hi && end > g_live_lo) && !(g_cb_nkept && addr < g_kept_hi && end > g_kept_lo)) return 1;
+    for (int i = 0; i < g_cb_hi; i++) if (addr < g_cb_rng[i].hi && g_cb_rng[i].lo < end) return 0;
+    return 1;
+}
 static CB *cb_inside(uint64_t addr, uint64_t size) {
     int n = g_cb_scan ? g_cb_hi : 256;
     for (int i = 0; i < n; i++) if (g_cb[i].state == 1 && addr >= g_cb[i].addr && addr + size <= g_cb[i].addr + g_cb[i].size) return &g_cb[i];
@@ -3214,11 +3464,13 @@ static CB *cb_new(uint64_t addr, uint64_t size) {
             for (uint32_t i = 0; i < D.mp.memoryTypeCount; i++)
                 if ((rq.memoryTypeBits >> i & 1) && (D.mp.memoryTypes[i].propertyFlags & dl) == dl && D.mp.memoryHeaps[D.mp.memoryTypes[i].heapIndex].size >= (2ull << 30)) { want = dl; break; }
         }
+        for (uint32_t i = 0; i < D.mp.memoryTypeCount; i++) if ((rq.memoryTypeBits >> i & 1) && (D.mp.memoryTypes[i].propertyFlags & want) == want) { g_cb_fast_read = (D.mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0; break; }
         c->mem = vmem_alloc(rq, want, want & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? 3 : 2);
         VKC(vkBindBufferMemory(V.device, c->buf, c->mem.mem, c->mem.off));
         R.cb_made++;
     }
     c->addr = addr; c->size = size; c->state = 1; c->dirty = 0;
+    g_cb_rng[c - g_cb].lo = addr; g_cb_rng[c - g_cb].hi = addr + size;
     if (addr < g_live_lo) g_live_lo = addr;
     if (addr + size > g_live_hi) g_live_hi = addr + size;
     if (g_cb_scan < 0) g_cb_scan = !(getenv("SSBU_VK_CBSCAN") && !atoi(getenv("SSBU_VK_CBSCAN")));
@@ -3248,15 +3500,18 @@ static int g_cb_asm = -1;
 static int cb_assemble(uint64_t addr, uint64_t size, BufRef *b) {
     if (g_cb_asm < 0) g_cb_asm = !(getenv("SSBU_VK_CBASM") && !atoi(getenv("SSBU_VK_CBASM")));
     if (!g_cb_asm || g_cb_keep <= 0) return 0;
+    int some = 0;
     for (int i = 0; i < g_cb_hi; i++) {                /* first, without side effects: can it be done? */
         CB *c = &g_cb[i];
         if (!c->state || !(addr < c->addr + c->size && c->addr < addr + size)) continue;
+        some = 1;
         if (c->state == 2 || c->state == 4) return 0;
         if (c->state == 3) {
             if (c->wchk != g_cb_batch) { c->wchk = g_cb_batch; c->wrote = (uint8_t)(g_cb_ww > 0 && cb_guest_wrote(c)); }
             if (c->wrote) return 0;
         }
     }
+    if (!some && g_cb_skip) return 0;
     uint64_t off = ring_raw(P(addr), size);        /* may wrap the ring (wait for everything; pending buffers become kept): asked again below */
     static int16_t idx[256];
     int n = 0;
@@ -3295,6 +3550,7 @@ static int cb_assemble(uint64_t addr, uint64_t size, BufRef *b) {
  * alignment the use needs (storage descriptors), 1 = none. Returns 1 when a CB is bound. */
 static int buf_ref(uint64_t addr, uint64_t size, uint64_t align, BufRef *b) {
     b->zero = 0; b->size = size;
+    if (cb_untouched(addr, size)) { b->off = ring_put(addr, size); b->buf = R.ring; return 0; }
     if (g_cb_bound < 0) g_cb_bound = !(getenv("SSBU_VK_CBBOUND") && !atoi(getenv("SSBU_VK_CBBOUND")));      /* round 16, default 1 (=0: cb_inside / cb_overlap are asked for every range as before): a range outside the bounds of the live buffers cannot be inside or overlap one. Proof of the picture: run p16_h_bf5 (old path + this) = p16_d_bfd (this off), all pixels, three frames. NOTE for picture tests on battle_field: the picture has two forms that alternate with the PRESENTED frame number (17-19 % of the pixels, small differences): compare shots whose "saved at presented frame" numbers have the same parity. */
     if (g_cb_live && (!g_cb_bound || (addr < g_live_hi && addr + size > g_live_lo))) {
         CB *c = cb_inside(addr, size);
@@ -3324,6 +3580,19 @@ static int buf_ref(uint64_t addr, uint64_t size, uint64_t align, BufRef *b) {
     }
     b->off = ring_put(addr, size); b->buf = R.ring;      /* in this order: a ring wrap submits */
     return 0;
+}
+/* SSBU_VK_TEST bit 16 (session 14, test): no restart in list topologies */
+static int prim_restarts(unsigned prim) { return R.restart && ((D.has_plr && !(g_vk_test & 16)) || prim == 3 || prim == 5 || prim == 6); }
+/* 8-bit indices on a GPU without them: the draw's own indices as 16-bit ones in the stream ring; the restart index 0xFF becomes 0xFFFF
+ * where the topology restarts. What a compute shader wrote lands in guest memory first. */
+static void index8_ref(uint64_t addr, uint32_t count, int restarts, BufRef *b) {
+    if (g_cb_live && cb_overlap(addr, count)) { CB_WHY(CBW_READ, addr, count); cb_sync(); }
+    if (g_cb_nkept && addr < g_kept_hi && addr + count > g_kept_lo) cb_kept_all(3);
+    const uint8_t *src = nvn_front_snap_copy(addr, count);      /* the game rewrote it after the submission: what it held then */
+    if (!src) src = P(addr);
+    b->zero = 0; b->size = (uint64_t)count * 2; b->buf = R.ring; b->off = ring_raw(NULL, b->size);
+    uint16_t *dst = (uint16_t *)((uint8_t *)R.ring_mem.map + b->off);
+    for (uint32_t i = 0; i < count; i++) dst[i] = restarts && src[i] == 0xFF ? 0xFFFF : src[i];
 }
 static void compute_pipe_make(VStage *v);
 static void compute_dispatch_run(Prog *p, Stage *st, VStage *v, uint32_t gx, uint32_t gy, uint32_t gz);
@@ -3392,6 +3661,7 @@ static void compute_dispatch_run(Prog *p, Stage *st, VStage *v, uint32_t gx, uin
     uint64_t wm_off = 0;
     for (int attempt = 0; ; attempt++) {           /* a copy-back in here (cb_sync) frees the CBs chosen before it: everything is then chosen again */
         uint32_t epoch = g_cb_epoch;
+        const LONG64 rw = R.ring_wraps;            /* LTD 2026-12-25: as for the draws, everything has to be in one lap of the ring */
         nbuf = 0;
         memset(wcb, 0xff, sizeof wcb);
         for (unsigned n = 0; n < 18; n++) {
@@ -3416,7 +3686,7 @@ static void compute_dispatch_run(Prog *p, Stage *st, VStage *v, uint32_t gx, uin
             b->buf = c->buf; b->off = r.addr - c->addr; b->size = r.size; wcb[k] = (int16_t)(c - g_cb);
         }
         if (v->ssbo_w) { static const uint32_t zero[4]; wm_off = ring_raw(zero, 16); }
-        if (epoch == g_cb_epoch) break;
+        if (epoch == g_cb_epoch && (rw == R.ring_wraps || attempt >= 3)) break;
         if (attempt == 3) vkd_fail("compute program #%d: its buffers cannot be bound without a copy-back in between", p->serial);
     }
     nvn_front_ccmp_dispatch(R.ubo[5], R.ssbo[5], v->ssbo_w, st->code, st->code_len, gx, gy, gz);      /* SSBU_COMPUTE_CMP */
@@ -3842,7 +4112,7 @@ static int draw_prepare(unsigned prim) {
     if (R.dyn_dirty) { set_dynamic_state(); R.dyn_dirty = 0; }
     if (D.has_eds3 && (R.dyn3_dirty || R.dyn3_samples != k.samples)) { set_dynamic_state3(k.samples); R.dyn3_dirty = 0; }
     if (g_topo_last != (int)topo[prim]) { vkCmdSetPrimitiveTopology(R.cmd, (VkPrimitiveTopology)topo[prim]); g_topo_last = (int)topo[prim]; }
-    {   const int pr = R.restart && ((D.has_plr && !(g_vk_test & 16)) || prim == 3 || prim == 5 || prim == 6);      /* SSBU_VK_TEST bit 16 (session 14, test): no restart in list topologies */
+    {   const int pr = prim_restarts(prim);
         if (!fast || pr != g_pr_last) { vkCmdSetPrimitiveRestartEnable(R.cmd, pr); g_pr_last = pr; }
     }
     DPROF(3);
@@ -4116,13 +4386,13 @@ static void copy_buf_tex(const Cmd *m) {
     Tex *t = P(m->a[1]);
     View v;
     int r[6];
-    if (!t || t->dead || !m->a[0]) return;
+    if (!t || t->gone || !m->a[0]) return;
     memcpy(&v, BLOB(m), sizeof v); memcpy(r, BLOB(m) + 24, 24);
     write_region(t, &v, r, P(m->a[0]), (int64_t)m->a[5], (int64_t)m->a[6]);     /* PR #14 (xtlg511): the strides of its own command buffer (nvn_gl.c cmd_copy_buf_tex) */
 }
 static void vk_write_texels(void *arg) {
     WriteJob *j = arg;
-    if (V.alive && j->tex && !j->tex->dead) write_region(j->tex, j->has_view ? &j->view : NULL, j->region, j->data, j->row_stride, 0);
+    if (V.alive && j->tex && !j->tex->gone) write_region(j->tex, j->has_view ? &j->view : NULL, j->region, j->data, j->row_stride, 0);
 }
 /* Session 5. CopyTextureToBuffer, ReadTexels, the movie maker's present: a region of one level to host memory, as the
  * OpenGL path's glGetTextureSubImage (tight rows, or the given row / image strides). Synchronous: the command buffer is
@@ -4190,7 +4460,7 @@ static int g_cpurt_n;
 static LONG64 g_copybacks;
 static int copyback_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("TOMO_COPYBACK"); on = !(e && e[0] == '0'); } return on; }
 static void vk_copy_back(Tex *t, int level) {
-    VTex *vt = t && !t->dead ? t->vk : NULL;
+    VTex *vt = t && !t->gone ? t->vk : NULL;
     if (vt && vt->decode == 2) {                   /* no BC textures on the GPU: the blocks the GPU wrote, kept in bk */
         uint64_t n, off;
         if (!copyback_on() || !t->mem || t->b.packaged || level < 0 || level >= vt->levels || !(vt->bk_ok >> level & 1)) {
@@ -4217,10 +4487,78 @@ static void vk_copy_back(Tex *t, int level) {
     {   static int nlog; if (nlog++ < 5) printf("nvn_vk: what the GPU wrote into texture %dx%d format 0x%x level %d (memory the CPU reads) goes back to guest memory\n", t->b.width, t->b.height, t->b.format, level); }
 }
 static void rt_copy_back_vk(void) {
-    for (int i = 0; i < g_cpurt_n; i++) if (!g_cpurt[i].t->dead && !g_cpurt[i].t->game_inval) vk_copy_back(g_cpurt[i].t, g_cpurt[i].level);
+    for (int i = 0; i < g_cpurt_n; i++) if (!g_cpurt[i].t->gone && !g_cpurt[i].t->game_inval) vk_copy_back(g_cpurt[i].t, g_cpurt[i].level);
     g_cpurt_n = 0;
 }
+/* WHAT IS UNDER THE HAND (LTD 2026-12-26; the owner: "the real test is if you hover over it and it shows the name of the place").
+ * Zoomed out on the island the game asks the GPU: it draws the things around the hand into a 63x63 R16UI picture (their numbers),
+ * a second pass lays that out as plain rows in a 32x128 one, both in memory the CPU reads, two of each in turn, and it reads them
+ * there after InvalidateMappedRange. The OpenGL back end writes them back at that call (job_invalidate); here nothing did, so the
+ * hand was never over anything: no names, and A went into a building only at the closest step, which has a ring on the ground
+ * instead. Now each is copied at the end of the batch that drew it, in the same submission, and lands when that submission has
+ * finished: nothing waits for the GPU. LTD_VK_PICK=0: off. */
+enum { NPICK = 16 };
+static struct { VkBuffer buf; VMem mem; uint64_t size, serial; Tex *t; int level; } g_pick[NPICK];      /* serial 0: free */
+static struct { Tex *t; int level; } g_pick_drawn[8];
+static int g_pick_ndrawn, g_pick_pending;
+static int pick_target(const Tex *t) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LTD_VK_PICK"); on = !(e && e[0] == '0'); }
+    return on && t->cpu_read && t->b.format == 0x0d /* R16UI */ && t->mem && !t->b.packaged && t->b.samples <= 1 && !(t->b.flags & 0x10) && t->b.width <= 128 && t->b.height <= 128;
+}
+static void pick_note(Tex *t, int level) {
+    for (int i = 0; i < g_pick_ndrawn; i++) if (g_pick_drawn[i].t == t && g_pick_drawn[i].level == level) return;
+    if (g_pick_ndrawn < 8) { g_pick_drawn[g_pick_ndrawn].t = t; g_pick_drawn[g_pick_ndrawn++].level = level; }
+}
+static int pick_busy(uint64_t addr, uint64_t size) {      /* any thread: a copied picture still to land in the range */
+    if (!g_pick_pending) return 0;
+    for (int i = 0; i < NPICK; i++) {
+        const Tex *t = g_pick[i].serial ? g_pick[i].t : NULL;
+        if (t && (uint64_t)(uintptr_t)t->mem < addr + size && addr < (uint64_t)(uintptr_t)t->mem + t->storage) return 1;
+    }
+    return 0;
+}
+static void pick_land(int poll) {                  /* the finished ones into guest memory; never waits */
+    if (!g_pick_pending) return;
+    if (poll) for (int i = 0; i < NSLOT; i++) if (R.slot[i].pending && vkGetFenceStatus(V.device, R.slot[i].fence) == VK_SUCCESS) slot_wait(&R.slot[i]);
+    for (;;) {                                     /* the oldest first: a newer picture of the same texture ends up on top */
+        int k = -1;
+        for (int i = 0; i < NPICK; i++) if (g_pick[i].serial && g_pick[i].serial <= R.done && (k < 0 || g_pick[i].serial < g_pick[k].serial)) k = i;
+        if (k < 0) return;
+        if (!g_pick[k].t->gone) nvn_front_tex_land(g_pick[k].t, g_pick[k].level, 0, g_pick[k].mem.map);
+        g_pick[k].serial = 0; g_pick_pending--;
+    }
+}
+static void pick_stage(void) {                     /* the end of a batch: this batch's pick pictures into buffers the CPU reads */
+    pick_land(0);
+    for (int i = 0; i < g_pick_ndrawn; i++) {
+        Tex *t = g_pick_drawn[i].t;
+        VTex *vt = t->gone ? NULL : t->vk;
+        int level = g_pick_drawn[i].level, k = 0;
+        if (!vt || vt->rs || vt->decode || vt->expand || level < 0 || level >= vt->levels) continue;
+        while (k < NPICK && g_pick[k].serial) k++;
+        if (k == NPICK) break;                     /* (the GPU is far behind: this one is left out, the next comes a frame later) */
+        const int w = lvl_(vt->w, level), h = lvl_(vt->h, level);
+        const uint64_t size = (uint64_t)w * (uint64_t)h * (uint64_t)vt->bpb;
+        if (g_pick[k].buf && g_pick[k].size < size) { vkDestroyBuffer(V.device, g_pick[k].buf, NULL); vmem_free(g_pick[k].mem); g_pick[k].buf = VK_NULL_HANDLE; }
+        if (!g_pick[k].buf) { g_pick[k].buf = vbuf_new(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &g_pick[k].mem); g_pick[k].size = size; }
+        VkBufferImageCopy c;
+        memset(&c, 0, sizeof c);
+        c.imageSubresource.aspectMask = vt->aspect; c.imageSubresource.mipLevel = (uint32_t)level; c.imageSubresource.layerCount = 1;
+        c.imageExtent.width = (uint32_t)w; c.imageExtent.height = (uint32_t)h; c.imageExtent.depth = 1;
+        pass_end(); cmd_begin();
+        VkImageLayout was = vt->layout;
+        if (was == VK_IMAGE_LAYOUT_UNDEFINED) continue;
+        vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        vkCmdCopyImageToBuffer(R.cmd, vt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_pick[k].buf, 1, &c);
+        vt_layout(vt, was);
+        g_pick[k].t = t; g_pick[k].level = level; g_pick[k].serial = R.serial + 1; g_pick_pending++;      /* (the submission this command buffer becomes) */
+        {   static int said; if (!said++) printf("nvn_vk: the picture of what is under the hand (%dx%d format 0x%x) goes back to the memory the game reads\n", t->b.width, t->b.height, t->b.format); }
+    }
+    g_pick_ndrawn = 0;
+}
 static void rt_note_cpu_read_vk(Tex *t, int level) {     /* a colour target of this batch in memory the CPU reads: back at the batch's end */
+    if (pick_target(t)) { pick_note(t, level); return; }
     if (!t->cpu_read || t->game_inval || !nvn_front_rt_cpu_format(t->b.format)) return;
     for (int i = 0; i < g_cpurt_n; i++) if (g_cpurt[i].t == t && g_cpurt[i].level == level) return;
     if (g_cpurt_n == 32) rt_copy_back_vk();
@@ -4228,7 +4566,7 @@ static void rt_note_cpu_read_vk(Tex *t, int level) {     /* a colour target of t
 }
 static void vk_read_texels(void *arg) {
     ReadJob *j = arg;
-    if (!V.alive || !j->tex || j->tex->dead) return;
+    if (!V.alive || !j->tex || j->tex->gone) return;
     if (j->to_pool) { nvn_vk_missing("nvnTextureInvalidateTexels (rendered texels written back into the texture's pool memory)"); return; }
     CB_WHY(CBW_TEX, 0, 0); cb_sync();
     read_region(j->tex, j->has_view ? &j->view : NULL, j->region, j->out, j->row_stride, j->image_stride);
@@ -4237,7 +4575,7 @@ int album_movie_push_frame(const uint8_t *rgba, int w, int h, int stride, int bo
 static void vk_present_movie(void *arg) {
     PresentJob *j = arg;
     Tex *t = j->win && j->index >= 0 && j->index < j->win->count ? j->win->tex[j->index] : NULL;
-    if (!V.alive || !t || t->dead || t->b.width <= 0 || t->b.height <= 0) return;
+    if (!V.alive || !t || t->gone || t->b.width <= 0 || t->b.height <= 0) return;
     VTex *vt = vt_get(t);
     int w = vt->rs ? t->b.width : vt->w, h = vt->rs ? t->b.height : vt->h, r[6] = {0, 0, 0, w, h, 1}, bgr = vt->fmt == VK_FORMAT_B8G8R8A8_UNORM || vt->fmt == VK_FORMAT_B8G8R8A8_SRGB;      /* track O: read_region takes the game's rectangle */
     if (vt->bpb != 4 || vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { nvn_vk_missing("nvnQueuePresentTexture to the movie maker's window with a window texture that is not 8-bit RGBA"); return; }
@@ -4250,6 +4588,7 @@ static void vk_present_movie(void *arg) {
     free(px);
 }
 static void blit_tex(Tex *s, const View *sv, const int *sr, Tex *d, const View *dv, const int *dr, int linear) {
+    asd_plain(s); asd_plain(d);
     if (s->alias_from) { vt_get(s); alias_refresh_vk(s, 0); }
     VTex *vs = vt_get(s), *vd = vt_get(d);
     VkImageBlit b;
@@ -4410,8 +4749,8 @@ static void exec(const Cmd *m, int depth) {
         int n = (int)a[0] < 8 ? (int)a[0] : 8, nn = 0;
         TargetRef nc[8], nd;
         memset(nc, 0, sizeof nc); memset(&nd, 0, sizeof nd);
-        for (int i = 0; i < n; i++) if (col[i].tex && !col[i].tex->dead) { nc[i] = col[i]; nn = i + 1; }
-        if (dep->tex && !dep->tex->dead) nd = *dep;
+        for (int i = 0; i < n; i++) if (col[i].tex && !col[i].tex->gone) { nc[i] = col[i]; nn = i + 1; }
+        if (dep->tex && !dep->tex->gone) nd = *dep;
         /* the same targets again: the pass goes on. The game sets them before each group of draws: ~100 pass ends a frame on
          * the 70-Mii island, and the 2x2 pass of its 1135 small draws took half of the GPU time in 68 pieces (2026-11-03) */
         if (R.in_pass && nn == R.ncol && !memcmp(nc, R.col, sizeof nc) && !memcmp(&nd, &R.depth, sizeof nd)) {
@@ -4554,8 +4893,9 @@ static void exec(const Cmd *m, int depth) {
         R.frame_clears++; nvn_front_count(2, 1);
         break;
     }
+    /* LTD 2026-12-25: when the ring starts over while a draw is prepared (its textures are uploaded through the ring), what the draw was given before lies in the old lap and was overwritten before the draw was even submitted (183 times on one visit to the island: a hang or a black picture). The draw is prepared once more: everything is then in the new lap */
     case OP_DRAW_ARRAYS:
-        { LONG64 t0 = tk(); int ok = draw_prepare((unsigned)a[0]); g_tm[8] += tk() - t0;
+        { LONG64 t0 = tk(), rw; int ok, again = 0; do { rw = R.ring_wraps; ok = draw_prepare((unsigned)a[0]); } while (ok && rw != R.ring_wraps && ++again < 4); g_tm[8] += tk() - t0;
           if (ltd_cap_now()) { char tb[300]; ltd_cap_target(tb, sizeof tb); printf("ltd_cap: f%lld DRAW arrays prim %u count %u inst %u ok %d | %s\n", (long long)nvn_front_frame_next(), (unsigned)a[0], (unsigned)a[2], (unsigned)a[4], ok, tb); } { int dtag = nvn_front_draw_tag(); if (dtag) dt_vk(dtag, nvn_front_draw_tag_next(), ok, m, 0, NULL); } if (!ok) { R.frame_skipped++; nvn_front_count(1, 1); break; } }
         if (D.has_ckpt) ckpt_mark(0, (unsigned)a[0], (uint32_t)a[2], (uint32_t)a[4], (uint32_t)a[1], 0, 0);
         vkCmdDraw(R.cmd, (uint32_t)a[2], (uint32_t)a[4], (uint32_t)a[1], (uint32_t)a[3]);
@@ -4565,13 +4905,15 @@ static void exec(const Cmd *m, int depth) {
         unsigned t = (unsigned)a[1] < 3 ? (unsigned)a[1] : 1;
         int count = (int)a[2];
         if (count <= 0 || !a[3]) { int dtag = nvn_front_draw_tag(); if (dtag) dt_vk(dtag, nvn_front_draw_tag_next(), 0, m, 0, NULL); R.frame_skipped++; nvn_front_count(1, 1); break; }
-        if (t == 0 && !D.has_iu8) { nvn_vk_missing("8-bit indices on a GPU without VK_EXT_index_type_uint8"); break; }
         BufRef ib;
-        buf_ref(a[3], (uint64_t)count << t, (uint64_t)1 << t, &ib);    /* before the draw is prepared: a ring wrap submits */
-        { LONG64 t0 = tk(); int ok = draw_prepare((unsigned)a[0]); g_tm[8] += tk() - t0;
+        const int widen = t == 0 && !D.has_iu8;
+        { LONG64 t0 = tk(), rw; int ok, again = 0; do { rw = R.ring_wraps;                   /* before the draw is prepared: a ring wrap submits */
+            if (widen) index8_ref(a[3], (uint32_t)count, prim_restarts((unsigned)a[0]), &ib);
+            else buf_ref(a[3], (uint64_t)count << t, (uint64_t)1 << t, &ib);
+          ok = draw_prepare((unsigned)a[0]); } while (ok && rw != R.ring_wraps && ++again < 4); g_tm[8] += tk() - t0;
           if (ltd_cap_now()) { char tb[300]; ltd_cap_target(tb, sizeof tb); printf("ltd_cap: f%lld DRAW elements prim %u count %d inst %u ok %d | %s\n", (long long)nvn_front_frame_next(), (unsigned)a[0], count, (unsigned)a[6], ok, tb); }
           { int dtag = nvn_front_draw_tag(); if (dtag) dt_vk(dtag, nvn_front_draw_tag_next(), ok, m, 1, &ib); } if (!ok) { R.frame_skipped++; nvn_front_count(1, 1); break; } }
-        vkCmdBindIndexBuffer(R.cmd, ib.buf, ib.off, t == 0 ? VK_INDEX_TYPE_UINT8_EXT : t == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+        vkCmdBindIndexBuffer(R.cmd, ib.buf, ib.off, t == 1 || widen ? VK_INDEX_TYPE_UINT16 : t == 0 ? VK_INDEX_TYPE_UINT8_EXT : VK_INDEX_TYPE_UINT32);
         if (D.has_ckpt) ckpt_mark(1, (unsigned)a[0], (uint32_t)count, (uint32_t)a[6], 0, (int32_t)a[4], t);
         vkCmdDrawIndexed(R.cmd, (uint32_t)count, (uint32_t)a[6], 0, (int32_t)a[4], (uint32_t)a[5]);
         R.frame_draws++; g_cmd_draws++; nvn_front_count(0, 1);
@@ -4582,7 +4924,7 @@ static void exec(const Cmd *m, int depth) {
         Tex *t = P(a[0]);
         View v;
         int r[6];
-        if (!t || t->dead || !a[3]) break;
+        if (!t || t->gone || !a[3]) break;
         memcpy(&v, blob, sizeof v); memcpy(r, blob + 24, 24);
         CB_WHY(CBW_TEX, a[3], 0); cb_sync();
         if (g_cb_nkept) cb_kept_all(3);
@@ -4594,7 +4936,7 @@ static void exec(const Cmd *m, int depth) {
         Tex *s = P(a[0]), *d = P(a[3]);
         View sv, dv;
         int sr[6], dr[6];
-        if (!s || !d || s->dead || d->dead) break;
+        if (!s || !d || s->gone || d->gone) break;
         memcpy(&sv, blob, sizeof sv); memcpy(sr, blob + 24, 24); memcpy(&dv, blob + 48, sizeof dv); memcpy(dr, blob + 72, 24);
         if (a[6] & 4) { dr[0] += dr[3]; dr[3] = -dr[3]; }
         if (a[6] & 8) { dr[1] += dr[4]; dr[4] = -dr[4]; }
@@ -4605,7 +4947,7 @@ static void exec(const Cmd *m, int depth) {
     }
     case OP_DOWNSAMPLE: {
         Tex *s = P(a[0]), *d = P(a[1]);
-        if (!s || !d || s->dead || d->dead) break;
+        if (!s || !d || s->gone || d->gone) break;
         int sr[6] = {0, 0, 0, s->b.width, s->b.height, 1}, dr[6] = {0, 0, 0, d->b.width, d->b.height, 1};
         blit_tex(s, NULL, sr, d, NULL, dr, 0);
         break;
@@ -4615,7 +4957,7 @@ static void exec(const Cmd *m, int depth) {
         View v;
         int r[6];
         Fmt f;
-        if (!t || t->dead) break;
+        if (!t || t->gone) break;
         memcpy(&v, blob, sizeof v); memcpy(r, blob + 24, 24);
         int level = (v.set & 0x81) == 0x81 ? v.lvl0 : 0, layer = (v.set & 0x82) == 0x82 ? v.lay0 : 0;
         int whole = a[6] || (r[0] == 0 && r[1] == 0 && r[2] == 0 && r[3] >= lvl_(t->b.width, level) && r[4] >= lvl_(t->b.height, level));
@@ -4657,6 +4999,7 @@ static void vk_submit(void *arg) {
     if (!V.alive) return;                          /* after the shutdown at exit: the device is gone */
     prewarm_wait();
     LONG64 t0 = tk();
+    pick_land(1);
     cb_batch_start();                              /* what the last batch's dispatches wrote is kept, or in guest memory, before this batch reads it */
     g_cb_batch++;
     if (g_cb_nkept) cb_kept_age();
@@ -4675,30 +5018,42 @@ static void vk_submit(void *arg) {
       nvn_front_racechk(j->handles, j->count, 2); }
     nvn_front_batch_snap(j, 0);
     if (blog) { LARGE_INTEGER fq; QueryPerformanceFrequency(&fq); if (nvn_front_frame_next() % 300 < 3) printf("batchlog: frame %lld lists %d draws %lld dispatches %lld scan wait %.2f ms replay %.2f ms\n", (long long)nvn_front_frame_next(), j->count, (long long)(R.frame_draws - bl_d), (long long)(R.dispatches - bl_c), (double)(bl_t1 - bl_t0) * 1000.0 / (double)fq.QuadPart, (double)(tk() - bl_t1) * 1000.0 / (double)fq.QuadPart); }
+    if (g_pick_ndrawn) pick_stage();
     cb_batch_end();
     if (g_cpurt_n) rt_copy_back_vk();               /* issue #12: CPU-read targets drawn in this batch, back into guest memory */
     g_tm[7] += t1 - t0; g_tm[3] += tk() - t1;
     nvn_front_count(3, 1);
 }
 static void vk_submit_async(void *arg) { SubmitJob *j = arg; j->handles = (const uint64_t *)(j + 1); vk_submit(j); }
-static void vk_idle(void) { if (V.alive) { cb_poll(); nvn_front_take_dead(vk_drop); } }
+static void vk_idle(void) { if (V.alive) { cb_poll(); pick_land(1); nvn_front_take_dead(vk_drop); } }
 static void vk_housekeeping(void *arg) { (void)arg; if (V.alive) nvn_front_take_dead(vk_drop); }
 static void vk_flush(void *arg) { (void)arg; if (V.alive) cmd_submit(NULL, NULL); }
 static void vk_finish(void *arg) { (void)arg; if (V.alive) cmd_wait_all(); }
 static void vk_fence(void *arg) { SyncJob *j = arg; if (j->o->dead || !V.alive) return; j->o->s = (void *)(uintptr_t)(cmd_submit(NULL, NULL) + 1); }
+/* ONE FRAME IN FLIGHT, as on OpenGL (nvn_gl.c job_sync_wait; LTD 2026-12-26). The game sends a frame only when the fence of the frame
+ * before has passed: on the console that frees the memory the GPU read. Here the render thread has copied all of it when it reaches
+ * the wait, so the GPU may still be at work on that frame: the wait is for the one before it, and the GPU draws one frame while the
+ * next is replayed. Compute results still pending for guest memory are waited for as before. LTD_VK_EARLY_FENCE=0: the full wait. */
+static uint64_t g_pres_serial[2];                  /* the submissions that ended the last two presented frames, [0] the newer */
+static LONG64 g_ef_early, g_ef_full;
+static int early_fence_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("LTD_VK_EARLY_FENCE"); on = !(e && e[0] == '0'); } return on; }
 static void vk_sync_wait(void *arg) {
     SyncJob *j = arg;
     uint64_t want = (uint64_t)(uintptr_t)j->o->s;
     if (!want || !V.alive) { j->result = 3; return; }       /* never fenced */
     want--;
-    if (want <= R.done) { j->result = 0; return; }
+    if (want <= R.done) { pick_land(0); j->result = 0; return; }
+    if (early_fence_on() && j->timeout && g_pres_serial[1] && want > g_pres_serial[1]) {
+        if (g_cb_pending && g_cb_serial <= want && g_cb_serial > g_pres_serial[1]) g_ef_full++;
+        else { want = g_pres_serial[1]; g_ef_early++; if (want <= R.done) { cb_poll(); pick_land(0); j->result = 1; return; } }
+    }
     for (int i = 0; i < NSLOT; i++) {
         Slot *s = &R.slot[i];
         if (!s->pending || s->serial != want) continue;
         LONG64 tw0 = tk();
         VkResult r = vkWaitForFences(V.device, 1, &s->fence, VK_TRUE, j->timeout);
         if (g_tl_t0 && j->timeout) { LONG64 now = tk(); g_tl_sum[3]++; g_tl_sum[4] += now - tw0; g_tl_sum[5] += now - g_tl_t0; }
-        if (r == VK_SUCCESS) { if (s->serial > R.done) R.done = s->serial; j->result = 1; cb_poll(); } else j->result = r == VK_TIMEOUT ? 2 : 3;
+        if (r == VK_SUCCESS) { if (s->serial > R.done) R.done = s->serial; j->result = 1; cb_poll(); pick_land(0); } else j->result = r == VK_TIMEOUT ? 2 : 3;
         return;
     }
     j->result = 0;                                  /* its command buffer was reused: finished long ago */
@@ -5042,7 +5397,7 @@ static void vk_present2(void *arg, int progress) {
     LONG64 t_present = tk();
     LONG64 tp[8] = {0, 0, 0, 0, 0, 0, 0, 0};      /* round 17: the present job timed in parts ("nvn_vk_presentlong:"): after the barrier, before / after the kept present of the last frame, after the acquire, after the blit's submission, after the present call, after the front end's frame end */
     Tex *t = j->win && j->index >= 0 && j->index < j->win->count ? j->win->tex[j->index] : NULL;
-    VTex *vt = t && !t->dead ? t->vk : NULL;
+    VTex *vt = t && !t->gone ? t->vk : NULL;
     LONG64 frame = nvn_front_frame_next();
     if (vt && t->alias_from && !progress) { alias_refresh_vk(t, 1); vt = t->vk; }
     if (g_probe_n && !progress) {                  /* TEST (SSBU_VK_UILOG): the centre texels of every colour target of the logged frame, and the window texture */
@@ -5050,7 +5405,7 @@ static void vk_present2(void *arg, int progress) {
         for (int k = 0; k < g_probe_n; k++) {
             Tex *pt = g_probe_tex[k];
             uint8_t px[256];
-            if (!pt || pt->dead || !pt->vk || ((VTex *)pt->vk)->decode || ((VTex *)pt->vk)->expand || ((VTex *)pt->vk)->samples > 1 || ((VTex *)pt->vk)->bpb > 8) continue;
+            if (!pt || pt->gone || !pt->vk || ((VTex *)pt->vk)->decode || ((VTex *)pt->vk)->expand || ((VTex *)pt->vk)->samples > 1 || ((VTex *)pt->vk)->bpb > 8) continue;
             int bpb = ((VTex *)pt->vk)->bpb, rr[6] = {pt->b.width / 2 - 1, pt->b.height / 2 - 1, 0, 3, 3, 1};
             if (pt->b.width < 3 || pt->b.height < 3) continue;
             memset(px, 0xee, sizeof px);
@@ -5246,7 +5601,7 @@ swap: ;
         overlay_draw(index);
         image_barrier(V.images[index], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         tp[3] = tk();
-        cmd_submit(acq, rend);
+        { uint64_t ps = cmd_submit(acq, rend); if (!progress) { g_pres_serial[1] = g_pres_serial[0]; g_pres_serial[0] = ps; } }
         tp[4] = tk();
         VkPresentInfoKHR pr = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pr.waitSemaphoreCount = 1; pr.pWaitSemaphores = &rend; pr.swapchainCount = 1; pr.pSwapchains = &V.swapchain; pr.pImageIndices = &index;
@@ -5329,7 +5684,8 @@ swap: ;
         }
         if (g_cb_keep > 0) {
             static LONG64 lh, lf, lfb, ll[5], llb;
-            printf("nvn_vk_cbkeep: frames %lld..%lld per frame: %.1f dispatch targets taken from a kept buffer (no copy), %.1f filled from guest memory (%.0f KB), landings: %.2f unused for two batches, %.2f read of an overlapping range, %.2f other extent, %.2f guest-memory command, %.2f the game wrote into the range (%.0f KB copied back; all landings so far %.1f ms of the render thread, the longest %.2f ms; so far %lld through a GPU copy, %lld of them made to finish early, %lld dropped unwritten; %lld ranges read by a draw or dispatch straight from a kept buffer) | kept now %d | write check %s: so far %lld takes of a range that is not write-watched, %lld words the game had changed at a landing (%lld also changed by compute) | SSBU_VK_CBKEEP=%d: trapped accesses so far: %lld reads, %lld writes (%lld of them by the render thread), %lld ranges that could not be protected\n",
+            { static LONG64 e0, f0; printf("nvn_vk_fence: frames %lld..%lld per frame: %.2f waits over with the frame before, %.2f full ones (compute results pending)\n", (long long)frame - 300, (long long)frame, (double)(g_ef_early - e0) / 300.0, (double)(g_ef_full - f0) / 300.0); e0 = g_ef_early; f0 = g_ef_full; }
+    printf("nvn_vk_cbkeep: frames %lld..%lld per frame: %.1f dispatch targets taken from a kept buffer (no copy), %.1f filled from guest memory (%.0f KB), landings: %.2f unused for two batches, %.2f read of an overlapping range, %.2f other extent, %.2f guest-memory command, %.2f the game wrote into the range (%.0f KB copied back; all landings so far %.1f ms of the render thread, the longest %.2f ms; so far %lld through a GPU copy, %lld of them made to finish early, %lld dropped unwritten; %lld ranges read by a draw or dispatch straight from a kept buffer) | kept now %d | write check %s: so far %lld takes of a range that is not write-watched, %lld words the game had changed at a landing (%lld also changed by compute) | SSBU_VK_CBKEEP=%d: trapped accesses so far: %lld reads, %lld writes (%lld of them by the render thread), %lld ranges that could not be protected\n",
                    (long long)frame - 300, (long long)frame, (double)(g_ck_hits - lh) / 300.0, (double)(g_ck_fills - lf) / 300.0, (double)(g_ck_fill_bytes - lfb) / 300.0 / 1024.0, (double)(g_ck_land[0] - ll[0]) / 300.0, (double)(g_ck_land[1] - ll[1]) / 300.0,
                    (double)(g_ck_land[2] - ll[2]) / 300.0, (double)(g_ck_land[3] - ll[3]) / 300.0, (double)(g_ck_land[4] - ll[4]) / 300.0, (double)(g_ck_land_bytes - llb) / 300.0 / 1024.0, (double)g_ck_land_tk * 1000.0 / (double)fq.QuadPart, (double)g_ck_land_max * 1000.0 / (double)fq.QuadPart, (long long)g_ck_async, (long long)g_ck_async_forced, (long long)g_ck_dropped, (long long)g_ck_drawn, g_cb_nkept, g_cb_ww > 0 ? "on" : "off", (long long)g_ck_unwatched, (long long)g_ck_gwords, (long long)g_ck_conflicts,
                    g_cb_keep, (long long)g_cg_reads, (long long)g_cg_writes, (long long)g_cg_render, (long long)g_ck_guard_fail);
@@ -5401,7 +5757,7 @@ swap: ;
 void nvn_vk_shot_job(void *arg) {
     PresentJob *j = arg;
     Tex *t = j->win && j->index >= 0 && j->index < j->win->count ? j->win->tex[j->index] : NULL;
-    VTex *vt = t && !t->dead ? t->vk : NULL;
+    VTex *vt = t && !t->gone ? t->vk : NULL;
     if (j->shot_fight && vt) { char path[300]; const char *dir = getenv("SSBU_SHOT_DIR"); snprintf(path, sizeof path, "%s%sfight_%05d.bmp", dir ? dir : "", dir ? "/" : "", j->shot_fight); save_bmp_vk(path, vt); printf("shot: fight frame %d saved from window texture %d (pipe, not presented again)%c", j->shot_fight, j->index, 10); }
 }
 const RBackend rb_vk = {"vk", vk_submit, vk_submit_async, vk_present, vk_present_movie, vk_fence, vk_sync_wait, vk_server_wait, vk_sync_drop, vk_flush, vk_finish, vk_write_texels, vk_read_texels, vk_housekeeping,

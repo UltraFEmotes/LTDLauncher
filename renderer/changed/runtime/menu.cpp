@@ -231,8 +231,8 @@ static bool SDLCALL menu_sdl_watch(void *user, SDL_Event *e) {
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: {
         int down = e->type == SDL_EVENT_KEY_DOWN;
-        if (down && (e->key.scancode == SDL_SCANCODE_F1 || e->key.scancode == SDL_SCANCODE_AC_BACK)) { if (!e->key.repeat) menu_request_toggle(); return true; }      /* AC_BACK: Android's Back */
-        if (down && e->key.scancode == SDL_SCANCODE_F2) { if (!e->key.repeat) InterlockedIncrement(&g_stats_req); return true; }      /* the stats overlay */
+        if (down && (e->key.scancode == SDL_SCANCODE_F1 || e->key.scancode == SDL_SCANCODE_AC_BACK)) { if (!e->key.repeat && menu_enabled() > 1) menu_request_toggle(); return true; }      /* AC_BACK: Android's Back */
+        if (down && e->key.scancode == SDL_SCANCODE_F2) { if (!e->key.repeat && menu_enabled() > 1) InterlockedIncrement(&g_stats_req); return true; }      /* the stats overlay */
         int vk = sdl_vk(e->key.scancode);
         if (osk_up()) {                              /* the keyboard takes these as display.c's window procedure hands them on Windows */
             if (down && vk == VK_BACK) osk_key(WM_CHAR, 8);
@@ -270,7 +270,7 @@ static bool SDLCALL menu_sdl_watch(void *user, SDL_Event *e) {
 }
 /* display.c (Linux / macOS), window thread: the window is made / once per turn of its event loop (at least every 8 ms) */
 extern "C" void menu_sdl_attach(void *window) {
-    if (menu_enabled() < 2 || !window) return;
+    if (!window) return;                             /* also with the menu off: the on-screen keyboard gets its typing from here */
     g_sdl_win = (SDL_Window *)window;
     float d = SDL_GetWindowPixelDensity(g_sdl_win);
     if (d > 0.0f) g_sdl_density = d;

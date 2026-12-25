@@ -1,5 +1,25 @@
 # What's new
 
+## LTDLauncher 0.3.1
+
+A speed update for Windows and Linux, made for slower PCs.
+
+**Faster**
+
+* **The island runs smoother.** Our test PC has a small graphics chip built into the processor (Ryzen 5 3550H with Vega 8). On Windows, its island went from about 10 to about 16 frames per second. How much you get depends on your PC.
+* **Faster loading on Windows.** On the same PC the island is there after about 75 seconds instead of 120.
+
+**Fixed**
+
+* **Names show when you point at a place,** from any distance, just like on the Switch. Press A to go inside.
+* The game could freeze or show black pictures when many new things came on screen at once.
+* On Linux you can type names with the keyboard again.
+* Some mods with code could crash the game. The mods do not have to change.
+
+**Update:** close the launcher. Unpack the download over your LTDLauncher folder. Your game, islands and mods stay. On Linux, run `linux/install.sh` again with the same files as before. Only the changed parts are built, which takes a few minutes.
+
+LTDSDK stays at 0.3.0.
+
 ## LTDLauncher 0.3.0
 
 An update for the launcher, on Windows and Linux.

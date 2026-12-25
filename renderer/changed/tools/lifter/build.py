@@ -168,7 +168,7 @@ def cmd_compile(jobs, force):
 # The lifted game code lives in ssbu_game.dll, linked only when obj\ changes; the exe holds just the
 # host runtime, so the edit-link-run loop costs a couple of seconds (see game_shim.c, gamedll.c).
 GAME_DLL = os.environ.get('RECOMP_DLL', 'libtomodachi_game.so' if TARGET_ANDROID else 'tomodachi_game' + ('.dylib' if TARGET_MACOS else '.so' if TARGET_LINUX else '.dll'))
-HOST_FLAGS = ['-O1', '-g', '-w', '-fno-strict-aliasing', '-I', HERE, '-I', GEN, '-Dfn_table=(*game_fn_table_p)', '-Dfn_table_count=(*game_fn_table_count_p)',
+HOST_FLAGS = (['-include', os.path.join(HERE, 'ltd_log.h')] if sys.platform == 'win32' else []) + ['-O1', '-g', '-w', '-fno-strict-aliasing', '-I', HERE, '-I', GEN, '-Dfn_table=(*game_fn_table_p)', '-Dfn_table_count=(*game_fn_table_count_p)',
               '-Ddyn_syms=(*game_dyn_syms_p)', '-Ddyn_sym_count=(*game_dyn_sym_count_p)', '-DGAME_DLL_NAME="%s"' % GAME_DLL,
               '-I', os.path.join(os.environ.get('SDL3_ROOT', os.path.join(HERE, '..', 'reference', 'upstream', 'SDL3-3.4.18-VC', 'SDL3-3.4.18')), 'include'),
               '-I', os.path.join(os.environ.get('VULKAN_HEADERS', os.path.join(HERE, '..', 'reference', 'upstream', 'Vulkan-Headers')), 'include')]      # Khronos headers for nvn_vk.c (track V)
@@ -223,7 +223,8 @@ elif TARGET_POSIX:
     HOST_SOURCES = [n for n in HOST_SOURCES if n != 'net_relay.c'] + ['plat_posix.c', 'plat_mf.c', 'net_off.c']
     LIBS = pkg('--libs') + ['-lGL', '-lm', '-ldl', '-lpthread']      # libGL: the OpenGL front end is linked (not used)
     if TARGET_MACOS:                                     # OpenGL is a system framework; dl / pthread are in libSystem
-        LIBS = pkg('--libs') + ['-framework', 'OpenGL', '-lm']
+        LIBS = pkg('--libs') + ['-framework', 'OpenGL', '-framework', 'CoreFoundation', '-lm']
+        HOST_SOURCES.append('mac_main.c')                # main: the window on the first thread, the program on another
     # U2 (plan/phases/U2_menu_linux.md): the settings menu on Linux / macOS too: menu.cpp's own SDL branch, plat/windows.h
     # (C++-safe), the same Vulkan pass; the C++ library for ImGui's static locals
     CXX_FLAGS = CXX_FLAGS + PLAT_FLAGS + ['-I', os.path.join(HERE, 'plat')] + pkg('--cflags')
@@ -322,6 +323,14 @@ def build_game_dll():
     if data_objs is None:
         return 1
     objs = sorted(os.path.join(OBJ, n) for n in os.listdir(OBJ) if n.endswith('.obj')) + data_objs
+    if TARGET_MACOS and os.uname().machine == 'arm64':        # room for hooks, in the middle: every function must reach it
+        src, room = os.path.join(HERE, 'fighter_sdk', 'hook_islands.c'), os.path.join(data_dir, 'hook_islands.obj')
+        if not os.path.exists(room) or os.path.getmtime(room) < os.path.getmtime(src):
+            r = subprocess.run([CLANG, '-c', '-O1', src, '-o', room] + PLAT_FLAGS, capture_output=True, text=True, errors='replace')
+            if r.returncode:
+                print('FAILED hook_islands.c\n' + r.stdout + r.stderr)
+                return 1
+        objs.insert(len(objs) // 2, room)
     newest = max(os.path.getmtime(o) for o in objs)
     if os.path.exists(dll) and os.path.exists(lib) and os.path.getmtime(dll) >= newest:
         return 0
@@ -352,8 +361,8 @@ def compile_host(job):
     src, obj = job
     flags = CXX_FLAGS if src.endswith('.cpp') else HOST_FLAGS
     flags = flags + os.environ.get('RECOMP_HOST_DEFS', '').split()      # LTD: e.g. -DLTD_NO_QA_TAIL for the launcher's fixed host (its own RECOMP_EXE object folder)
-    if TARGET_ANDROID and os.path.basename(src) == 'boot.c':
-        flags = flags + ['-Dmain=tomo_main']        # android_main.c's SDL_main calls it
+    if (TARGET_ANDROID or TARGET_MACOS) and os.path.basename(src) == 'boot.c':
+        flags = flags + ['-Dmain=tomo_main']        # android_main.c's SDL_main / mac_main.c's main calls it
     r = subprocess.run([CLANG, '-c'] + flags + [src, '-o', obj], capture_output=True, text=True, errors='replace')
     return src, r.returncode, (r.stdout + r.stderr)[-3000:]
 
@@ -405,7 +414,7 @@ def cmd_link(host_only=False):
         objs.append(obj)
         if not os.path.exists(obj) or os.path.getmtime(obj) < max(os.path.getmtime(src), newest_dep, newest_vk if n == 'nvn_vk.c' else 0,
                                                                        os.path.getmtime(os.path.join(HERE, 'plat_mf.c')) if n == 'mf_ffmpeg.c' else 0,   # mf_ffmpeg.c includes plat_mf.c
-                                                                       os.path.getmtime(os.path.join(HERE, 'skyline.c')) if n == 'nnro.c' else 0):   # nnro.c includes skyline.c
+                                                                       max([os.path.getmtime(os.path.join(HERE, 'skyline.c'))] + [e.stat().st_mtime for e in os.scandir(os.path.join(HERE, 'fighter_sdk')) if e.is_file()]) if n == 'nnro.c' else 0):   # nnro.c includes skyline.c and fighter_sdk's files
             jobs.append((src, obj))
     for src in CXX_SOURCES:                          # U1: the settings menu (C++); imgui's own files depend on their source and menu_imconfig.h only
         obj = os.path.join(objdir, os.path.splitext(os.path.basename(src))[0] + '_cxx.obj')

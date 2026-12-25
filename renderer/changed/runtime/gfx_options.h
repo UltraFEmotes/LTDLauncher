@@ -2,7 +2,7 @@
 #ifndef GFX_OPTIONS_H
 #define GFX_OPTIONS_H
 typedef struct {
-    char path[260];
+    char path[MAX_PATH];                   /* what opt_path writes: 260 on Windows, 1024 on Linux and macOS (plat/windows.h); macOS aborts on a size above the buffer */
     int renderer;            /* 0 always Vulkan, 1 OpenGL, 2 auto (default: OpenGL on NVIDIA, else Vulkan)   env SSBU_RENDERER=vk|gl wins */
     int window_mode;         /* 0 windowed, 1 borderless (desktop size), 2 fullscreen (borderless, topmost, covering the monitor) */
     int width, height;       /* client size of the windowed mode */

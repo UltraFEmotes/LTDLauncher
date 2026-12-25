@@ -1916,87 +1916,6 @@ static int isle_ground(uint64_t cam, float sx, float sy, float out[2]) {     /* 
     out[0] = p[0] + k * d[0]; out[1] = p[2] + k * d[2];
     return k > 0.0f;
 }
-/* GOING INTO BUILDINGS (LTD 2026-12-25; the owner: "you have to fully zoom in to enter"). On the island the game asks 0x71006c748c
- * every frame for the building to go into. Zoomed in all the way that is, once A is pressed, the one at the ring on the ground
- * (0x71006c7da8: a ball of 0.45 + s3 at a place). At the other zoom steps ([0x71019f31c0() + 324] = 1, 2) there is no ring, and it only takes a building
- * tapped on the console's touch screen: with buttons, keys or the mouse nothing was ever found. Now, when A goes down there, the
- * same search follows the hand's line of sight from 5 above the ground down to it (the buildings' cursor shapes: -1..5) and takes
- * the first building it meets; when there is none, once more with a wider ball (12, then 18 points of the 1280 x 720 screen), and
- * then for one just behind the hand (the doorstep). Then 0x7101fa3838(last chosen, this one) says whether to go in: zoomed out only at the second press, the
- * first opens the roof; asked twice, one press goes in. (Which things count: kind 1, a building, as for a tap (0x71006c7d20), or one
- * that opens and closes (0x710010ec10), which is all the ring looks for: houses come to it another way.) TOMO_ENTER_ZOOMED=0: both as on the console. */
-static ImportFn g_enter, g_which_building;
-static float g_hand_line[7];                       /* the hand in the middle: the camera's place, the direction, the ground's height */
-static volatile LONG g_hand_tick;
-static void hand_line(uint64_t cam) {
-    const float *p = (const float *)(uintptr_t)(cam + 0x38), *t = (const float *)(uintptr_t)(cam + 0x44);
-    for (int i = 0; i < 3; i++) { g_hand_line[i] = p[i]; g_hand_line[3 + i] = t[i] - p[i]; }
-    g_hand_line[6] = t[1];
-    InterlockedExchange(&g_hand_tick, (LONG)(GetTickCount() | 1));
-}
-static volatile LONG g_a_downs, g_a_tick;          /* how often A went down, and when last (nnhid.c, the first player: keys, pad and mouse) */
-void tomo_a_button(int down) {
-    static int was;
-    if (down && !was) { InterlockedExchange(&g_a_tick, (LONG)GetTickCount()); InterlockedIncrement(&g_a_downs); }
-    was = down;
-}
-static int building_at(Ctx *c, const float at[3], float wider, uint64_t *out) {
-    uint64_t hit[4] __attribute__((aligned(16))) = {0}, up[2] = {~0ull, 0}, not_up[2] = {0x7103223450ull, 0};
-    Ctx save = *c;
-    c->x[8] = (uint64_t)(uintptr_t)hit;
-    for (int i = 0; i < 3; i++) c->v[i].f[0] = at[i];
-    c->v[3].f[0] = wider;
-    call_guest(c, 0x71006c7da8ull);
-    *c = save;
-    if (!(uint8_t)hit[2]) return 0;
-    uint64_t b = guest_fn(c, 0x710010f140ull, (uint64_t)(uintptr_t)hit, 0, 0, 0, 0);
-    if (!b || rd64(b) >> 63 || (guest_fn(c, 0x71006c7d20ull, b, 1, 0, 0, 0) != b && !(guest_fn(c, 0x710010ec10ull, b, 0, 0, 0, 0) & 1))) return 0;
-    *out = rd64(b);
-    save = *c;                                     /* a part of a building: the whole one, as the game's own search ends */
-    c->x[8] = (uint64_t)(uintptr_t)up; c->x[0] = (uint64_t)(uintptr_t)out; c->x[1] = (uint64_t)(uintptr_t)not_up;
-    call_guest(c, 0x71005f0790ull);
-    *c = save;
-    if (up[0] >> 63 == 0) *out = up[0];
-    return 1;
-}
-static int handle_alive(uint64_t h) {              /* the game's own check of a handle: its table has the same number in that place */
-    uint64_t table = rd64(0x710396c778ull), list = table ? rd64(table + 8) : 0, at = h >> 32;
-    return !(h >> 63) && list && at < (uint32_t)rd64(table) && (uint32_t)(rd64(list + at * 16) >> 32) == (uint32_t)h;
-}
-static void which_building_hook(Ctx *c, void *user) {
-    static LONG seen; static DWORD last;
-    uint64_t out = c->x[8]; (void)user;            /* (the building's handle goes there; its upper half is negative: none) */
-    g_which_building(c);
-    LONG downs = g_a_downs; DWORD now = GetTickCount();
-    int pressed = downs != seen && now - last < 1500 && now - (DWORD)g_a_tick < 1500;      /* (not one from before, in a building or a menu; a slow PC's frame
-                                                                                            * can take most of a second, and its press must count) */
-    seen = downs; last = now;
-    if (!pressed || rd64(out) >> 63 == 0 || !g_hand_tick || now - (DWORD)g_hand_tick > 1500 || g_hand_line[4] > -1e-3f) return;
-    uint64_t cam = guest_fn(c, 0x71019f31c0ull, 0, 0, 0, 0, 0), found = 0;
-    if (!cam || (int32_t)rd64(cam + 324) <= 0 || handle_alive(rd64(cam + 552))) return;      /* (the closest step; or a Mii is under the hand and goes first) */
-    float far_ = sqrtf(g_hand_line[3] * g_hand_line[3] + g_hand_line[4] * g_hand_line[4] + g_hand_line[5] * g_hand_line[5]);
-    const float wide = fmaxf(0.01f, far_ * 0.0092f - 0.45f), wider[4] = {0.01f, wide, far_ * 0.0138f - 0.45f, wide};      /* (a point is about far x 0.00077) */
-    const float flat = sqrtf(g_hand_line[3] * g_hand_line[3] + g_hand_line[5] * g_hand_line[5]);
-    for (int w = 0; w < 4; w++)
-        for (int n = 0; n < (w < 3 ? 12 : 3); n++) {
-            float h = w < 3 ? 5.0f - 0.5f * n : 0.0f, k = (g_hand_line[6] + h - g_hand_line[1]) / g_hand_line[4], at[3];
-            if (!(k > 0.0f) || (w && w < 3 && wider[w] <= 0.01f)) continue;
-            for (int i = 0; i < 3; i++) at[i] = g_hand_line[i] + k * g_hand_line[3 + i];
-            if (w == 3) {                          /* last, the doorstep: the hand on the ground up to 2.5 in front of a building (the game puts it there on the way out) */
-                if (!(flat > 1e-3f)) break;
-                at[1] += 1.0f; at[0] += g_hand_line[3] / flat * (1.0f + 0.75f * n); at[2] += g_hand_line[5] / flat * (1.0f + 0.75f * n);
-            }
-            if (!building_at(c, at, wider[w], &found)) continue;
-            *(uint64_t *)(uintptr_t)out = found;
-            return;
-        }
-}
-static void enter_hook(Ctx *c, void *user) {
-    Ctx keep = *c; (void)user;
-    g_enter(c);
-    if (!(uint32_t)c->x[0]) { *c = keep; g_enter(c); }
-}
-
 /* LTD 2026-12-19: where a click glides. The game picks what is under the hand in the middle, through each building's cursor
  * shape (RingCursor: y -1..5 above the ground for shops, -0.5..4.5 for houses). Gliding the GROUND point under the click to
  * the middle (isle_ground) put a building's ground point there, behind it by (height clicked) / tan(pitch): the middle's ray
@@ -2084,7 +2003,6 @@ static void isle_input_hook(Ctx *c, void *user) {   /* (work: +0 the controller,
             if (now - last > 300) since = now;
             last = now;
             if (!marked && g_seen_buttons && now - since >= 2000) { marked = 1; InterlockedExchange(&g_isle_since, (LONG)(now | 1)); input_mark("island"); tomo_timeline("island (2 s of it)"); } }
-        hand_line(cam);
         isle_mouse(cam, tgt);
     }
 }
@@ -2124,8 +2042,6 @@ static void pointer_install(void) {
     if (getenv("TOMO_MOUSE") && getenv("TOMO_MOUSE")[0] == '0') return;
     if (!tomo_hook(0x710022dce0ull, pointer_hook, &g_pointer_update)) printf("mouse: the hand pointer hook is not installed (the mouse cannot move the hand)%c", 10);
     if (!tomo_hook(0x7101bc8588ull, pen_place_hook, &g_pen_place)) printf("mouse: the pen hook is not installed (the mouse cannot paint)%c", 10);
-    if (!(getenv("TOMO_ENTER_ZOOMED") && getenv("TOMO_ENTER_ZOOMED")[0] == '0') && !(tomo_hook(0x7101fa3838ull, enter_hook, &g_enter) && tomo_hook(0x71006c748cull, which_building_hook, &g_which_building)))
-        printf("island: the building hooks are not installed (going in needs the closest zoom step)%c", 10);
     if (!tomo_hook(0x710044d090ull, isle_input_hook, &g_isle_input)) printf("mouse: the island camera hook is not installed (the mouse cannot move the island)%c", 10);
     if (!tomo_hook(0x710026dca0ull, pane_draw_hook, &g_pane_draw)) printf("mouse: the pane draw hook is not installed (button prompts cannot be clicked)%c", 10);
 }
@@ -2514,7 +2430,18 @@ typedef char tomo_ctx_prefix_is_ctx[offsetof(TomoCtx, tpidr) == offsetof(Ctx, tp
 static int mod_hook(uint64_t addr, void (*repl)(TomoCtx *, void *), void *user, TomoGuestFn *orig) {
     return hook_install(addr, (void (*)(Ctx *, void *))repl, user, (ImportFn *)orig) != 0;
 }
-static void mod_call(TomoCtx *c, uint64_t addr) { call_indirect((Ctx *)c, addr); }
+/* LTD: a mod may call with its own copy of the registers. Mods built before SDK 0.3.1 know a Ctx without its last fields (ex_addr
+ * and on), and every lifted function writes `fn` there: past the end of the copy, into the mod's stack (macOS: crash in the game
+ * right after the hook, 26 Dec 2026). Such a call runs on a whole Ctx, and the registers go back into the copy. */
+static void mod_call(TomoCtx *c, uint64_t addr) {
+    if ((Ctx *)c == current_ctx()) { call_indirect((Ctx *)c, addr); return; }
+    Ctx whole;
+    memset(&whole, 0, sizeof whole);
+    memcpy(&whole, c, offsetof(Ctx, ex_addr));
+    whole.ex_addr = ~0ull;
+    call_guest(&whole, addr);
+    memcpy(c, &whole, offsetof(Ctx, ex_addr));
+}
 static void mod_log(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);

@@ -269,6 +269,7 @@ static void gl_housekeeping(void);
 static void (*pf_job_submit)(void *), (*pf_job_present)(void *);
 static LONG64 g_joblog_frame, g_joblog_cur;
 static void joblog(void (*fn)(void *), LONG64 t); static void job_read_texels(void *arg); static void job_write_texels(void *arg); static void job_rb_land_range(void *arg); static void job_submit_async(void *arg);
+static const char *job_label(void (*f)(void *));
 static inline LONG64 pf_now(void);
 static int g_copy_views;                       /* views made as copies (tex_view_obj); none: view_copies_refresh has nothing to do */
 static inline void pf_add(int k, LONG64 t0);
@@ -4827,7 +4828,7 @@ Tex *nvn_front_alias_newest(Tex *t, long long after, int same_rw) {
     AcquireSRWLockShared(&g_tex_range_lock);
     for (size_t i = tex_range_lower(begin); i < g_tex_range_count && g_tex_ranges[i].begin == begin; i++) {
         Tex *o = g_tex_ranges[i].tex;
-        if (o == t || o->dead || !o->vk || o->vk == t->vk || o->rt_tick <= after || (best && o->rt_tick <= best->rt_tick)) continue;
+        if (o == t || (o->gone || (o->dead && g_rb != &rb_vk)) || !o->vk || o->vk == t->vk || o->rt_tick <= after || (best && o->rt_tick <= best->rt_tick)) continue;
         if (!alias_same_shape(o, t) || (same_rw && o->rw != t->rw)) continue;
         best = o;
     }
@@ -7250,6 +7251,13 @@ static uint32_t g_tgen[1 << 20], g_sgen[1 << 12];       /* bumped by a registrat
 static volatile LONG g_pool_gen = 1;
 static GLuint g_bl_buf;
 static uint32_t bl_home(uint32_t nh) { return (nh * 2654435761u) >> (32 - MX_BL_BITS); }
+/* LTD 26 Dec 2026: nvn_front_bl_scan asks for every word of a draw's constants, nearly none of which is a handle, and each question went
+ * to a random place of the 1 MB hash (6 % of the render thread on Tomodachi Life's island). One bit per handle, in 16 KB that stay in
+ * the processor's first cache, says "not one of them" first. Set and rebuilt with the hash, under the same lock. */
+static uint32_t g_bl_bits[4096];
+#define BL_BIT(nh) (((nh) * 0x9E3779B1u) >> 15)
+static void bl_bit_set(uint32_t nh) { const uint32_t b = BL_BIT(nh); g_bl_bits[b >> 5] |= 1u << (b & 31); }
+static int bl_bit(uint32_t nh) { const uint32_t b = BL_BIT(nh); return (int)(g_bl_bits[b >> 5] >> (b & 31) & 1); }
 static int bl_find(uint32_t nh) {                         /* index or -1; the lock held */
     for (uint32_t k = bl_home(nh); g_bl_slot[k]; k = (k + 1) & (BL_SLOTS - 1)) if (g_bl[g_bl_slot[k] - 1].nh == nh) return (int)g_bl_slot[k] - 1;
     return -1;
@@ -7267,7 +7275,7 @@ void nvn_front_bl_scan(const uint32_t *w, size_t n, uint32_t *out, int *nout, in
     for (size_t i = 0; i < n && *nout < max && g_bl_n; i++) {
         uint32_t x = w[i];
         int k = 0;
-        if (!x || x == 0xffffffffu) continue;
+        if (!x || x == 0xffffffffu || !bl_bit(x)) continue;
         while (k < *nout && out[k] != x) k++;
         if (k == *nout && bl_find(x) >= 0) out[(*nout)++] = x;
     }
@@ -7286,7 +7294,7 @@ static void bl_note(uint32_t nh) {
     for (; g_bl_slot[k] && g_bl[g_bl_slot[k] - 1].nh != nh; k = (k + 1) & (BL_SLOTS - 1)) probe++;
     if (!g_bl_slot[k] && g_bl_n < g_bl_cap && probe < BL_PROBE) {
         g_bl[g_bl_n].nh = nh; g_bl[g_bl_n].gen = 0; g_bl[g_bl_n].slot = k; g_bl[g_bl_n].seen = g_bl_now; g_bl[g_bl_n].gl = 0;
-        g_bl_slot[k] = (uint32_t)++g_bl_n;
+        g_bl_slot[k] = (uint32_t)++g_bl_n; bl_bit_set(nh);
     } else if (!g_bl_slot[k]) { static int nlog; logf_limited(&nlog, 5, "nvn_gl: bindless table full (%d handles): handle %08x samples the dummy\n", g_bl_n, nh); }
     ReleaseSRWLockExclusive(&g_bl_lock);
 }
@@ -7309,12 +7317,12 @@ static int bl_evict(void) {                                  /* how many were dr
     ReleaseSRWLockShared(&g_pool_lock);
     g_bl_n = j;
     if (j == n0) { ReleaseSRWLockExclusive(&g_bl_lock); return 0; }
-    memset(g_bl_slot, 0, sizeof g_bl_slot);
+    memset(g_bl_slot, 0, sizeof g_bl_slot); memset(g_bl_bits, 0, sizeof g_bl_bits);
     memset(up, 0, (size_t)BL_SLOTS * 16);
     for (int i = 0; i < g_bl_n; i++) {
         uint32_t k = bl_home(g_bl[i].nh);
         while (g_bl_slot[k]) k = (k + 1) & (BL_SLOTS - 1);
-        g_bl_slot[k] = (uint32_t)i + 1; g_bl[i].slot = k;
+        g_bl_slot[k] = (uint32_t)i + 1; g_bl[i].slot = k; bl_bit_set(g_bl[i].nh);
         if (g_bl[i].gen) { uint32_t *e = up + (size_t)k * 4; e[0] = g_bl[i].nh; e[1] = (uint32_t)g_bl[i].gl; e[2] = (uint32_t)(g_bl[i].gl >> 32); e[3] = 1; }
     }
     ReleaseSRWLockExclusive(&g_bl_lock);
@@ -7742,8 +7750,7 @@ static void pf_frame_mark(LONG64 frame) {
             printf("\nnvn_perf: waits for other jobs:");
             for (int i = 0; i < 16 && g_wj[i].fn; i++) {
                 void (*f)(void *) = g_wj[i].fn;
-                const char *nm = f == job_sync_wait ? "SyncWait" : f == job_server_wait ? "QueueWaitSync" : f == job_finish ? "Finish" : f == job_flush ? "Flush" : f == job_fence ? "FenceSync" :
-                                 f == job_housekeeping ? "ApplyDeferredFinalizes" : f == job_nop ? "barrier" : f == job_write_texels ? "WriteTexels" : f == job_read_texels ? "ReadTexels" : "other";
+                const char *nm = job_label(f);
                 if (g_wj[i].n - wsnapn[i]) printf(" %s %.2f (%.1f)", nm, (double)(g_wj[i].ticks - wsnap[i]) * 1000.0 / (double)freq / 300.0, (double)(g_wj[i].n - wsnapn[i]) / 300.0);
                 wsnap[i] = g_wj[i].ticks; wsnapn[i] = g_wj[i].n;
             }
@@ -7798,13 +7805,16 @@ static void job_sync_wait(void *arg);
 static void job_flush(void *arg);
 static void job_finish(void *arg);
 static void job_housekeeping(void *arg); static void job_write_texels(void *arg); static void job_read_texels(void *arg); static void job_server_wait(void *arg); static void job_fence(void *arg);
+static void job_finalize_handle(void *arg); void nvn_vk_memory_retire(void *arg);
+static const char *job_label(void (*f)(void *)) {     /* the jobs of the back end in use (nvn_perf, SSBU_JOBLOG) */
+    return f == g_rb->sync_wait ? "SyncWait" : f == g_rb->server_wait ? "QueueWaitSync" : f == g_rb->finish ? "Finish" : f == g_rb->flush ? "Flush" : f == g_rb->fence ? "FenceSync" : f == g_rb->submit ? "Submit" :
+           f == g_rb->submit_async ? "submit (posted)" : f == g_rb->present ? "Present" : f == g_rb->housekeeping ? "ApplyDeferredFinalizes" : f == job_nop ? "barrier" : f == g_rb->write_texels ? "WriteTexels" :
+           f == g_rb->read_texels ? "ReadTexels" : f == g_rb->sync_drop ? "SyncFinalize" : f == nvn_vk_memory_retire ? "MemoryRetire" : f == job_finalize_handle ? "FinalizeCommandHandle" : "other";
+}
 static void joblog(void (*fn)(void *), LONG64 t) {
     static LONG64 freq;
     if (!freq) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); freq = f.QuadPart; }
-    printf("joblog: frame %lld t=%.3f ms thread %lu %s%c", (long long)g_joblog_cur, (double)(t % (freq * 100)) * 1000.0 / (double)freq, (unsigned long)GetCurrentThreadId(),
-           fn == job_submit ? "SubmitCommands" : fn == job_present ? "PresentTexture" : fn == job_fence ? "FenceSync" : fn == job_sync_wait ? "SyncWait" : fn == job_flush ? "Flush" :
-           fn == job_finish ? "Finish" : fn == job_submit_async ? "SubmitCommands (posted)" : fn == job_read_texels ? "ReadTexels" : fn == job_write_texels ? "WriteTexels" :
-           fn == job_nop ? "barrier" : fn == job_housekeeping ? "housekeeping" : fn == job_server_wait ? "QueueWaitSync" : fn == job_rb_land_range ? "rb_land_range" : "other", 10);
+    printf("joblog: frame %lld t=%.3f ms thread %lu %s%c", (long long)g_joblog_cur, (double)(t % (freq * 100)) * 1000.0 / (double)freq, (unsigned long)GetCurrentThreadId(), job_label(fn), 10);
 }
 #ifdef _WIN32
 #include "nvn_gl_dxgi.c"                           /* the picture to the screen through a DXGI swap chain */
@@ -8772,15 +8782,23 @@ static void spool_initialize(Ctx *c) {                 /* (pool, memoryPool, off
     sp->used = calloc((size_t)sp->count + 1, 1);
     RET(1);
 }
-static void spool_register(Ctx *c) {                   /* (pool, id, sampler) or (pool, id, samplerBuilder): same contents */
-    InterlockedIncrement(&g_pool_gen); g_sgen[A1 & 0xfff]++;
-    if (g_rb == &rb_vk) gl_barrier();                    /* OpenGL: the table is read under its lock when a command runs, as the GPU reads it on the console */
-    SamplerPool *sp = hobj(A0, K_SPOOL);
-    if (!sp || (uint32_t)A1 >= (uint32_t)sp->count || !A2) return;
+static int release_queued(void);
+typedef struct { SamplerPool *sp; uint32_t id; SamplerParams e; } SpoolReg;
+static void job_spool_register(void *arg) {
+    const SpoolReg *r = arg;
+    if (r->id >= (uint32_t)r->sp->count) return;
+    InterlockedIncrement(&g_pool_gen); g_sgen[r->id & 0xfff]++;
     AcquireSRWLockExclusive(&g_pool_lock);
-    memcpy(&sp->e[(uint32_t)A1], P(A2), sizeof(SamplerParams));
-    sp->used[(uint32_t)A1] = 1;
+    r->sp->e[r->id] = r->e;
+    r->sp->used[r->id] = 1;
     ReleaseSRWLockExclusive(&g_pool_lock);
+}
+static void spool_register(Ctx *c) {                   /* (pool, id, sampler) or (pool, id, samplerBuilder): same contents */
+    if (g_rb == &rb_vk && !release_queued()) gl_barrier();      /* OpenGL: the table is read under its lock when a command runs, as the GPU reads it on the console */
+    SpoolReg r = {hobj(A0, K_SPOOL), (uint32_t)A1};
+    if (!r.sp || r.id >= (uint32_t)r.sp->count || !A2) return;
+    memcpy(&r.e, P(A2), sizeof r.e);
+    if (release_queued() && g_async_pending) gl_post(job_spool_register, &r, sizeof r); else job_spool_register(&r);
 }
 
 /* ---- textures */
@@ -8893,16 +8911,33 @@ static void tex_initialize(Ctx *c) {                   /* (texture, builder) */
     do { t->all_next = g_all_tex; } while (InterlockedCompareExchangePointer((void *volatile *)&g_all_tex, t, t->all_next) != t->all_next);
     RET(1);
 }
+/* Letting go on Vulkan without waiting (LTD 2026-12-26). Finalizing a texture, a buffer or a pool, and registering a texture or
+ * sampler, each waited until the render thread had replayed everything queued. The island frees about 100 small buffers right
+ * after it submits a frame: the first one stood there for the whole replay (50 ms), and the frame's other work behind it, so
+ * the game and the replay took turns. Now what has to happen after the queued commands is queued behind them: a texture is
+ * `dead` for the game at once and `gone` for the render thread when its turn comes, a table entry changes when its turn comes.
+ * What the replay does is the same, in the same order. Memory: a buffer or pool waits only when something has yet to land in
+ * it (nvn_front_memory_retire); the game frees storage after its fences, as OpenGL here relies on since 2026-10-23.
+ * LTD_VK_RELEASE_WAIT=1: every one waits, as before. */
+static int release_queued(void) { static int on = -1; if (on < 0) { const char *e = getenv("LTD_VK_RELEASE_WAIT"); on = !(e && atoi(e)); } return on && g_rb == &rb_vk && gl_async_on(); }
+static void tex_gone(Tex *t) {
+    tex_range_remove(t);
+    t->dead_frame = g_st.frames;
+    InterlockedExchange(&t->gone, 1);
+    defer_free(K_TEX, t);
+}
+static void job_tex_gone(void *arg) { tex_gone(*(Tex **)arg); }
 static void tex_finalize(Ctx *c) {
-    if (g_rb == &rb_vk) gl_barrier();                    /* OpenGL: the deferred free after the queued commands is enough (see gl_housekeeping) */
+    if (g_rb == &rb_vk && !release_queued()) gl_barrier();      /* OpenGL: the deferred free after the queued commands is enough (see gl_housekeeping) */
     Tex *t = hobj(A0, K_TEX);
     if (!t) return;
-    if (!t->dead) tex_range_remove(t);
-    t->dead_frame = g_st.frames;
-    InterlockedExchange(&t->dead, 1);
     wr32(A0 + 8, 0);
     nvn_label_drop(A0);
-    defer_free(K_TEX, t);
+    if (InterlockedExchange(&t->dead, 1)) return;
+    if (release_queued() && g_async_pending) {
+        if (g_vk_ahead_tex == t) gl_run(job_nop, NULL);      /* being read ahead of its first draw right now: its memory must stay until that is done */
+        gl_post(job_tex_gone, &t, sizeof t);
+    } else tex_gone(t);
 }
 #define TEXGET(name, expr) static void name(Ctx *c) { Tex *t = hobj(A0, K_TEX); RET(t ? (expr) : 0); }
 TEXGET(tex_get_flags, t->b.flags)
@@ -8990,20 +9025,26 @@ static void tpool_initialize(Ctx *c) {                 /* (pool, memoryPool, off
     tp->e = calloc((size_t)tp->count + 1, sizeof *tp->e);
     RET(1);
 }
-static void tpool_register(Ctx *c) {                   /* (pool, id, texture, view) */
-    InterlockedIncrement(&g_pool_gen); g_tgen[A1 & 0xfffff]++;
-    if (g_rb == &rb_vk) gl_barrier();
-    TexPool *tp = hobj(A0, K_TPOOL);
-    TexPoolEnt e;
-    if (!tp || (uint32_t)A1 >= (uint32_t)tp->count) return;
-    memset(&e, 0, sizeof e);
-    e.tex = hobj(A2, K_TEX);
-    if (A3) memcpy(&e.view, P(A3), sizeof e.view);
+typedef struct { TexPool *tp; uint32_t id; TexPoolEnt e; } TpoolReg;
+static void job_tpool_register(void *arg) {
+    const TpoolReg *r = arg;
+    if (r->id >= (uint32_t)r->tp->count) return;
+    InterlockedIncrement(&g_pool_gen); g_tgen[r->id & 0xfffff]++;
     AcquireSRWLockExclusive(&g_pool_lock);
-    Tex *old = tp->e[(uint32_t)A1].tex;
-    if (old != e.tex) { if (e.tex) InterlockedIncrement(&e.tex->pool_refs); if (old) InterlockedDecrement(&old->pool_refs); }
-    tp->e[(uint32_t)A1] = e;
+    Tex *old = r->tp->e[r->id].tex;
+    if (old != r->e.tex) { if (r->e.tex) InterlockedIncrement(&r->e.tex->pool_refs); if (old) InterlockedDecrement(&old->pool_refs); }
+    r->tp->e[r->id] = r->e;
     ReleaseSRWLockExclusive(&g_pool_lock);
+}
+static void tpool_register(Ctx *c) {                   /* (pool, id, texture, view) */
+    if (g_rb == &rb_vk && !release_queued()) gl_barrier();
+    TpoolReg r;
+    memset(&r, 0, sizeof r);
+    r.tp = hobj(A0, K_TPOOL); r.id = (uint32_t)A1;
+    if (!r.tp || r.id >= (uint32_t)r.tp->count) return;
+    r.e.tex = hobj(A2, K_TEX);
+    if (A3) memcpy(&r.e.view, P(A3), sizeof r.e.view);
+    if (release_queued() && g_async_pending) gl_post(job_tpool_register, &r, sizeof r); else job_tpool_register(&r);
 }
 
 /* ---- small state objects: contents live in the guest object */
@@ -10224,7 +10265,7 @@ void nvn_render_run(void (*fn)(void *), void *arg) { gl_run(fn, arg); }
 static void job_rb_land_range(void *arg) { Range *r = arg; if (g_rbp_n) rb_land_range(r->addr, r->size); }   /* read-backs must not land in memory the game released */
 void nvn_front_memory_retire(uint64_t addr, uint64_t size) {
     if (!addr || !size || !g_render_tid) return;
-    if (g_rb == &rb_vk) { Range range = {addr, size}; gl_run(nvn_vk_memory_retire, &range); }
+    if (g_rb == &rb_vk) { Range range = {addr, size}; if (!release_queued() || nvn_vk_memory_busy(addr, size)) gl_run(nvn_vk_memory_retire, &range); }      /* (tex_finalize: why it does not wait) */
     else { static int on = -1; if (on < 0) { const char *e = getenv("TOMO_RETIRE_BARRIER"); on = e ? atoi(e) : 0; } if (on) gl_barrier();
         int hit = 0;                               /* a hint read from this thread: after the barrier only the render thread changes the list */
         for (int i = 0; i < g_rbp_n && i < RB_N && !hit; i++) hit = addr < g_rbp[i].addr + g_rbp[i].size && g_rbp[i].addr < addr + size;
@@ -10288,7 +10329,7 @@ static int tex_stripes_changed(Tex *t, const uint8_t *src, const Fmt *f, int wat
 /* The decision of tex_sync without its OpenGL calls (the same rule, the same fields of Tex). */
 int nvn_front_tex_changed(Tex *t) {
     Fmt f;
-    if (t->dead) return 0;                         /* finalized: its memory may hold something else now (LTD_VK_KEEPDEAD draws with it) */
+    if (t->gone || (t->dead && t->uploaded)) return 0;      /* finalized: its memory may hold something else now (LTD_VK_KEEPDEAD draws with it) */
     if (t->checked == g_serial) return 0;
     t->checked = g_serial;
     const uint8_t *src = tex_source(t);
@@ -10376,7 +10417,7 @@ int nvn_front_handle(TexPool *tp, SamplerPool *sp, uint64_t nh, Tex **t, View *v
     if (tid < (uint32_t)tp->count) { *t = tp->e[tid].tex; *v = tp->e[tid].view; }
     if (sp && sid < (uint32_t)sp->count && sp->used[sid]) { *p = sp->e[sid]; r |= 2; }
     ReleaseSRWLockShared(&g_pool_lock);
-    if (*t && (!(*t)->dead || (keep_dead_on() && (*t)->vk && !(*t)->rt_tick))) { r |= 1; (*t)->last_bind = g_st.frames; } else *t = NULL;
+    if (*t && (!(*t)->gone || (keep_dead_on() && (*t)->vk && !(*t)->rt_tick))) { r |= 1; (*t)->last_bind = g_st.frames; } else *t = NULL;
     return r;
 }
 long long nvn_front_frame_next(void) { return (long long)g_st.frames + 1; }
@@ -10385,7 +10426,7 @@ long long nvn_front_frame_next(void) { return (long long)g_st.frames + 1; }
  * again. 0 when t has no such memory. */
 size_t nvn_front_tex_land(Tex *t, int level, int layer, const void *lin) {
     TexLayout L;
-    if (!t || t->dead || !t->mem || t->b.packaged) return 0;
+    if (!t || t->gone || !t->mem || t->b.packaged) return 0;
     tex_lay(&t->b, &L);
     if (level < 0 || level >= L.levels || layer < 0 || layer >= (t->b.target == 2 ? 1 : L.layers)) return 0;
     uint8_t *dst = (uint8_t *)tex_level_ptr(&L, t->mem, level, layer);

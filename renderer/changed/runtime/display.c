@@ -877,6 +877,9 @@ static void vsync_test_key(void) {
 }
 
 void hitch_init(void); void hitch_pacing(int on);      /* hitch.c: SSBU_HITCH */
+#ifdef __APPLE__
+void mac_window_thread_start(LPTHREAD_START_ROUTINE loop);      /* mac_main.c: the window belongs to the process's first thread */
+#endif
 static void pace_release_selftest(void);
 void display_init(void) {
     QueryPerformanceFrequency(&g_freq);
@@ -889,7 +892,11 @@ void display_init(void) {
      * SSBU_TIMER_PERIOD=<ms> (default 1; 0 = leave the system default). */
     { const char *e = getenv("SSBU_TIMER_PERIOD"); int ms = e ? atoi(e) : 1; if (ms > 0) { MMRESULT r = timeBeginPeriod((UINT)ms); printf("display: system timer period %d ms requested (%s)%c", ms, r == TIMERR_NOERROR ? "ok" : "refused", 10); } }
     hitch_init();
+#ifdef __APPLE__
+    mac_window_thread_start(window_thread);
+#else
     CreateThread(NULL, 0, window_thread, NULL, 0, NULL);
+#endif
     while (!g_ready) Sleep(1);
     nvn_gl_start(g_hwnd);
     speed_init();

@@ -1,0 +1,166 @@
+#version 450
+// BC7 encoding on the GPU (nvn_vk_draw.c, asd_flush): the texels astc_decode.comp wrote, packed again for a GPU that reads BC7
+// but not ASTC: 1 byte a texel instead of 4. One invocation a block. A block of one colour is exact (mode 5); any other one is
+// mode 6 (one line through RGBA, 16 steps: the block's main axis, then the endpoints refined by least squares), or mode 5 (RGB
+// and alpha apart, 4 steps each) where alpha goes its own way and that is nearer. The bytes are packed as they are (sRGB too).
+// Precompiled into astc_vk_spv.h by scripts/gl_shaders.sh.
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Texels { uint texel[]; };
+// 2 per level: (width, height, first texel, first block), (first work group, blocks, 0, 0)
+layout(binding = 1, std430) readonly buffer Levels { uvec4 lv[]; };
+layout(binding = 2, std430) writeonly buffer Blocks { uvec4 outb[]; };
+layout(push_constant) uniform Pc { uint n; } pc;
+
+const int W4[16] = int[16](0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64);
+const int W2[4] = int[4](0, 21, 43, 64);
+
+vec4 px[16];
+uvec4 g_o; uint g_at;
+void put(uint v, uint n) {                 // the next n (< 32) bits of the block
+    uint w = g_at >> 5u, s = g_at & 31u;
+    g_o[w] |= v << s;
+    if (s + n > 32u) g_o[w + 1u] |= v >> (32u - s);
+    g_at += n;
+}
+
+// two 7-bit endpoints whose second step of four (21/64) is exactly v: a = the largest whose 8-bit value is not above v, then b
+uvec2 solid7(int v) {
+    for (int k = 0; k < 4; k++) {
+        int a = clamp((v >> 1) - k + 1, 0, 127), a8 = (a << 1) | (a >> 6);
+        int want = 64 * v - 43 * a8, b = clamp((want + 21) / 42, 0, 127);       // 21 * b8 near want
+        for (int d = -1; d <= 1; d++) {
+            int c = clamp(b + d, 0, 127), c8 = (c << 1) | (c >> 6);
+            if ((43 * a8 + 21 * c8 + 32) >> 6 == v) return uvec2(uint(a), uint(c));
+        }
+    }
+    return uvec2(uint(v >> 1), uint(v >> 1));
+}
+void pack5(uvec3 e0, uvec3 e1, uint a0, uint a1, uint ci[16], uint ai[16]) {
+    g_o = uvec4(0u); g_at = 0u;
+    if (ci[0] >= 2u) { uvec3 t = e0; e0 = e1; e1 = t; for (int i = 0; i < 16; i++) ci[i] = 3u - ci[i]; }
+    if (ai[0] >= 2u) { uint t = a0; a0 = a1; a1 = t; for (int i = 0; i < 16; i++) ai[i] = 3u - ai[i]; }
+    put(0x20u, 6u); put(0u, 2u);
+    for (int c = 0; c < 3; c++) { put(e0[c], 7u); put(e1[c], 7u); }
+    put(a0, 8u); put(a1, 8u);
+    for (int i = 0; i < 16; i++) put(ci[i], i == 0 ? 1u : 2u);
+    for (int i = 0; i < 16; i++) put(ai[i], i == 0 ? 1u : 2u);
+}
+
+// the line through the block's colours (mask: the channels that count), as its two ends
+void line(vec4 mask, out vec4 a, out vec4 b) {
+    vec4 mean = vec4(0.0), lo = vec4(255.0), hi = vec4(0.0);
+    for (int i = 0; i < 16; i++) { mean += px[i]; lo = min(lo, px[i]); hi = max(hi, px[i]); }
+    mean /= 16.0;
+    mat4 m = mat4(0.0);
+    for (int i = 0; i < 16; i++) { vec4 d = (px[i] - mean) * mask; m[0] += d * d.x; m[1] += d * d.y; m[2] += d * d.z; m[3] += d * d.w; }
+    vec4 dg = vec4(m[0].x, m[1].y, m[2].z, m[3].w), ax = m[0];
+    float best = dg.x;
+    if (dg.y > best) { best = dg.y; ax = m[1]; }
+    if (dg.z > best) { best = dg.z; ax = m[2]; }
+    if (dg.w > best) { best = dg.w; ax = m[3]; }
+    if (best < 1e-3) { a = b = mean; return; }
+    for (int k = 0; k < 5; k++) { ax = m * ax; float l = max(max(abs(ax.x), abs(ax.y)), max(abs(ax.z), abs(ax.w))); if (l < 1e-9) break; ax /= l; }
+    ax /= max(length(ax), 1e-9);
+    float t0 = 1e9, t1 = -1e9;
+    for (int i = 0; i < 16; i++) { float t = dot((px[i] - mean) * mask, ax); t0 = min(t0, t); t1 = max(t1, t); }
+    a = clamp(mean + ax * t0, vec4(0.0), vec4(255.0)); b = clamp(mean + ax * t1, vec4(0.0), vec4(255.0));
+}
+
+ivec4 quant6(vec4 e, int force, out int pbit) {  // 7 bits and the shared last bit; force: 0 or 1, -1 = the nearer
+    ivec4 q0 = clamp(ivec4(floor(e * 0.5 + 0.5)), 0, 127), q1 = clamp(ivec4(floor((e - 1.0) * 0.5 + 0.5)), 0, 127);
+    vec4 d0 = vec4(q0 * 2) - e, d1 = vec4(q1 * 2 + 1) - e;
+    pbit = force >= 0 ? force : dot(d1, d1) < dot(d0, d0) ? 1 : 0;
+    return pbit == 1 ? q1 : q0;
+}
+
+void main() {
+    uint gid = gl_WorkGroupID.x, lo = 0u, hi = pc.n - 1u;
+    if (pc.n == 0u) return;
+    while (lo < hi) { uint mid = (lo + hi + 1u) >> 1u; if (lv[2u * mid + 1u].x <= gid) lo = mid; else hi = mid - 1u; }
+    uvec4 l0 = lv[2u * lo], l1 = lv[2u * lo + 1u];
+    if (gid < l1.x) return;
+    uint k = (gid - l1.x) * 64u + gl_LocalInvocationID.x;
+    if (k >= l1.y) return;
+    uint bpr = (l0.x + 3u) / 4u, bx = (k % bpr) * 4u, by = (k / bpr) * 4u, first = 0u;
+    bool same = true;
+    float a_lo = 255.0, a_hi = 0.0;
+    for (uint i = 0u; i < 16u; i++) {
+        uint x = min(bx + (i & 3u), l0.x - 1u), y = min(by + (i >> 2u), l0.y - 1u), c = texel[l0.z + y * l0.x + x];
+        if (i == 0u) first = c; else if (c != first) same = false;
+        px[i] = vec4(float(c & 255u), float((c >> 8u) & 255u), float((c >> 16u) & 255u), float(c >> 24u));
+        a_lo = min(a_lo, px[i].w); a_hi = max(a_hi, px[i].w);
+    }
+    uint ci[16], ai[16];
+    if (same) {
+        uvec2 r = solid7(int(first & 255u)), g = solid7(int((first >> 8u) & 255u)), b = solid7(int((first >> 16u) & 255u));
+        for (int i = 0; i < 16; i++) { ci[i] = 1u; ai[i] = 0u; }
+        pack5(uvec3(r.x, g.x, b.x), uvec3(r.y, g.y, b.y), first >> 24u, first >> 24u, ci, ai);
+        outb[l0.w + k] = g_o;
+        return;
+    }
+    // ---- mode 6
+    vec4 e0, e1;
+    line(vec4(1.0), e0, e1);
+    int force = a_lo == 255.0 ? 1 : a_hi == 0.0 ? 0 : -1;      // (all opaque stays opaque, all clear stays clear)
+    ivec4 q0 = ivec4(0), q1 = ivec4(0); int p0 = 0, p1 = 0; uint ix[16];
+    float err6 = 1e18;
+    for (int pass = 0; pass < 3; pass++) {
+        int b0, b1; ivec4 c0 = quant6(e0, force, b0), c1 = quant6(e1, force, b1), f0 = c0 * 2 + b0, f1 = c1 * 2 + b1;
+        vec4 d = vec4(f1 - f0), sp = vec4(0.0), sq = vec4(0.0);
+        float dd = dot(d, d), err = 0.0, saa = 0.0, sab = 0.0, sbb = 0.0; uint now[16];
+        for (int i = 0; i < 16; i++) {
+            int c = dd > 0.0 ? clamp(int(dot(px[i] - vec4(f0), d) / dd * 15.0 + 0.5), 0, 15) : 0, use = c; float be = 1e18;
+            for (int j = max(c - 1, 0); j <= min(c + 1, 15); j++) {
+                vec4 v = vec4((f0 * (64 - W4[j]) + f1 * W4[j] + 32) >> 6) - px[i]; float e = dot(v, v);
+                if (e < be) { be = e; use = j; }
+            }
+            now[i] = uint(use); err += be;
+            float w = float(W4[use]) / 64.0, u = 1.0 - w;
+            saa += u * u; sab += u * w; sbb += w * w; sp += u * px[i]; sq += w * px[i];
+        }
+        if (err < err6) { err6 = err; q0 = c0; q1 = c1; p0 = b0; p1 = b1; ix = now; }
+        float det = saa * sbb - sab * sab;
+        if (err == 0.0 || abs(det) < 1e-4) break;
+        e0 = clamp((sbb * sp - sab * sq) / det, vec4(0.0), vec4(255.0)); e1 = clamp((saa * sq - sab * sp) / det, vec4(0.0), vec4(255.0));
+    }
+    // ---- mode 5, where alpha is not flat
+    if (a_hi > a_lo && err6 > 64.0) {
+        vec4 r0, r1;
+        line(vec4(1.0, 1.0, 1.0, 0.0), r0, r1);
+        float err5 = 1e18; ivec3 s0 = ivec3(0), s1 = ivec3(0); uint cb[16];
+        for (int pass = 0; pass < 2; pass++) {
+            ivec3 c0 = clamp(ivec3(floor(r0.xyz * 127.0 / 255.0 + 0.5)), 0, 127), c1 = clamp(ivec3(floor(r1.xyz * 127.0 / 255.0 + 0.5)), 0, 127);
+            ivec3 f0 = (c0 << 1) | (c0 >> 6), f1 = (c1 << 1) | (c1 >> 6);
+            float err = 0.0, saa = 0.0, sab = 0.0, sbb = 0.0; vec3 sp = vec3(0.0), sq = vec3(0.0); uint now[16];
+            for (int i = 0; i < 16; i++) {
+                float be = 1e18; int use = 0;
+                for (int j = 0; j < 4; j++) { vec3 v = vec3((f0 * (64 - W2[j]) + f1 * W2[j] + 32) >> 6) - px[i].xyz; float e = dot(v, v); if (e < be) { be = e; use = j; } }
+                now[i] = uint(use); err += be;
+                float w = float(W2[use]) / 64.0, u = 1.0 - w;
+                saa += u * u; sab += u * w; sbb += w * w; sp += u * px[i].xyz; sq += w * px[i].xyz;
+            }
+            if (err < err5) { err5 = err; s0 = c0; s1 = c1; cb = now; }
+            float det = saa * sbb - sab * sab;
+            if (abs(det) < 1e-4) break;
+            r0.xyz = clamp((sbb * sp - sab * sq) / det, vec3(0.0), vec3(255.0)); r1.xyz = clamp((saa * sq - sab * sp) / det, vec3(0.0), vec3(255.0));
+        }
+        int a0 = int(a_lo), a1 = int(a_hi);
+        for (int i = 0; i < 16; i++) {
+            float be = 1e18; int use = 0;
+            for (int j = 0; j < 4; j++) { float v = float((a0 * (64 - W2[j]) + a1 * W2[j] + 32) >> 6) - px[i].w; if (v * v < be) { be = v * v; use = j; } }
+            ai[i] = uint(use); err5 += be;
+        }
+        if (err5 < err6) {
+            pack5(uvec3(s0), uvec3(s1), uint(a0), uint(a1), cb, ai);
+            outb[l0.w + k] = g_o;
+            return;
+        }
+    }
+    if (ix[0] >= 8u) { ivec4 t = q0; q0 = q1; q1 = t; int b = p0; p0 = p1; p1 = b; for (int i = 0; i < 16; i++) ix[i] = 15u - ix[i]; }
+    g_o = uvec4(0u); g_at = 0u;
+    put(0x40u, 7u);
+    for (int c = 0; c < 4; c++) { put(uint(q0[c]), 7u); put(uint(q1[c]), 7u); }
+    put(uint(p0), 1u); put(uint(p1), 1u);
+    for (int i = 0; i < 16; i++) put(ix[i], i == 0 ? 3u : 4u);
+    outb[l0.w + k] = g_o;
+}

@@ -312,6 +312,15 @@ static void vk_unavailable(void) {
 #endif
     ExitProcess(5);
 }
+#ifdef __APPLE__
+/* The surface puts a Metal view into the window: AppKit takes that from the window's own thread only. SDL's error text is per thread. */
+typedef struct { SDL_Window *window; int ok; char error[200]; } SurfaceJob;
+static void SDLCALL surface_create(void *arg) {
+    SurfaceJob *j = arg;
+    j->ok = SDL_Vulkan_CreateSurface(j->window, V.instance, NULL, &V.surface);
+    if (!j->ok) snprintf(j->error, sizeof j->error, "%s", SDL_GetError());
+}
+#endif
 /* Render thread, once. Returns 1; any failure prints its cause and ends the process with code 5 (as the OpenGL path does). */
 int nvn_vk_init(void *hwnd) {
     static const char *const k_wanted[] = {"VK_KHR_swapchain", "VK_EXT_extended_dynamic_state3", "VK_EXT_vertex_input_dynamic_state", "VK_KHR_push_descriptor", "VK_EXT_custom_border_color",
@@ -405,7 +414,12 @@ int nvn_vk_init(void *hwnd) {
     r = vkCreateWin32SurfaceKHR(V.instance, &si, NULL, &V.surface);
     if (r != VK_SUCCESS) vk_fatal("vkCreateWin32SurfaceKHR", r);
 #else
+#ifdef __APPLE__
+    SurfaceJob sj = {(SDL_Window *)hwnd, 0, ""};
+    if (!SDL_RunOnMainThread(surface_create, &sj, true) || !sj.ok) { printf("nvn_vk: SDL_Vulkan_CreateSurface failed: %s\n", sj.error[0] ? sj.error : SDL_GetError()); fflush(stdout); ExitProcess(5); }
+#else
     if (!SDL_Vulkan_CreateSurface((SDL_Window *)hwnd, V.instance, NULL, &V.surface)) { printf("nvn_vk: SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError()); fflush(stdout); ExitProcess(5); }
+#endif
 #endif
 
     /* device: discrete > integrated > virtual > other; needs one queue family with graphics + compute that can present to the window */

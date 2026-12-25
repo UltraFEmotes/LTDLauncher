@@ -10,6 +10,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <stdint.h>
+#include <unistd.h>
+#endif
 #include "gfx_options.h"
 #ifndef L1_LATENCY_DEFAULT
 #define L1_LATENCY_DEFAULT 0      /* track L1: normal (coordinator 2026-10-14); low is an option */
@@ -248,6 +252,8 @@ static void write_default_ini(FILE *f) {
     char v[16] = "";
     if (d) { if (!fgets(v, sizeof v, d)) v[0] = 0; fclose(d); }
     if (!strncmp(v, "Valve", 5)) p = strstr(k_default_ini, k);
+#elif defined(__APPLE__)      /* LTD: a Mac with 8 GB or less: 720p too (MacBook, a Mii room: 57 fps, 50 at 1080p) */
+    if ((uint64_t)sysconf(_SC_PHYS_PAGES) * (uint64_t)sysconf(_SC_PAGESIZE) <= 8ull << 30) p = strstr(k_default_ini, k);
 #endif
     if (!p) { fwrite(k_default_ini, 1, strlen(k_default_ini), f); return; }
     fwrite(k_default_ini, 1, (size_t)(p - k_default_ini), f);

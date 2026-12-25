@@ -18,6 +18,15 @@ The fixes are switched on by environment variables that the launcher sets; witho
 | `LTD_VK_PIPE_RESCUE=1` | A shader that never finishes compiling does not freeze the game |
 | `LTD_VK_MEM_SPILL=1` | Uses system memory when an integrated GPU's own memory is nearly full |
 
+## Speed
+
+New in 0.3.1, on without any variable:
+
+* The game and the renderer work side by side. Before, the game waited for each picture to be finished.
+* ASTC textures are unpacked on the graphics chip, and large ones are kept as BC7. The shaders are `astc_decode.comp` and `bc7_encode.comp`. `scripts/gl_shaders.sh` compiles them into `astc_vk_spv.h`.
+* Buffers that nobody changed are not copied again for each draw. `LTD_VK_CB_SKIP=0` switches this off, to compare.
+* On Windows, the log is written in larger pieces.
+
 ## Controllers
 
 | File in `changed/runtime` | What it does |

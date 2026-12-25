@@ -24,8 +24,13 @@ typedef struct VStage {
     VkShaderModule mod; struct VStage *next, *next_h;
     VkPipeline lib, lib2; volatile LONG lib_state, lib2_state;      /* session 9 (SSBU_VK_GPL=2): the stage's pipeline library; lib2: a vertex stage with the empty fragment shader state */
     uint32_t bx_hint[8];                           /* TEX.B: where its handles are loaded from (MxOut.bx_hint; nvn_vk_draw.c bx_scan) */
+    uint64_t spv;                                  /* LTD: hash of the translated text (StageRec.spv): the same for copies of one shader */
 } VStage;
+#ifdef __APPLE__
+#define MX_VK_VERSION 112u                      /* macOS: exact vertex positions (mx_translate.c VK_INVARIANT) */
+#else
 #define MX_VK_VERSION 12u                        /* part of every hash: change it when mx_translate's Vulkan text or these records change */
+#endif
 typedef struct { uint32_t magic; int32_t stage, code_len; uint32_t key[4], fo; uint64_t spv, hb; uint32_t cbufs, ssbos, ssbo_w, images, dep, tex_units, in_attr, out_attr; int32_t uses_alpha, nsmp; VSmp smp[64];  uint32_t bx_hint[8];} StageRec;
 typedef struct { uint32_t magic, key[4], fo, dep, tex; uint64_t vh; } VarRec;      /* ..\cache\vk\stage\<stage>_<hb>.var: the variants of one code */
 #define STAGEREC_MAGIC (0x52545356u + MX_VK_VERSION)
@@ -195,7 +200,7 @@ static int stage_rec_read(int s, uint64_t vh, StageRec *r) {
     return got == sizeof *r && r->magic == STAGEREC_MAGIC && r->stage == s && r->nsmp >= 0 && r->nsmp <= 64;
 }
 static void vstage_from_rec(VStage *v, const StageRec *r, uint64_t vh, VkShaderModule mod) {
-    v->h = vh; v->hb = r->hb; v->code_len = r->code_len; memcpy(v->key, r->key, 16); v->fo = r->fo;
+    v->h = vh; v->hb = r->hb; v->spv = r->spv; v->code_len = r->code_len; memcpy(v->key, r->key, 16); v->fo = r->fo;
     memcpy(v->bx_hint, r->bx_hint, sizeof v->bx_hint);
     v->cbufs = r->cbufs; v->ssbos = r->ssbos; v->ssbo_w = r->ssbo_w; v->images = r->images; v->dep = r->dep; v->tex_units = r->tex_units; v->in_attr = r->in_attr; v->out_attr = r->out_attr;
     v->uses_alpha = r->uses_alpha; v->nsmp = r->nsmp; memcpy(v->smp, r->smp, sizeof v->smp);
@@ -290,7 +295,7 @@ static void vstage_build(VStage *v, const SSrc *src) {
                 }
             }
             if (in.screen_scale) { InterlockedIncrement64(&g_rs_stages); if (strstr(out.glsl, "mx_fcs)")) InterlockedIncrement64(&g_rs_fcs); if (strstr(out.glsl, "mx_tf(")) InterlockedIncrement64(&g_rs_tf); }
-            v->mod = module_from_glsl(s, out.glsl, what, &spv_hash);
+            v->mod = module_from_glsl(s, out.glsl, what, &spv_hash); v->spv = spv_hash;
             memcpy(v->bx_hint, out.bx_hint, sizeof v->bx_hint);
             v->cbufs = out.cbufs; v->ssbos = out.ssbos; v->ssbo_w = out.ssbo_written; v->images = out.images; v->in_attr = out.in_attr; v->out_attr = out.out_attr;
             v->dep = s == 0 ? out.int_dep : 0; v->tex_units = out.tex_units; v->uses_alpha = out.uses_alpha; v->nsmp = out.nsmp;
@@ -915,10 +920,16 @@ static const char g_ltd_bc3_glsl[] =
     "}\n";
 /* 20 Dec 2026: the game has the encoder twice. Fragment code 873b48107dec6972 translates to the very same text as
  * b54a84670737d430 (2095 lines, no difference: TOMO_VK_GLSL dumps compared); its machine code differs, so its hash does. It
- * was the one on the AMD driver's list of compiles that never end, and the Residents portraits were left out (empty). */
+ * was the one on the AMD driver's list of compiles that never end, and the Residents portraits were left out (empty).
+ * 24 Dec 2026: a third copy, 07fb16e45e5de50e, drawn with another vertex stage (7523f1684bc7f256) when a saved island loads:
+ * its SPIR-V is that of 873b48107dec6972 to the byte. 40 MB of Metal text: Apple's compiler ran out of memory and the game
+ * ended. The vertex code is not asked for any more: only the fragment stage is replaced, and it is the same in all three.
+ * 26 Dec 2026: a fourth copy, 34b555507518740c, ended the game on the Mac in the same place. Its record differs from that of
+ * 07fb16e45e5de50e in the code hash alone, so the text's own hash is asked for as well: the next copy is caught by itself. */
 static int ltd_bc3_subst(const Pipe *p) {
     static int on = -1; if (on < 0) on = getenv("LTD_VK_BC3_SUBST") && atoi(getenv("LTD_VK_BC3_SUBST"));
-    return on && p->vs && p->fs && (p->fs->hb == 0xb54a84670737d430ULL || p->fs->hb == 0x873b48107dec6972ULL) && p->vs->hb == 0xf7635de3ed1c652aULL
+    return on && p->vs && p->fs && (p->fs->hb == 0xb54a84670737d430ULL || p->fs->hb == 0x873b48107dec6972ULL || p->fs->hb == 0x07fb16e45e5de50eULL
+                                       || p->fs->hb == 0x34b555507518740cULL || p->fs->spv == 0x76c6a263e7b8fce8ULL)
            && p->k.ncolor == 1 && p->k.cfmt[0] == (int32_t)VK_FORMAT_R32G32B32A32_UINT;
 }
 static VkShaderModule ltd_bc3_module(void) {      /* any thread: made once */
@@ -927,7 +938,7 @@ static VkShaderModule ltd_bc3_module(void) {      /* any thread: made once */
         uint64_t h;
         VkShaderModule m = module_from_glsl(1, g_ltd_bc3_glsl, "LTD BC3 portrait encoder", &h);
         if (m && InterlockedCompareExchangePointer((void *volatile *)&mod, (void *)m, NULL) != NULL) vkDestroyShaderModule(V.device, m, NULL);
-        if (m) { printf("ltd_vk: the game's BC3 portrait encoder (fragments b54a84670737d430, 873b48107dec6972) is replaced by the port's own on this route\n"); fflush(stdout); }
+        if (m) { printf("ltd_vk: the game's BC3 portrait encoder (four copies and any other with the same text) is replaced by the port's own on this route\n"); fflush(stdout); }
     }
     return mod;
 }
@@ -2059,8 +2070,8 @@ static void scan_list(uint64_t handle, int depth, Scan *s) {
             const TargetRef *col = (const TargetRef *)BLOB(m), *dep = col + 8;
             int n = (int)a[0] < 8 ? (int)a[0] : 8;
             memset(s->col, 0, sizeof s->col); memset(&s->depth, 0, sizeof s->depth); s->ncol = 0;
-            for (int i = 0; i < n; i++) if (col[i].tex && !col[i].tex->dead) { s->col[i] = col[i]; s->ncol = i + 1; }
-            if (dep->tex && !dep->tex->dead) s->depth = *dep;
+            for (int i = 0; i < n; i++) if (col[i].tex && !col[i].tex->gone) { s->col[i] = col[i]; s->ncol = i + 1; }
+            if (dep->tex && !dep->tex->gone) s->depth = *dep;
             scan_sig(s);
             break;
         }

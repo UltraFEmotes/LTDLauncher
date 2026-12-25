@@ -34,7 +34,8 @@ typedef struct { int target, format, lvl0, nlvl, lay0, nlay, dsmode; uint8_t swz
 typedef struct VNode { EView e; TexObj o; struct VNode *next; uint32_t copy_gen; int is_copy; } VNode;   /* is_copy: a copy of a render target refreshed when copy_gen != the texture's rt_gen (nvn_gl.c tex_view_obj) */
 typedef struct Tex {
     TexBuilder b;
-    volatile LONG dead;
+    volatile LONG dead;                    /* the game finalized it */
+    volatile LONG gone;                    /* ... and everything it had queued before that has run: what the render thread goes by (nvn_gl.c tex_finalize) */
     volatile LONG pool_refs;               /* nvn_gl.c: texture pool entries naming it; a finalized texture keeps its GL object while any does */
     uint8_t *mem, *limit;                  /* storage in the memory pool and the end of that pool */
     uint64_t guest;                        /* the NVNtexture */
@@ -64,6 +65,7 @@ typedef struct Tex {
     uint32_t dec_gen; int dec_pending;     /* nvn_gl.c dec_*: bumped by each software-decoded upload; its levels still with the decoder thread */
     uint8_t cpu_read, game_inval;          /* nvn_gl.c tex_copy_back: in memory the CPU reads (not COMPRESSIBLE); the game invalidates it itself */
     uint8_t cb_landed;                     /* ... the GPU's last copy into it has landed in its memory: compressed, the CPU's writes count again (issue #36) */
+    uint8_t no_bc7;                        /* nvn_vk_draw.c asd_plain: kept as RGBA8 (the game copies between such textures) */
     uint8_t cold_n, cold_skip;             /* nvn_front_tex_changed without write watch: checks it stayed the same (255: it changes in place), checks still to skip */
     uint64_t *stripes; uint8_t stripe_k;   /* tex_stripes_changed: a large linear texture, the hash of each part of its rows; the part to look at next */
     int up_y, up_h;                        /* ... the rows to upload (up_h 0: all of it) */
@@ -133,6 +135,8 @@ typedef struct RBackend {
 } RBackend;
 extern const RBackend rb_gl, rb_vk;
 extern const RBackend *g_rb;
+int nvn_vk_memory_busy(uint64_t addr, uint64_t size);      /* any thread: compute results or a copied picture still to land there */
+extern Tex *volatile g_vk_ahead_tex;         /* the texture tex_ahead is reading */
 void nvn_vk_memory_retire(void *arg);        /* PR #41: Range, render thread: drain compute copies before guest storage is freed or reused */
 void nvn_vk_container_seen(uint64_t control, uint64_t prog);      /* Vulkan, GUEST thread, from nvnProgramSetShaders: the "BNSH" container around this control section / variation program is scanned when new (nvn_vk_m4.c) */
 /* Session 8: where one nvnProgramSetShaders call spent its time, in performance-counter ticks, per calling thread:
