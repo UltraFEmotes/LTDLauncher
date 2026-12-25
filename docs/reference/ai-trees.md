@@ -20,6 +20,18 @@ new_data = doc.build()
 | `clone_node` | Copies a node, also from another tree |
 | `use_query` | Connects a query node, such as a random number |
 
+## Your own version of a tree
+
+```powershell
+ltdkit ai tree DemoPR000116
+```
+
+This prints a tree with everything in it, and the trees it starts.
+
+{% hint style="warning" %}
+The first node of every command carries a mark. Without it the game closes. If you put a node in front, use `set_root`: it moves the mark.
+{% endhint %}
+
 ## Useful nodes
 
 | Node | Meaning |

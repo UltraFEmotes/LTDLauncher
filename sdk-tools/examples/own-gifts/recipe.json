@@ -1,0 +1,9 @@
+{"steps": [
+  {"do": "goods clone", "source": "Guitar", "as": "CatGuitar", "title": "cat guitar", "about": "A guitar that purrs. Miis can't put it down.",
+   "say": ["Meow, meow, meow...", "Purr... one more song!", "This one's for all the cats."]},
+  {"do": "quirk clone", "source": "WalkFloat", "as": "Superhero", "title": "moves like a superhero", "about": "Floats around and stands proudly.",
+   "stand": "StandProudly", "greet": "GreetingMacho"},
+  {"do": "quirk clone", "source": "WalkRhythm", "as": "Chatterbox", "title": "talks while walking", "about": "Never runs out of words.",
+   "say": ["What a lovely day!", "{Catchphrase}! {Catchphrase}!", "Has anyone seen my keys?"], "every": [3, 7]},
+  {"do": "quirk clone", "source": "VoiceLoud", "as": "BritishAccent", "title": "has a British accent", "about": "Tea, anyone?", "accent": "british"}
+]}

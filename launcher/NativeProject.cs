@@ -111,15 +111,6 @@ public sealed class NativeProject
         return start;
     }
 
-    /// <summary>v0.6.2: the game starts without its F1 page (SSBU_MENU=0): every PC setting is in the launcher. This start
-    /// keeps the page, for button remapping (Settings > Controls, one start only).</summary>
-    public static void AllowInGameMenu(ProcessStartInfo start)
-    {
-        for (int i = 0; i < start.ArgumentList.Count; i++)
-            if (start.ArgumentList[i] == "SSBU_MENU=0") start.ArgumentList[i] = "SSBU_MENU=1";
-        if (start.Environment.ContainsKey("SSBU_MENU")) start.Environment["SSBU_MENU"] = "1";
-    }
-
     public ProcessStartInfo BuildStartInfo(string? mods = null, string? profile = null)
     {
         var start = new ProcessStartInfo(Interpreter)

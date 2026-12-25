@@ -17,3 +17,18 @@ The fixes are switched on by environment variables that the launcher sets; witho
 | `LTD_VK_BC3_SUBST=1` | Replaces a portrait shader that some AMD drivers never finish compiling |
 | `LTD_VK_PIPE_RESCUE=1` | A shader that never finishes compiling does not freeze the game |
 | `LTD_VK_MEM_SPILL=1` | Uses system memory when an integrated GPU's own memory is nearly full |
+
+## Controllers
+
+| File in `changed/runtime` | What it does |
+| --- | --- |
+| `nnpad_sdl.c`, `nnhid.c` | Controllers and keys for the game (the port's own, with changes) |
+| `nnpad_serve.c` | `--pad-serve`: the line between the launcher's Controls page and the game's controller code |
+| `nnswitch2.c`, `nnswitch2_win.cpp` | Switch 2 controllers over Bluetooth on Windows |
+
+`--switch2-test` checks the Switch 2 part without a controller.
+
+Nintendo has not published how Switch 2 controllers talk. This code was written for LTDLauncher with what these projects found out. Thank you!
+
+* [mkw-recomp](https://github.com/adriadam10/mkw-recomp) by adriadam10 (MIT)
+* [mkw-neo](https://github.com/seedds/mkw-neo) by seedds (MIT)

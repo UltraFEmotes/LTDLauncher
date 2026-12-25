@@ -20,6 +20,19 @@ ltdkit tex export "Tex/*<name it printed>*" --mod .\mod-kit\MyPlace --out .\my-l
 ltdkit tex build .\my-look --mod .\mod-kit\MyPlace
 ```
 
+## Walls and a door that fit
+
+A copy keeps the walls, the door and the paths of the original. After you changed its shape, make new ones:
+
+```powershell
+ltdkit place walls FacilityMyCafe --fit --door -2 3.5 --mod .\mod-kit\MyPlace
+```
+
+* `--fit` makes the walls from your model.
+* `--door X Z` is where Miis go in: left or right of the middle, and how far to the front.
+* `--box` gives the walls by hand, as two opposite corners. It can be repeated.
+* `--show` shows what the place has now.
+
 ## Unlock it
 
 The build menu shows only unlocked things. Put this in `mod.json`, and the launcher unlocks it before the visit:

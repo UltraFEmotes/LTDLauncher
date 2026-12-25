@@ -12,6 +12,7 @@ A Mii is a slot (0..69) of every field whose array has exactly 70 entries (names
 binary records (its appearance: 152 bytes starting with its 16-byte create id and its UTF-16 name; and its state).
 Larger tables (relationships 70x69, histories) are not per-slot and are never copied.
 """
+import copy
 import struct
 
 SLOTS = 70
@@ -137,3 +138,89 @@ class Save:
         for h, value in record.items():
             if h in self.table:
                 self.set_slot(h, slot, value)
+
+
+# ---------------------------------------------------------------------- the list itself: a new thing needs a place in the save
+def field_size(kind, entry):
+    """Bytes a field takes: (in the table, in the data area)."""
+    if kind in INLINE:
+        return 8, 0
+    single = {"Int64": 8, "UInt64": 8, "WString32": 64, "WString64": 128, "Vector2": 8, "Vector3": 12}
+    if kind in single:
+        return 8, single[kind]
+    n = int(entry["TotalSize"])
+    if kind == "BoolArray":
+        return 8, 4 + (n + 31) // 32 * 4
+    wide = dict(WIDTH, Vector2Array=8, Vector3Array=12)
+    if kind not in wide:
+        raise ValueError("a new field of the type %s is not known" % kind)
+    return 8, 4 + n * wide[kind]
+
+
+def grow(root, added):
+    """The list's totals, for the fields added to it: [(type, entry)]."""
+    meta = root["MetaData"]
+    bump = lambda box, i, by: box.__setitem__(i, type(box[i])(int(box[i]) + by))
+    for kind, entry in added:
+        if kind == "Struct":
+            continue
+        table, data = field_size(kind, entry)
+        i = int(entry["SaveFileIndex"])
+        bump(meta["SaveDataOffsetPos"], i, table)
+        bump(meta["SaveDataSize"], i, table + data)
+        bump(meta, "AllDataSaveOffset", table)
+        bump(meta, "AllDataSaveSize", table + data)
+
+
+def add_member(root, source, new, state=None):
+    """Everything the save keeps about source (a good, a quirk: a member of some structs, named by its hash) once more for new.
+    state: {old default: new default} for its Enum fields. Returns the number of new fields."""
+    data = root["Data"]
+    where = {int(e["Hash"]): (kind, e) for kind, entries in data.items() for e in entries}
+    old, own, added = murmur3_32(source.encode()), murmur3_32(new.encode()), []
+
+    def twin(h):
+        kind, entry = where[int(h)]
+        entry = copy.deepcopy(entry)
+        fresh = murmur3_32(("%s.%08x" % (new, int(h))).encode())
+        if fresh in where:
+            raise ValueError("%s: its place in the save is taken; choose another key" % new)
+        entry["Hash"] = type(entry["Hash"])(fresh)
+        if kind == "Struct":
+            for m in entry["DefaultValue"]:
+                m["Value"] = type(m["Value"])(twin(m["Value"]))
+        elif kind in ("Enum", "EnumArray") and state and int(entry["DefaultValue"]) in state:
+            entry["DefaultValue"] = type(entry["DefaultValue"])(state[int(entry["DefaultValue"])])
+        data[kind].append(entry)
+        added.append((kind, entry))
+        return fresh
+
+    for box in list(data["Struct"]):
+        members = {int(m["Hash"]): m for m in box["DefaultValue"]}
+        if old in members and own not in members:
+            m = copy.deepcopy(members[old])
+            m["Hash"], m["Value"] = type(m["Hash"])(own), type(m["Value"])(twin(m["Value"]))
+            box["DefaultValue"].append(m)
+    grow(root, added)
+    return sum(kind != "Struct" for kind, _ in added)
+
+
+def merge_lists(base, roots):
+    """The list with what every one of these lists adds to the game's."""
+    out, added = copy.deepcopy(base), []
+    have = {int(e["Hash"]): (kind, e) for kind, entries in out["Data"].items() for e in entries}
+    for root in roots:
+        for kind, entries in root["Data"].items():
+            for e in entries:
+                h = int(e["Hash"])
+                if h not in have:
+                    e = copy.deepcopy(e)
+                    out["Data"][kind].append(e)
+                    have[h] = (kind, e)
+                    added.append((kind, e))
+                elif kind == "Struct":
+                    mine = have[h][1]["DefaultValue"]
+                    known = {int(m["Hash"]) for m in mine}
+                    mine.extend(copy.deepcopy(m) for m in e["DefaultValue"] if int(m["Hash"]) not in known)
+    grow(out, added)
+    return out

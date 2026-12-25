@@ -1,5 +1,55 @@
 # What's new
 
+## LTDLauncher 0.3.0
+
+An update for the launcher, on Windows and Linux.
+
+**New**
+
+* **Controls page.** Connect a controller, click a button, press the one you want. Keys too. See [Controls](launcher/controls.md).
+* **Switch 2 controllers over Bluetooth** on Windows: Pro Controller 2 and Joy-Con 2. This is new, so tell us how yours does.
+* **Go inside from anywhere.** Point at a house or a shop and press A, from any distance. You no longer have to zoom in all the way in front of it.
+* **FPS in the game,** in a corner of the picture. Or in the window's title, or not at all: **Settings > Show FPS**.
+* **Fast-forward that stays on.** Press Tab once, and again to stop: **Settings > Fast-forward button**.
+* **Discord status.** Friends see that you are on your island. You can hide the island's name, or switch it off.
+* **A new icon,** and the game's window has the launcher's name.
+
+**Update:** close the launcher. Unpack the download over your LTDLauncher folder. Your game, islands and mods stay. On Linux, run `linux/install.sh` again with the same files as before. Only the changed parts are built.
+
+## LTDSDK 0.3.0
+
+An update for the modding kit. It comes with LTDLauncher 0.3.0, and also works with 0.2.0.
+
+**New**
+
+* **Goods that Miis really use.** Level-up gifts of your own, with your item, your lines, and the little scenes when another Mii is there. See [Goods, quirks and accents](guides/goods-and-quirks.md).
+* **Little quirks.** Put a walk, a pose, a greeting and more into one quirk. Miis can also say your lines while they walk.
+* **Accents.** British, French, Italian, German, Spanish, Dutch and three more. Any Mii can have one, and you can switch it off again.
+* **Walls and doors that fit.** A building with a new shape gets walls, a door and paths of its own. See [Places and objects](guides/places.md#walls-and-a-door-that-fit).
+* **Your own font,** for everything the game writes or just for talking. See [Text and dialogue](guides/text.md#your-own-font).
+* **New foods.** See [Food](guides/food.md).
+* **Clothes with see-through parts.** Paint the holes into the picture. See [Clothing](guides/clothing.md#see-through-parts).
+* **Tails and ears that swing,** and **flat signs** above the head. See [Clothing](guides/clothing.md).
+* **Buttons with their own words** with `layout clone --text`.
+* **`pack` remembers your commands.** You no longer write `recipe.json` by hand. See [Recipes](packaging/recipes.md).
+* **Two new examples:** `own-accessories` with a fox tail and a sign, and `own-gifts` with a cat guitar, quirks and an accent.
+
+**Fixed**
+
+* Changed hair stopped swinging.
+* The voice sliders of `mii edit` go up to 50, as in the game. Higher numbers made squeaky voices.
+* Code mods that keep a value for each thread (`__thread`) could crash when two code mods were used together.
+
+**Not in this version:** own tabs in the Mii editor, more than 70 Miis, and drawing in the sand for Judgment Bay. They are still planned.
+
+**macOS** comes in a later version.
+
+**Update:** it is part of the LTDLauncher 0.3.0 download. To update only the kit, close the launcher and copy the folder `sdk-tools` from the download over the one in your LTDLauncher folder.
+
+{% hint style="info" %}
+A mod that uses something new needs LTDSDK 0.3.0 on the player's PC too. `pack` adds this to the mod's description, so players see it before they install.
+{% endhint %}
+
 ## LTDSDK 0.2.1
 
 An update for the modding kit only. It works with LTDLauncher 0.2.0.

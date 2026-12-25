@@ -1,6 +1,6 @@
 # Mii behaviour
 
-Give an object its own actions and lines.
+Give an object its own actions and lines. For what Miis get as gifts, see [Goods, quirks and accents](goods-and-quirks.md).
 
 ```powershell
 ltdkit ai show DrinkFountain

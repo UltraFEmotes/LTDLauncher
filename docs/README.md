@@ -16,6 +16,9 @@ This is unofficial fan tooling, not connected to Nintendo. It contains no game f
 | Replace music or sound effects | [Sounds](guides/sounds.md) |
 | Add a building, a shop or an object | [Places and objects](guides/places.md) |
 | Add clothes | [Clothing](guides/clothing.md) |
+| Add foods | [Food](guides/food.md) |
+| Add level-up gifts, little quirks and accents | [Goods, quirks and accents](guides/goods-and-quirks.md) |
+| Write with your own font | [Text and dialogue](guides/text.md#your-own-font) |
 | Add Mii parts, or free them from their limits and colours | [Mii parts](guides/mii-parts.md) |
 | Change a 3D model, or how Miis move, in Blender | [3D models](guides/models.md) |
 | Add genders, pronouns or starter Miis | [Menus](guides/menus.md) |
@@ -25,7 +28,7 @@ This is unofficial fan tooling, not connected to Nintendo. It contains no game f
 
 New here? Start with [Your first mod](getting-started/first-mod.md). Been here before? See [What's new](whats-new.md).
 
-Only here for the launcher? See [Saves](launcher/saves.md), [Miis](launcher/miis.md), [Look](launcher/look.md) and [Linux](getting-started/linux.md).
+Only here for the launcher? See [Saves](launcher/saves.md), [Miis](launcher/miis.md), [Look](launcher/look.md), [Controls](launcher/controls.md) and [Linux](getting-started/linux.md).
 
 ## The one rule
 

@@ -1,6 +1,6 @@
 # Recipes
 
-`recipe.json` lists the steps that build a mod, in order. Without one, `pack` makes it from the folders it finds.
+`recipe.json` lists the steps that build a mod, in order. You rarely have to write it: `pack` makes it from the commands you ran and the folders it finds.
 
 ```json
 {"steps": [
@@ -23,8 +23,12 @@ So do Mii parts and models: `{"do": "part clone", "source": "Eye009", "as": "Eye
 
 And copies of menu pieces: `{"do": "layout clone", "source": "L_BtnGlobal_02", "layout": "MiiEditor_Global", "as": "L_BtnGlobal_03", "hidden": true}`.
 
+Goods and quirks: `{"do": "goods clone", "source": "Guitar", "as": "CatGuitar", "say": ["Meow!", "One more!"]}` and `{"do": "quirk clone", "source": "VoiceLoud", "as": "BritishAccent", "accent": "british"}`.
+
 Newer steps and options: `{"do": "place play", "key": "FacilityMyShop"}`, `"shop"` and `"code"` for `place clone`, `"resize": true` and `"format": "ASTC_4x4"` for `tex build`, and `"lang": "all"` for `text build`, which puts your text into all 13 languages.
 
 `sdk-tools/examples/own-buildings/recipe.json` uses most of them.
+
+If you write your own `recipe.json`, `pack` tells you which copies it leaves out.
 
 Order matters: copy a place, a piece of clothing or a Mii part before you paint or reshape it. A recipe cannot change a save or a folder outside the mod.

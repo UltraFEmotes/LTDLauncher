@@ -173,6 +173,15 @@ static inline unsigned long GetTickCount(void) { struct timespec t; clock_gettim
 typedef volatile int LtdLock;
 static inline void ltd_lock(LtdLock *l) { while (__sync_lock_test_and_set(l, 1)) while (*l) __builtin_ia32_pause(); }
 static inline void ltd_unlock(LtdLock *l) { __sync_lock_release(l); }
+/* The number the game makes out of a name (murmur3). */
+static inline uint32_t ltd_hash(const char *s) {
+    uint32_t n = (uint32_t)strlen(s), h = 0, k, i;
+    for (i = 0; i + 4 <= n; i += 4) { memcpy(&k, s + i, 4); k *= 0xcc9e2d51u; k = k << 15 | k >> 17; h ^= k * 0x1b873593u; h = h << 13 | h >> 19; h = h * 5 + 0xe6546b64u; }
+    for (k = 0; n > i; n--) k = k << 8 | (uint8_t)s[n - 1];
+    k *= 0xcc9e2d51u; k = k << 15 | k >> 17; h ^= k * 0x1b873593u; h ^= (uint32_t)strlen(s);
+    h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; return h ^ h >> 16;
+}
+
 /* Read a small text file of your mod's folder (e.g. settings) into buf; returns its length, or -1. */
 static inline int ltd_read_mod_file(const LtdApi *api, const char *name, char *buf, int size) {
     char path[600];

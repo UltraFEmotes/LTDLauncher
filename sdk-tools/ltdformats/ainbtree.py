@@ -8,6 +8,7 @@ Version 0x408 (this game) and 0x407.
 Strings in the file are offsets into the string pool at the end; here they are decoded to text. Sections this reader keeps
 as raw bytes (expressions "EXB", enum resolve entries) are kept unchanged.
 """
+import hashlib
 import struct
 
 PARAM_TYPES = ("int", "bool", "float", "string", "vec3", "pointer")
@@ -19,6 +20,9 @@ NULL_INDEX = 0x7FFF
 
 class AinbError(ValueError):
     pass
+
+
+START = 4    # a node's mark: made together with the tree (the first node of every command, the states of a state machine)
 
 
 class AinbDoc:
@@ -303,8 +307,8 @@ class AinbDoc:
         struct.pack_into("<I", head, 8, remap(_u32(head, 8)))
         struct.pack_into("<HH", head, 0x24, 0, 0)                   # base query, query count
         struct.pack_into("<H", head, 4, 0)                          # attachments
-        import os as _os
-        head[0x2C:0x3C] = _os.urandom(16)
+        own = "%s %d %s " % (self.pool_text(self.header[1]), new, src.node_name(idx))      # an id of its own, the same in every build
+        head[0x2C:0x3C] = hashlib.md5(own.encode("utf-8") + bytes(head[0x2C:0x3C])).digest()
         props, io, info = src._head(idx)
         nprops, nio = [], []
         for t in range(6):
@@ -379,6 +383,15 @@ class AinbDoc:
         is_int = self._input_at(consumer, input_name)[0] == 0
         self.add_plug(consumer, "int" if is_int else "generic",
                       struct.pack("<iI", query_node, self.string(input_name)) + (b"\0" * 8 if is_int else b""))
+
+    def set_root(self, node, command=0):
+        """Let a command start at another node. The game makes a tree's nodes from the ones with this mark on: a first node
+        without it isn't there when the tree starts, and the game closes."""
+        old, = struct.unpack_from("<H", self.commands[command], 20)
+        struct.pack_into("<H", self.commands[command], 20, node)
+        if old < len(self.nodes) and old not in [struct.unpack_from("<H", c, 20)[0] for c in self.commands]:
+            self.nodes[old][6] &= ~START
+        self.nodes[node][6] |= START
 
     def build(self) -> bytes:
         out = bytearray(0x74)

@@ -83,13 +83,6 @@ static uint64_t ltd_ask_game(LtdCtx *c, uint64_t function, uint64_t a, uint64_t 
     *c = saved;
     return result;
 }
-static uint32_t ltd_hash(const char *text) {                   /* the hash of a name, as the game makes it (murmur3) */
-    uint32_t h = 0, k; size_t n = strlen(text), i = 0;
-    for (; i + 4 <= n; i += 4) { memcpy(&k, text + i, 4); k *= 0xcc9e2d51; k = k << 15 | k >> 17; h ^= k * 0x1b873593; h = h << 13 | h >> 19; h = h * 5 + 0xe6546b64; }
-    if (n & 3) { k = 0; memcpy(&k, text + i, n & 3); k *= 0xcc9e2d51; k = k << 15 | k >> 17; h ^= k * 0x1b873593; }
-    h ^= (uint32_t)n; h ^= h >> 16; h *= 0x85ebca6b; h ^= h >> 13; h *= 0xc2b2ae35;
-    return h ^ h >> 16;
-}
 static uint64_t ltd_screen(LtdCtx *c, const char *name) {      /* one of the game's screens (RSDB/UIScreen has their names) */
     return ltd_ask_game(c, LTDG_SCREEN, ltd_read64(LTDG_SCREENS), ltd_hash(name), 0, 0, 0);
 }
@@ -306,6 +299,7 @@ static int ltd_scene(void (*scene)(void *data), void *data) {
     return 0;
 }
 static int ltd_scene_init(const LtdApi *api) {
+    if (ltd_scene_api) return 1;                               /* another file of this mod did it already */
     ltd_scene_api = api;
     if (strcmp(api->game_version, "1.0.0") != 0) { ltd_scene_api = 0; return 0; }
     return api->hook(LTDG_WINDOWS, ltds_tick, 0, &ltds.windows) && api->hook(LTDG_NOT_NOW, ltds_not_now, 0, &ltds.not_now);

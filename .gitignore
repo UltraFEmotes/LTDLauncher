@@ -24,6 +24,8 @@ ltdlmod-samples/
 *.dll
 *.pdb
 *.obj
+# (3D shapes of our own examples)
+!sdk-tools/examples/**/*.obj
 *.log
 bin/
 obj/

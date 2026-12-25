@@ -457,16 +457,27 @@ using (var framing = manager.Stage([NativeBridgeGate.FramingId],"1.0.0"))
             && log.StartsWith(Path.Combine(native.Build, "logs")), "fixed-host start: fixes on, same work folder and stock mods folder, its own log (nothing launched)");
         Require(!fx.Environment.ContainsKey("LTD_QA_REPLAY_TAIL") && !fx.Environment.ContainsKey("SSBU_SEQ"), "the fixed-host start carries no test input");
         Require(fx.Environment["SSBU_MENU"] == "0", "the fixed-host start turns the in-game F1 page and its start-up card off");
-        NativeProject.AllowInGameMenu(fx);
-        Require(fx.Environment["SSBU_MENU"] == "1", "the one-off remap start allows the F1 page on the fixed host");
         Require(fx.Arguments.Contains("\"" + fixes.Deployed + "\"") && fx.Arguments.StartsWith("/d /s /c \"\""), "the fixed-host command line quotes a project path with spaces for cmd.exe");
     }
     else Console.WriteLine("SKIP: the fixed host is not built on this PC");
     var stock = native.BuildStartInfo();
-    var remap = native.BuildStartInfo();
-    NativeProject.AllowInGameMenu(remap);
-    Require(remap.ArgumentList.Contains("SSBU_MENU=1") && !remap.ArgumentList.Contains("SSBU_MENU=0") && stock.ArgumentList.Contains("SSBU_MENU=0"),
-        "normal starts turn the F1 page off; the one-off remap start turns it on");
+    Require(stock.ArgumentList.Contains("SSBU_MENU=0"), "normal starts turn the F1 page off (buttons are changed on the Controls page)");
+    {   // v0.3: the Controls page's program and what it reads from it
+        var pad = PadLink.Prepare(native, fixes, gameRunning: false); var busy = PadLink.Prepare(native, fixes, gameRunning: true);
+        Require(File.Exists(pad.FileName) && Path.GetFileName(pad.FileName) == "tomodachi_pads.exe" && pad.WorkingDirectory == native.Work && pad.ArgumentList.SequenceEqual(new[] { "--pad-serve" })
+            && pad.Environment["SSBU_CONFIG"] == native.ControllersIni && !pad.Environment.ContainsKey("SSBU_SWITCH2") && busy.Environment["SSBU_SWITCH2"] == "0",
+            "Controls page: a program of its own name, the game's controllers.ini, and a running game keeps its Switch 2 controller (nothing launched)");
+        var link = new PadLink();
+        Require(link.Take("nn::pad: log line") is null && link.Take("@pads\t2") is null && link.Take("@pad\t0\t0\tswitch\tPro Controller\t-1") is null
+            && link.Take("@pad\t3\t1\txbox\tXbox Controller\t-1") is { What: "pads" } && link.Pads.Count == 2 && link.Pads[1] == new PadLink.Pad(3, 1, "xbox", "Xbox Controller"), "Controls page: the list of controllers is complete before it is shown");
+        Require(link.Take("@map\t3\t0\t0\tB") is null && link.Take("@map\t3\t8\t1\tLT or Up") is null && link.Take("@map\t3\t99\t1\tx") is null && link.Take("@mapend\t3") is { What: "map" }
+            && link.Maps[3][0] == new PadLink.Binding("B", false) && link.Maps[3][8] == new PadLink.Binding("LT or Up", true), "Controls page: which button does what, and which were changed");
+        Require(link.Take("@state\t3\t101\t32767\t0\t-32767\t16384") is { What: "state" } && link.States[3].Pressed == 0x101 && link.States[3].LX == 1 && link.States[3].RX == -1 && link.Take("@state\t3\tzz\tx") is not null, "Controls page: pressed buttons and sticks, a broken line does no harm");
+        Require(link.Take("@key\t0\tENTER / SPACE") is null && link.Take("@keyend") is { What: "keys" } && link.Keys[0] == "ENTER / SPACE", "Controls page: the keys");
+        Require(link.Take("@pads\t0") is { What: "pads" } && link.Pads.Count == 0 && link.Maps.Count == 0 && link.States.Count == 0, "Controls page: an unplugged controller is forgotten");
+        Require(PadLink.ConnectText("switch2", "paired", "Joy-Con 2 (L)")!.StartsWith("Joy-Con 2 (L) is connected!") && PadLink.ConnectText("switch2", "off", "") is null && PadLink.ConnectText("pair", "stopped", "") is null, "Controls page: what connecting tells");
+        Require(PadLink.GameKey(0xA1) == 0x10 && PadLink.GameKey(0xA2) == 0x11 && PadLink.GameKey(0x41) == 0x41, "Controls page: both Shift keys are one key for the game");
+    }
     Require(!stock.Environment.ContainsKey("LTD_VK_PIPE_RESCUE") && !stock.Environment.ContainsKey("LTD_VK_BC3_SUBST"), "a normal start never carries the fixes");
 }
 {
@@ -655,3 +666,35 @@ Console.WriteLine(".ltdlmod files: all checks above passed");
     Directory.Delete(d, true);
 }
 Console.WriteLine("first-run setup: all checks above passed");
+
+{   // the Discord status, against a stand-in for the Discord app
+    var pipeName = "ltd-test-" + Guid.NewGuid().ToString("N") + "-";
+    using var app = new System.IO.Pipes.NamedPipeServerStream(pipeName + "0", System.IO.Pipes.PipeDirection.InOut, 1, System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous);
+    using var limit = new CancellationTokenSource(10000);
+    async Task<(int, string)> Read()
+    {
+        var head = new byte[8]; await app.ReadExactlyAsync(head, limit.Token);
+        var body = new byte[BitConverter.ToInt32(head, 4)]; await app.ReadExactlyAsync(body, limit.Token);
+        return (BitConverter.ToInt32(head, 0), System.Text.Encoding.UTF8.GetString(body));
+    }
+    async Task Write(int kind, string text)
+    {
+        var body = System.Text.Encoding.UTF8.GetBytes(text);
+        await app.WriteAsync(BitConverter.GetBytes(kind).Concat(BitConverter.GetBytes(body.Length)).Concat(body).ToArray(), limit.Token);
+    }
+    var status = DiscordStatus.Start(3, () => " Party Island ", pipeName, 200);
+    await app.WaitForConnectionAsync(limit.Token);
+    var (kind, hello) = await Read();
+    Require(kind == 0 && hello.Contains("\"client_id\":\"" + DiscordStatus.AppId + "\"") && hello.Contains("\"v\":1"), "Discord is greeted with the launcher's number");
+    await Write(3, "{\"a\":1}");
+    Require(await Read() is (4, "{\"a\":1}"), "a ping from Discord is answered");
+    await Write(1, "{\"cmd\":\"DISPATCH\",\"evt\":\"READY\",\"data\":{}}");
+    var (frame, activity) = await Read();
+    Require(frame == 1 && activity.Contains("SET_ACTIVITY") && activity.Contains("3 mods") && activity.Contains("\"On Party Island\"") && activity.Contains("\"Download\"") && activity.Contains("gamebanana.com/tools/25569"), "then it gets the status with the number of mods");
+    status.Dispose();
+    int left = 1;
+    try { left = await app.ReadAsync(new byte[1], limit.Token); } catch (IOException) { left = 0; }
+    Require(left == 0, "the status goes away when the game closes");
+    Require(DiscordStatus.Activity(0, DateTimeOffset.UnixEpoch, 1) is var hidden && hidden.Contains("\"On the island\"") && hidden.Contains("No mods") && DiscordStatus.Activity(1, DateTimeOffset.UnixEpoch, 1).Contains("\"1 mod\""), "no mods and one mod are said right");
+}
+Console.WriteLine("Discord status: all checks above passed");

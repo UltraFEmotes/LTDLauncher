@@ -22,6 +22,16 @@ A new page with a {{Color:0000}}highlighted{{Color:ffff}} word.
 * Keep tags you do not know exactly as they are. `ltdkit text tags` explains them.
 * Write a real `{` as `{{U+007B}}`.
 
+## Your own font
+
+```powershell
+ltdkit font build .\my-font --where talk --mod .\mod-kit\MyMod
+```
+
+The folder holds a `.ttf` or `.otf`. `--where` is `talk`, `menus`, `serif` or `small`. Letters your font does not have stay in the game's font. `--size 1.1` makes the letters bigger.
+
+Share only fonts whose licence allows it. `ltdkit font export` gives you the game's own to look at: keep those to yourself.
+
 ## New messages
 
 A label the game does not have is added as a new message. It shows only where something asks for it, for example a new place, a new minigame or a code mod.

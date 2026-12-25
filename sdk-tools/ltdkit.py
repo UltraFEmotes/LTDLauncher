@@ -36,11 +36,26 @@ Places (island buildings and objects: actor packs + RSDB rows):
                 [--shop NAME | --code NAME]            a shop with its own stock, or a building that runs your code (examples/own-buildings)
     place look KEY --mod MODDIR                        its own model and textures, so the original keeps its look
     place play KEY [--animation Auto] --mod MODDIR     plays an animation of its model all the time
+    place walls KEY --fit [--door X Z] --mod MODDIR    walls, door and paths that fit its own model
 
 Clothing (added next to the game's own clothes, never in place of them):
     cloth list [--match "*cat*"]                      key, English name, type, colours, price
     cloth clone "Cat cap" --as ClothHeadwearMine --mod MODDIR [--title TEXT] [--price N] [--colors N] [--give N]
                                                        a new piece with its own pictures, icons, name and price
+                                                       (see-through parts of its picture are cut out of it)
+    cloth sign DIR --as ClothHeadwearMine --mod MODDIR  a flat sign above the head, from one PNG
+
+What Miis eat, get and do (all of it added, never in place of the game's):
+    food clone "Apple pie" --as MoonPie --mod MODDIR [--title TEXT] [--price N] [--taste Sweet]
+    goods clone Guitar --as CatGuitar --mod MODDIR [--title TEXT] [--item ItemGuitar=ItemMine] [--say LINE ...]
+                                                       a level-up gift Miis use, with your item and words
+    quirk clone WalkFloat --as Superhero --mod MODDIR [--title TEXT] [--stand QUIRK] [--say LINE ...]
+                                                       a little quirk; it can take parts from several and talk on the way
+    quirk clone VoiceLoud --as BritishAccent --mod MODDIR --accent british
+                                                       Miis with it have an accent
+
+Fonts:
+    font build DIR --mod MODDIR [--where talk]         the game writes with your own .ttf or .otf
 
 Menus (the pieces of a Layout/*.blarc.zs):
     layout show MiiEditor_Global                       its pieces: name, place, size
@@ -69,6 +84,7 @@ import argparse
 import array
 import copy
 import fnmatch
+import io
 import json
 import math
 import os
@@ -79,12 +95,13 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from ltdformats import bflyt, bfres, gltf, rig, zs, sarc, msbt, msbp, msbpcolor, byml, bymljson, restbl, bntx, bwav, bars, bfont, gamedata, miifile, miilook, ainb  # noqa: E402
+from ltdformats import bflyt, bfres, gltf, rig, walls, zs, sarc, msbt, msbp, msbpcolor, byml, bymljson, restbl, bntx, bwav, bars, bfont, gamedata, miifile, miilook, ainb, ainbtree, treeedit, talktree  # noqa: E402
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 WINDOWS = os.name == "nt"
 PLUGIN = "plugin.dll" if WINDOWS else "plugin.so"      # the built file of a code mod; mod.json says plugin.dll on both
 LANGS = ["USen", "USes", "USfr", "EUen", "EUde", "EUes", "EUfr", "EUit", "EUnl", "JPja", "KRko", "CNzh", "TWzh"]
@@ -783,6 +800,52 @@ def paint_small(romfs, mod, painted):
     return written
 
 
+HOLES_FILE = ".ltdkit-holes.json"       # in the mod folder: the masks cut_holes changed
+
+
+def cut_holes(romfs, mod, holes, given):
+    """See-through parts painted into the picture of a mod's own clothes: cut into the mask clothes have for that (all colours share
+    it). holes: {"..._Body": the see-through channel of each picture, None without any}; given: the masks the modder painted."""
+    from PIL import Image, ImageChops
+    f = Path(mod) / HOLES_FILE
+    known = set(json.loads(f.read_text(encoding="utf-8"))) if f.is_file() else set()
+    masks = {}
+    for base, channels in holes.items():
+        channels, rel = [c for c in channels if c is not None], "Tex/%s_Msk.bntx.zs" % base
+        here = Path(mod) / "romfs" / rel
+        if not here.is_file():
+            if channels:
+                print("%s: this piece has no cut-out mask, so the see-through parts of its picture stay solid." % base)
+            continue
+        if not channels and rel not in known:
+            continue
+        doc, source = bntx.Bntx.parse(zs.read(here)), recorded_copies(mod).get(rel)
+        t = start = doc.textures[0]
+        if rel in known and rel not in given and source and (Path(romfs) / source).is_file():        # built again: from the uncut one
+            start = bntx.Bntx.parse(zs.read(Path(romfs) / source)).textures[0]
+        if not channels and start is not t:                       # no hole left: the game's own mask, bit for bit
+            t.take(start)
+            write_mod_file(mod, rel, doc.build())
+            masks[t.name] = t.image()
+            known.discard(rel)
+            print("%s: whole again" % rel)
+            continue
+        size = max([(t.width, t.height)] + [c.size for c in channels])
+        mask = start.image().convert("RGBA").getchannel("R").resize(size)
+        for c in channels:
+            mask = ImageChops.darker(mask, c.resize(size))
+        if size != (t.width, t.height):
+            t.resize(*size)
+        t.replace(Image.merge("RGBA", (mask,) * 4))
+        write_mod_file(mod, rel, doc.build())
+        masks[t.name] = t.image()
+        (known.add if channels else known.discard)(rel)
+        print("%s: %s" % (rel, "cut out where the picture is see-through" if channels else "whole again"))
+    if known or f.is_file():
+        f.write_text(json.dumps(sorted(known)) + "\n", encoding="utf-8")
+    return masks
+
+
 def cmd_tex_build(a):
     from PIL import Image
     romfs = find_romfs(a.romfs)
@@ -797,7 +860,7 @@ def cmd_tex_build(a):
         if cut is None:
             raise SystemExit("%s: no game texture file in its path (keep the folders tex export made)." % png)
         groups.setdefault("/".join(parts[:cut]), []).append(("/".join(parts[cut:-1]), png.stem, png))
-    written, painted = [], {}
+    written, painted, holes = [], {}, {}
     for rel, items in groups.items():
         containers, archive = open_textures(romfs, rel, a.mod)
         by_inner = dict(containers)
@@ -813,6 +876,13 @@ def cmd_tex_build(a):
                     raise SystemExit("%s: %s has no texture %r" % (png, rel, name))
             img = Image.open(png).convert("RGBA")
             own = rel.startswith("Tex/") and not (Path(romfs) / rel).is_file()      # a picture of the mod's own copy may have any size
+            piece = re.fullmatch(r"(\w*Cloth\w+)_Alb(\.\d+)?", name) if own else None
+            if piece:
+                seen = img.getextrema()[3][0] < 128
+                holes.setdefault(piece[1], []).append(img.getchannel("A") if seen else None)
+                if seen:
+                    img = colour_past_edge(img)
+                    img.putalpha(255)
             other_size = img.size != (t.width, t.height)
             if other_size and not (own or a.resize):
                 raise SystemExit("%s: the game's picture is %d x %d, this one %d x %d. For another size on purpose: tex build --resize" % (png, t.width, t.height, *img.size))
@@ -848,6 +918,9 @@ def cmd_tex_build(a):
             data = by_inner[""].build()
         write_mod_file(a.mod, rel, data)
         written.append(rel)
+    masks = cut_holes(romfs, a.mod, holes, set(groups))
+    painted.update(masks)
+    written += ["Tex/%s.bntx.zs" % m for m in masks if "Tex/%s.bntx.zs" % m not in written]
     if not written:
         print("No image differs from the game's: no mod written.")
         return 1
@@ -915,7 +988,9 @@ def cmd_layout_clone(a):
     rel = layout_file(romfs, a.layout)
     archive, inner, layout = open_layout(romfs, a.mod, rel)
     try:
-        layout.clone(a.pane, a.key, tuple(a.move or (0.0, 0.0)), False if a.hidden else None, a.code_text)
+        layout.clone(a.pane, a.key, tuple(a.move or (0.0, 0.0)), False if a.hidden else None, a.code_text and a.text is None)
+        if a.text is not None:
+            layout.set_words(a.key, a.text, lambda name: open_layout(romfs, a.mod, layout_file(romfs, name))[2])
     except KeyError:
         raise SystemExit("%s has no piece %s (ltdkit layout show %s lists them)." % (rel, a.pane, a.layout))
     except ValueError as e:
@@ -1222,19 +1297,22 @@ def cmd_model_build(a):
             print("Note: a changed animation is the same for every Mii. A .glb file with a new name adds an animation instead.")
         elif (romfs / rel).is_file():
             print("Note: %s is the game's own model, so this changes it for everything that uses it. To add a new one instead, copy it first (ltdkit part clone, cloth clone or place look)." % rel)
-    # moving hair: the physics file moves the original's points, so a new shape stays still
-    if (Path(a.mod) / "romfs" / PARTS_TABLE).is_file():
-        doc, stopped = byml.Document.parse(table_current(romfs, a.mod, PARTS_TABLE)), []
-        for r in doc.root:
-            for field in ("ModelUnit", "ModelUnitForHat", "FlippedModelUnit", "FlippedModelUnitForHat"):
-                unit = r.get(field)
-                if isinstance(unit, dict) and unit.get("PhivePhcl") and unit["Fmdb"].split("/")[-3] in still and path_stem(unit["Fmdb"]) in still[unit["Fmdb"].split("/")[-3]]:
-                    unit["PhivePhcl"] = ""
-                    stopped.append(r["FileName"])
-        if stopped:
-            write_mod_file(a.mod, PARTS_TABLE, doc.build())
-            written.append(PARTS_TABLE)
-            print("%s: a new shape does not swing (the original's physics only fit the original's shape)." % ", ".join(sorted(set(stopped))))
+    # what swings: the physics move bones, so a new shape swings when it hangs on them
+    units = []
+    for table, fields in (("RSDB/ClothModelParam.Product.100.rstbl.byml.zs", ("ModelUnit",)), (PARTS_TABLE, ("ModelUnit", "ModelUnitForHat"))):
+        if (Path(a.mod) / "romfs" / table).is_file():
+            units += [r[f] for r in table_look(Path(a.mod) / "romfs" / table).root for f in fields if isinstance(r.get(f), dict) and r[f].get("PhivePhcl")]
+    for name in sorted(still):
+        unit = next((u for u in units if path_stem(u["Fmdb"]) == name), None)
+        physics = romfs / "Phive/Cloth" / (path_stem(unit["PhivePhcl"]) + ".Nin_NX_NVN.bphcl") if unit else None
+        if physics is None or not physics.is_file():
+            continue
+        data, r = physics.read_bytes(), rig.Rig(model_data(romfs, a.mod, "Model/%s.bfres.zs" % name))
+        names = [b[0] for b in r.bones(r.models()[0])]
+        moved = [b for b in names if b.encode() + b"\0" in data and not re.match(r"Skl_|Spine|Neck|Hip|Waist$|Root|Head$|Head_|Z_|Headwear_Root", b)]
+        used = {names[i] for s in bfres.Bfres.parse(r.build()).shapes() for h in s.held() for i, _ in h}
+        swing = [b for b in moved if b in used]
+        print("%s: %s" % (name, "swings where it hangs on %s." % ", ".join(swing) if swing else "does not swing: nothing hangs on %s (weight points to it in Blender, ltdkit model export --rig)." % ", ".join(moved)))
     finish_mod(a.mod, romfs, a, written, "the files you made in Blender")
     return 0
 
@@ -1744,6 +1822,19 @@ def rewrite_strings(v, refs):
     return v
 
 
+def rewrite_keys(v, refs):
+    """rewrite_strings for the behaviour tables, where a name can have its hash beside it (Goods and GoodsHash)."""
+    if isinstance(v, list):
+        return [rewrite_keys(x, refs) for x in v]
+    if not isinstance(v, dict):
+        return refs.get(v, v) if isinstance(v, str) else v
+    new = {k: rewrite_keys(x, refs) for k, x in v.items()}
+    for k, x in v.items():
+        if isinstance(x, str) and new[k] != x and k + "Hash" in v:
+            new[k + "Hash"] = type(v[k + "Hash"])(murmur3_32(path_stem(new[k]).encode()))
+    return byml.HashDict(new.items(), v.width) if isinstance(v, byml.HashDict) else new
+
+
 def rewrite_byml(data, refs):
     """data with every string that names a renamed file pointed at the copy; other bytes stay as they are."""
     try:
@@ -2220,6 +2311,142 @@ def cmd_place_play(a):
     return 0
 
 
+# ---------------------------------------------------------------- walls, door and paths of a place
+# A building's pack lists its shapes in Phive/ControllerSetParam: bodies (Body, RingCursor, Entrance, on some also Camera and
+# FacilityWall) and the ShapeParam file of each. RingCursor is where the round cursor may not go, Entrance is where the player can go
+# in. Where Miis walk is WalkingGrid/<name>.byml, named by the building's row in RSDB/PassableCost.
+PASSABLE_TABLE = "RSDB/PassableCost.Product.100.rstbl.byml.zs"
+GRID_PATH = "App/Content/NX64/WalkingGrid/%s.byml"
+
+
+def place_shapes(pack, key):
+    """{body: (its ShapeParam file, or None)} of a place's pack, after giving a copy's shapes names of its own."""
+    rel = next((n for n in pack.names() if n.startswith("Phive/ControllerSetParam/")), None)
+    if rel is None:
+        raise SystemExit("%s has no walls (it is no building or object one can bump into)." % key)
+    doc = byml.Document.parse(pack.get(rel))
+    if path_stem(rel) == key:                                  # a copy: the game keeps shapes by their file's name, so one name = one shape
+        for kind in ("ShapeNamePathAry", "RigidBodyEntityNamePathAry"):
+            for e in doc.root.get(kind, []):
+                stem = path_stem(e["FilePath"])
+                old = work_to_romfs(e["FilePath"])
+                if stem.startswith(key) or old not in pack.names():
+                    continue
+                e["FilePath"] = renamed(e["FilePath"], stem, key + "_" + stem)
+                for f in pack.files:
+                    if f[0] == old:
+                        f[0] = work_to_romfs(e["FilePath"])
+        pack.files.sort(key=lambda f: sarc.name_hash(f[0], pack.key))
+        pack.set(rel, doc.build())
+    shapes = {e["Name"]: work_to_romfs(e["FilePath"]) for e in doc.root.get("ShapeNamePathAry", [])}
+    out = {}
+    for e in doc.root.get("RigidBodyEntityNamePathAry", []):
+        body = byml.Document.parse(pack.get(work_to_romfs(e["FilePath"]))).root
+        out[e["Name"]] = shapes.get(body.get("ShapeName"))
+    return out
+
+
+def cmd_place_walls(a):
+    romfs = Path(find_romfs(a.romfs))
+    pack_rel, table = "Pack/Actor/%s.pack.zs" % a.key, "RSDB/Actor.Product.100.rstbl.byml.zs"
+    if not (romfs / pack_rel).is_file() and not (a.mod and (Path(a.mod) / "romfs" / pack_rel).is_file()):
+        raise SystemExit("No place or object %s in the game%s." % (a.key, " or in %s" % a.mod if a.mod else ""))
+    pack = sarc.Sarc.parse(table_current(romfs, a.mod, pack_rel))
+    bodies = place_shapes(pack, a.key)
+    row = next(r for r in byml.Document.parse(table_current(romfs, a.mod, table)).root if r["Key"] == a.key)
+    costs = byml.Document.parse(table_current(romfs, a.mod, PASSABLE_TABLE))
+    cost = next((r for r in costs.root if r["__RowId"] == row["ComponentsKey"].get("PassableCostRef")), None)
+    grid_name = path_stem(cost["WalkingGrid"]) if cost and cost.get("WalkingGrid") else None
+    grid = byml.Document.parse(table_current(romfs, a.mod, "WalkingGrid/%s.byml" % grid_name)) if grid_name else None
+
+    if a.show or not (a.fit or a.box or a.door):
+        for name, rel in bodies.items():
+            root = byml.Document.parse(pack.get(rel)).root if rel in pack.names() else {}
+            print("%s%s" % (name, "" if root.get("Box") else ": a shape that is no box"))
+            for b in walls.boxes_of(root):
+                print("  x %6.2f to %6.2f   y %6.2f to %6.2f   z %6.2f to %6.2f" % (b[0], b[3], b[1], b[4], b[2], b[5]))
+        if grid:
+            g = grid.root
+            print("Where Miis walk (# closed, . open, = the street, D the door; the front is below):")
+            for z, line in enumerate(g["Grid"]):
+                print("  " + "".join("D" if (x + g["XStart"], z + g["ZStart"]) == (g["XGoal"], g["ZGoal"]) else {walls.CLOSED: "#", walls.STREET: "="}.get(c["CostValueData"], ".") for x, c in enumerate(line)))
+        return 0
+    if not a.mod:
+        raise SystemExit("--mod: the folder of your mod.")
+    if (romfs / pack_rel).is_file():
+        print("Note: %s is the game's own. To leave it alone, copy it first (ltdkit place clone)." % a.key)
+
+    body = bodies.get("Body")
+    if a.fit:
+        models = byml.Document.parse(table_current(romfs, a.mod, "RSDB/ModelInfo.Product.100.rstbl.byml.zs")).root
+        info = next((m for m in models if m["__RowId"] == row["ComponentsKey"].get("ModelInfoRef")), None)
+        if not info:
+            raise SystemExit("%s has no model to fit the walls to: give them with --box." % a.key)
+        model = open_model(romfs, a.mod, "Model/%s.bfres.zs" % path_stem(info["Fmdb"]))
+        every, low, ring = walls.fit([(lambda p: (p[0], p[3]))(s.placed()) for s in model.shapes()])
+        if not low:
+            raise SystemExit("%s's model has nothing a Mii could bump into: give the walls with --box." % a.key)
+    elif a.box:
+        every = [tuple(min(b[i], b[i + 3]) for i in range(3)) + tuple(max(b[i], b[i + 3]) for i in range(3)) for b in a.box]
+        if any(b[i + 3] - b[i] < 0.02 for b in every for i in range(3)):
+            raise SystemExit("--box X0 Y0 Z0 X1 Y1 Z1: two opposite corners, so every side is longer than 0.")
+        low = [b for b in every if b[1] < walls.HEAD]
+        ring = walls.inner(low)
+        if not low:
+            raise SystemExit("At least one box has to stand on the ground (Y0 below %g)." % walls.HEAD)
+    else:
+        every = walls.boxes_of(byml.Document.parse(pack.get(body)).root) if body in pack.names() else []
+        low = [b for b in every if b[1] < walls.HEAD]
+        if not low and not (a.door and len(a.door) == 2):
+            raise SystemExit("%s's walls are no boxes: give the door as --door X Z, or the walls too (--fit)." % a.key)
+
+    def put(name, boxes):
+        rel = bodies.get(name)
+        if rel in pack.names() and boxes:
+            doc = byml.Document.parse(pack.get(rel))
+            doc.root = walls.shape(boxes)
+            pack.set(rel, doc.build())
+            return True
+        return False
+    said = []
+    if a.fit or a.box:
+        for name in ("Body", "Camera", "FacilityWall"):
+            put(name, every)
+        put("RingCursor", ring)
+        said.append("%d wall box(es)" % len(every))
+    old = walls.boxes_of(byml.Document.parse(pack.get(bodies["Entrance"])).root) if bodies.get("Entrance") in pack.names() else []
+    x = a.door[0] if a.door else (old[0][0] + old[0][3]) / 2 if old else 0.0
+    if a.door and len(a.door) > 2:
+        raise SystemExit("--door X, or --door X Z.")
+    if a.door and not old:
+        raise SystemExit("%s cannot be entered, so it has no door. Copy a building one can enter (ltdkit place clone FacilitySupermarket ...)." % a.key)
+    z = a.door[1] if a.door and len(a.door) == 2 else walls.front(low, x)
+    if old:
+        half = a.door_width / 2
+        put("Entrance", [(x - half, 0.0, z - 1.6, x + half, 0.4, z + 1.0)])
+        said.append("the door at x %g, z %g" % (round(x, 2), round(z, 2)))
+    written = [pack_rel]
+    if grid and low:
+        own = grid_name if grid_name == a.key or (romfs / pack_rel).is_file() else a.key
+        opened = walls.paths(grid.root, low, x)
+        rel = "WalkingGrid/%s.byml" % own
+        write_mod_file(a.mod, rel, grid.build())
+        written.append(rel)
+        if own != grid_name:
+            cost["WalkingGrid"] = GRID_PATH % own
+            write_mod_file(a.mod, PASSABLE_TABLE, costs.build())
+            written.append(PASSABLE_TABLE)
+        said.append("paths for the Miis (%d open cell(s))" % opened)
+        g = grid.root
+        wide, deep = g["XEnd"] - g["XStart"] + 1, g["ZEnd"] - g["ZStart"]
+        if any(b[0] < -wide - 0.2 or b[3] > wide + 0.2 or b[2] < -deep - 0.2 or b[5] > deep + 0.2 for b in low):
+            print("Note: the walls are bigger than the ground the place takes on the island (x %d to %d, z %d to %d): neighbours can stand inside. Copy a bigger building, or make the model smaller." % (-wide, wide, -deep, deep))
+    write_mod_file(a.mod, pack_rel, pack.build())
+    print("%s: %s." % (a.key, ", ".join(said)))
+    finish_mod(a.mod, romfs, a, written, "the commands you ran")
+    return 0
+
+
 # ---------------------------------------------------------------- Mii parts (RSDB MiiParts, Mii/PartsOrder)
 # A part is a row of RSDB/MiiParts: its type (Category), its number in that type (PartsIndex, what a Mii's look holds: one byte
 # for everything but hair), its picture or model and its icons. Mii/PartsOrder/<type> lists the numbers in the order of the
@@ -2250,7 +2477,7 @@ def cmd_part_list(a):
     kinds = {}
     for r in rows:
         kinds.setdefault(r["Category"], []).append(r)
-    if not a.type and not a.match:
+    if not a.type and not a.match and not a.swings:
         print("%-14s %5s  %s" % ("type", "parts", "copy with part clone"))
         for k in sorted(kinds):
             print("%-14s %5d  %s" % (k, len(kinds[k]), "yes" if k in FLAT_PARTS + SOLID_PARTS else "not yet"))
@@ -2259,10 +2486,12 @@ def cmd_part_list(a):
     shown = 0
     print("%-24s %-14s %6s  %s" % ("name", "type", "number", "icon"))
     for r in sorted(rows, key=lambda r: (r["Category"], r["PartsIndex"])):
-        if (a.type and r["Category"].lower() != a.type.lower()) or (a.match and not fnmatch.fnmatch(r["FileName"].lower(), a.match.lower())):
+        if (a.type and r["Category"].lower() != a.type.lower()) or (a.match and not fnmatch.fnmatch(r["FileName"].lower(), a.match.lower())) or (a.swings and not (isinstance(r.get("ModelUnit"), dict) and swinging(romfs, r["ModelUnit"]))):
             continue
         print("%-24s %-14s %6d  %s" % (r["FileName"], r["Category"], r["PartsIndex"], r["EditorIconName"] or r["EditorMaskIconName"]))
         shown += 1
+        if a.swings:
+            print("    swings: " + ", ".join(swinging(romfs, r["ModelUnit"])))
     print("%d part(s). Copy one under a new name: ltdkit part clone <name> --as <new name> --mod <folder>" % shown)
     return 0
 
@@ -2397,6 +2626,18 @@ def cloth_names(romfs):
     return out
 
 
+def swinging(romfs, unit):
+    """The bones of a model that the game's physics move: its .phcl file names them. [] for one that does not swing."""
+    f = Path(romfs) / "Phive/Cloth" / (path_stem(unit.get("PhivePhcl") or "-") + ".Nin_NX_NVN.bphcl")
+    model = Path(romfs) / "Model" / (path_stem(unit.get("Fmdb") or "-") + ".bfres.zs")
+    if not f.is_file() or not model.is_file():
+        return []
+    data, r = f.read_bytes(), rig.Rig(zs.read(model))
+    bones = [b[0] for b in r.bones(r.models()[0])]
+    known = [b for b in bones if b.encode() + b"\0" in data and not re.match(r"Skl_|Spine|Neck|Hip|Waist$|Root|Head$|Head_|Z_|Headwear_Root", b)]
+    return known
+
+
 def cmd_cloth_list(a):
     romfs = find_romfs(a.romfs)
     names = cloth_names(romfs)
@@ -2410,6 +2651,11 @@ def cmd_cloth_list(a):
             continue
         m = models[r["ModelHash"]]
         price = prices.get(CLOTH_PRICE % r["PriceKey"])
+        if a.swings:
+            bones = swinging(romfs, m["ModelUnit"])
+            if not bones:
+                continue
+            en += "   swings: " + ", ".join(bones)
         print("%-44s %-10s %7d %7s  %-6s %s" % (key, r["Type"], len(m["ColorVariation"]), "" if price is None else price,
                                                "own" if m["ModelUnit"]["ModelResName"] == key else "shared", en))
         shown += 1
@@ -2616,6 +2862,80 @@ def cloth_entries(mods):
     return out
 
 
+SIGN = "ClothHeadwearOrnamentTopFlower"            # sits on top of the head, and its picture has a cut-out mask
+
+
+def sign_pictures(im):
+    """{ending: picture} of a sign: its colours (carried on under the see-through part, so no dark edge shows), its outline, a smooth surface."""
+    from PIL import Image
+    im = im.convert("RGBA")
+    a, soft, colours = im.getchannel("A"), im.convert("RGBa"), Image.new("RGB", im.size, (255, 255, 255))
+    clear = lambda x: x.getchannel("A").point(lambda v: 255 if v > 8 else 0)
+    for n in (4, 8, 16, 32, 64, 128):
+        small = soft.resize((n, n), Image.BOX).convert("RGBA")
+        colours.paste(small.convert("RGB").resize(im.size, Image.NEAREST), mask=clear(small).resize(im.size, Image.NEAREST))
+    colours.paste(im.convert("RGB"), mask=clear(im))
+    return {"Alb.00": colours.convert("RGBA"), "Msk": Image.merge("RGBA", (a, a, a, a)), "Nrm": Image.new("RGBA", im.size, (128, 128, 0, 255)), "Mic": Image.new("RGBA", im.size, (255, 0, 255, 255))}
+
+
+def cmd_cloth_sign(a):
+    """A flat sheet with any picture above the head, cut out where the picture is see-through: a new piece of headwear."""
+    import contextlib
+    import io
+    from PIL import Image
+    pictures = sorted(p for p in Path(a.dir).glob("*.png"))
+    if len(pictures) != 1:
+        raise SystemExit("%s: put one .png there, your sign (%d found)." % (a.dir, len(pictures)))
+    im = Image.open(pictures[0]).convert("RGBA")
+    if not im.getchannel("A").getbbox():
+        raise SystemExit("%s is see-through everywhere." % pictures[0])
+    if not (0.05 <= a.width <= 3 and -1 <= a.up <= 2):
+        raise SystemExit("--width: 0.05 to 3, --up: -1 to 2 (a Mii is about 1.2 high).")
+    height = a.width * im.height / im.width
+    size = next(n for n in (16, 32, 64, 128, 256, 512, 1024) if n >= min(1024, max(im.size)))      # the game's pictures are 16, 32, 64 ... wide
+    square = im.resize((size, size), Image.LANCZOS)             # the sheet has the picture's shape, so the picture itself may be square
+    romfs, ran = str(find_romfs(a.romfs)), io.StringIO()
+    look = cloth_look(SIGN, a.new_key)
+    x, y = a.width / 2, a.up
+    w = gltf.Writer("LTDSDK")
+    sheet = [(-x, y, .004), (x, y, .004), (x, y + height, .004), (-x, y + height, .004), (x, y, -.004), (-x, y, -.004), (-x, y + height, -.004), (x, y + height, -.004)]
+    attributes = {"POSITION": w.add(sheet, "VEC3", target=34962, box=True), "NORMAL": w.add([(0, 0, 1)] * 4 + [(0, 0, -1)] * 4, "VEC3", target=34962),
+                  "TEXCOORD_0": w.add([(0, 1), (1, 1), (1, 0), (0, 0)] * 2, "VEC2", target=34962)}      # readable from both sides
+    name = look + "__mt_Body"
+    w.doc.update(nodes=[{"name": name, "mesh": 0}], scenes=[{"nodes": [0]}], scene=0,
+                 meshes=[{"name": name, "primitives": [{"attributes": attributes, "indices": w.add([0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7], "SCALAR", "H", 34963)}]}])
+    named = [x for k, v in (("--id", a.id), ("--name", a.name)) if v for x in (k, v)] + ["--game-version", a.game_version]
+    with tempfile.TemporaryDirectory(prefix="ltdsign-") as tmp:
+        tmp = Path(tmp)
+        try:
+            with contextlib.redirect_stdout(ran):
+                main(["--romfs", romfs, "cloth", "clone", SIGN, "--as", a.new_key, "--mod", a.mod, "--colors", "1", "--give", str(a.give)] + (["--title", a.title] if a.title else [])
+                     + (["--price", str(a.price)] if a.price is not None else []) + (["--index", str(a.index)] if a.index is not None else []) + named)
+                model = tmp / "shape" / "Model" / (look + ".bfres.zs") / (look + ".glb")
+                model.parent.mkdir(parents=True)
+                model.write_bytes(w.build())
+                for end, picture in sign_pictures(square).items():
+                    p = tmp / "tex" / "Tex" / ("%s_Body_%s.bntx.zs" % (look, end)) / ("%s_Body_%s.png" % (look, end))
+                    p.parent.mkdir(parents=True)
+                    picture.save(p)
+                icon = "%s_00" % a.new_key
+                n = bntx.Bntx.parse(zs.read(Path(a.mod) / "romfs" / "Icon" / (icon + ".bntx.zs"))).textures[0].width
+                small = im.crop(im.getchannel("A").getbbox())
+                small.thumbnail((n * 7 // 8, n * 7 // 8), Image.LANCZOS)
+                whole = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+                whole.paste(small, ((n - small.width) // 2, (n - small.height) // 2))
+                p = tmp / "tex" / "Icon" / (icon + ".bntx.zs") / (icon + ".png")
+                p.parent.mkdir(parents=True)
+                whole.save(p)
+                main(["--romfs", romfs, "model", "build", str(tmp / "shape"), "--mod", a.mod] + named)
+                main(["--romfs", romfs, "tex", "build", str(tmp / "tex"), "--mod", a.mod, "--resize"] + named)
+        except SystemExit as e:
+            if e.code:
+                raise
+    print("%s: a flat sign from %s, %.2f wide and %.2f high, %.2f above the head's middle. It is a new piece of headwear, see-through where the picture is." % (a.new_key, pictures[0].name, a.width, height, a.up))
+    return 0
+
+
 def cmd_cloth_unlock(a):
     """Puts mods' clothes in an island's wardrobe, once: a colour the island has met already keeps its state and count."""
     import time
@@ -2716,6 +3036,536 @@ def cmd_food_list(a):
         print("%-22s %-26s %9s" % (r["Name"], en[:26], "$%d.%02d" % divmod(int(r["Price"]), 100)))
         shown += 1
     print("%d food(s)." % shown)
+    return 0
+
+
+TASTES = ("Sweet", "Salty", "Sour", "Spicy", "Oily", "Awful")
+FOOD_KINDS = ("Bread", "Confectionery", "Drink", "Egg", "Fish", "Fruit", "Meat", "Noodle", "Rice", "Vegetable")
+FOOD_TABLE = "RSDB/FoodParam.Product.100.rstbl.byml.zs"
+FOOD_ROOM = 512                                    # the save keeps so many foods; their pictures are Icon/Food<number>.bntx.zs, 000 to 489 in the game
+
+
+def number_foods(rows, first):
+    """New foods get the numbers behind the game's: the game wants them without a gap. Several mods with foods are numbered through."""
+    new = sorted((r for r in rows if int(r["TemporaryId"]) >= first), key=lambda r: (int(r["TemporaryId"]), r["Name"]))
+    if first + len(new) > FOOD_ROOM:
+        raise SystemExit("Too many new foods: a save holds %d, and %d of them are the game's." % (FOOD_ROOM, first))
+    for i, r in enumerate(new):
+        r["TemporaryId"] = type(r["TemporaryId"])(first + i)
+
+
+def put_text(m, label, text):
+    """A new message, or the one this mod made before."""
+    try:
+        m.texts[m.index_of(label)] = text
+    except KeyError:
+        m.add(label, text)
+
+
+def food_picture(row):
+    return "Icon/Food%03d.bntx.zs" % int(row["TextureId"])
+
+
+WISHES, WISH_PLACES = "FountainWishListData", 340    # the save remembers this many fountain wishes (the game itself has 268)
+GOODS_USED = 850738900                             # GoodsParam's Type of what Miis use (the level-up gifts); the others are treasures
+AI_TEXTS = "ProgramMsg/Ai/Ain.msbt"                # what Miis say to themselves
+
+
+def rsdb_rel(table):
+    return "RSDB/%s.Product.100.rstbl.byml.zs" % table
+
+
+SAVE_LAYOUT = "GameData/GameDataList.Product.100.byml.zs"
+
+
+def remember(romfs, mod, source, new, offered=True):
+    """The save gets a place for a new good or quirk (islands from before the mod, too). offered: it is among the level-up
+    gifts from the start, like the game's own once the gift menu is open; a treasure stays locked until somebody finds it."""
+    doc = byml.Document.parse(table_current(romfs, mod, SAVE_LAYOUT))
+    gamedata.add_member(doc.root, source, new, {murmur3_32(b"Lock"): murmur3_32(b"Opened")} if offered else None)
+    write_mod_file(mod, SAVE_LAYOUT, doc.build())
+    return SAVE_LAYOUT
+
+
+def goods_rows(romfs):
+    s = load_archive(romfs, "USen")
+    m = msbt.Msbt.parse(s.get("ReplaceMsg/Goods_Name.msbt"), tag_names(s))
+    english = {m.label_of(i): re.sub(r"\{\{[^}]*\}\}", "", x).strip() for i, x in enumerate(m.texts)}
+    return [(r, english.get(r["Name"], "")) for r in load_rsdb(romfs, "GoodsParam").root]
+
+
+def goods_behaviours(goods_row, conditions, defines):
+    """What Miis do with a good: the AIDefine rows whose condition asks for it."""
+    ask = {r["__RowId"] for r in conditions if isinstance(r.get("NessessaryGoods"), dict) and r["NessessaryGoods"].get("KeyForGoods") == goods_row["__RowId"]}
+    return [r for r in defines if r["ComponentsKey"].get("ExecutionCondition") in ask]
+
+
+def actors_named(v):
+    """The HoldStyle and PutStyle rows a behaviour's row names."""
+    if isinstance(v, dict):
+        v = v.values()
+    if isinstance(v, str):
+        return {v} if re.search(r"/(HoldStyle|PutStyle)/", v) else set()
+    return set().union(*(actors_named(x) for x in v)) if not isinstance(v, (int, float, bool, type(None))) else set()
+
+
+GROUPS, GROUP_ACTIONS, DIRECTORS = "GroupActionAndWeightList", "AIParamGroupAction", "MasterModule"     # what several Miis do together: weighted lists -> scenes -> how each one goes
+
+
+def group_scenes(good, lists, actions, directors, short_films):
+    """What several Miis do together with a good: (its directors, its scenes, the lists with nothing else in them, the mixed lists)."""
+    own = {r["__RowId"] for r in directors if r["GoodsCondition"]["Goods"]["KeyForGoods"] == good and (short_films or not path_stem(r["__RowId"]).startswith("Demo"))}
+    acts = {r["__RowId"] for r in actions if r["MasterModule"] in own}
+    own &= {r["MasterModule"] for r in actions}
+    rows, only = {r["__RowId"]: r for r in lists}, {}
+
+    def share(key, above=()):
+        if key not in only and key in rows:
+            every = [(x["Weight"], x["GroupAction"] in acts) for x in rows[key]["List"]]
+            every += [(x["Weight"], share(x[GROUPS], above + (key,)) > 0.99) for x in rows[key]["GroupList"] if x[GROUPS] not in above]
+            total = sum(w for w, _ in every)
+            if above and any(x[GROUPS] in above for x in rows[key]["GroupList"]):
+                return sum(w for w, y in every if y) / total if total else 0
+            only[key] = sum(w for w, y in every if y) / total if total else 0
+        return only.get(key, 0)
+
+    for key in rows:
+        share(key)
+    return own, acts, {k for k, v in only.items() if v > 0.99}, {k for k, v in only.items() if 0 < v <= 0.99}
+
+
+def cmd_goods_list(a):
+    romfs = find_romfs(a.romfs)
+    conditions, defines = load_rsdb(romfs, "ExecutionCondition").root, load_rsdb(romfs, "AIDefine").root
+    phases = {r["__RowId"]: r for r in load_rsdb(romfs, "PhaseSetting").root}
+    styles = {r["__RowId"]: r for x in ("HoldStyle", "PutStyle") for r in load_rsdb(romfs, x).root}
+    shown = 0
+    print("%-22s %-26s %s" % ("key", "name", "what Miis do with it"))
+    for r, en in sorted(goods_rows(romfs), key=lambda x: (int(x[0]["Type"]) != GOODS_USED, x[0]["Name"])):
+        used = int(r["Type"]) == GOODS_USED
+        if not (used or a.all) or a.match and not (fnmatch.fnmatch(r["Name"].lower(), a.match.lower()) or fnmatch.fnmatch(en.lower(), a.match.lower())):
+            continue
+        does = goods_behaviours(r, conditions, defines) if used else []
+        things = sorted({path_stem(styles[x]["ActorKey"]) for d in does for x in actors_named(phases.get(d["ComponentsKey"].get("PhaseSetting"), {})) if x in styles and styles[x].get("ActorKey")})
+        print("%-22s %-26s %s" % (r["Name"], en[:26], "%d things, with %s" % (len(does), ", ".join(things)) if does else "a treasure"))
+        shown += 1
+    print("%d good(s)." % shown)
+    return 0
+
+
+def cmd_goods_clone(a):
+    """A new good. Miis get everything they do with the one it is copied from: rows of their own, asking for the new good."""
+    romfs = Path(find_romfs(a.romfs))
+    source, new = food_key(goods_rows(romfs), a.source), a.new_key
+    if not PLACE_KEY.fullmatch(new):
+        raise SystemExit("The new key must be letters, digits and _ (start with a letter, at most 48).")
+    docs = {}
+
+    def table(name):
+        if name not in docs:
+            docs[name] = byml.Document.parse(table_current(romfs, a.mod, rsdb_rel(name)))
+        return docs[name].root
+
+    stock = table_look(romfs / rsdb_rel("GoodsParam")).root
+    if any(r["Name"].lower() == new.lower() for r in stock):
+        raise SystemExit("The game has a good %s: take another key." % new)
+    swap = {}
+    for pair in a.item or []:
+        old, eq, own = pair.partition("=")
+        actors = {r["Key"]: r["__RowId"] for r in table("Actor")}
+        if not eq or old not in actors or own not in actors:
+            raise SystemExit("--item %s: write OLD=NEW with two items that exist (make yours first: ltdkit place clone %s --as ... --mod %s)." % (pair, old or "ItemEasel", a.mod))
+        swap[actors[old]] = actors[own]
+    for r in table(GROUPS):                        # built again: the same good, not one more
+        for x, y in (("GroupList", GROUPS), ("List", "GroupAction")):
+            r[x][:] = [e for e in r[x] if not path_stem(e[y]).startswith(new + "_")]
+    for name in ("GoodsParam", "AIDefine", "ExecutionCondition", "PhaseSetting", "AinParam", "HoldStyle", "PutStyle", GROUPS, GROUP_ACTIONS, DIRECTORS):
+        rows = table(name)
+        rows[:] = [r for r in rows if r.get("Name") != new] if name == "GoodsParam" else [r for r in rows if not path_stem(r["__RowId"]).startswith(new + "_")]
+    old = next(r for r in stock if r["Name"] == source)
+    number = lambda like: type(like)(murmur3_32(new.encode()))
+    row = copy.deepcopy(old)
+    row.update(Name=new, AIGoodsType=number(old["AIGoodsType"]), IsUnlocked=old["IsUnlocked"] or int(old["Type"]) == GOODS_USED, __RowId=renamed(old["__RowId"], source, new))
+    written, copies = [], {}
+    picture = "Icon/%s.bntx.zs" % old["IconName"]
+    if old["IconName"] and (romfs / picture).is_file():
+        own = "Item" + new
+        data, ok = rename_bntx_texture(zs.read(romfs / picture), old["IconName"], own)
+        if not ok:
+            raise SystemExit("%s: its picture could not be copied." % source)
+        row["IconName"], rel = own, "Icon/%s.bntx.zs" % own
+        write_mod_file(a.mod, rel, data)
+        copies[rel] = picture
+        written.append(rel)
+    table("GoodsParam").append(row)
+
+    does = goods_behaviours(old, table("ExecutionCondition"), table("AIDefine")) if int(old["Type"]) == GOODS_USED else []
+    scenes = [d for d in does if d["Key"].startswith("Demo")]
+    if not a.scenes:
+        does = [d for d in does if d not in scenes]
+    by_id = {x: {r["__RowId"]: r for r in table(x)} for x in ("ExecutionCondition", "PhaseSetting", "AinParam", "HoldStyle", "PutStyle", GROUPS, GROUP_ACTIONS, DIRECTORS)}
+    refs, made, labels = {old["__RowId"]: row["__RowId"]}, [], set()
+
+    def also(kind, key):
+        """This row gets a copy for the new good, too."""
+        if key in by_id[kind] and key not in refs:
+            refs[key] = renamed(key, "", new + "_")
+            made.append((kind, by_id[kind][key]))
+            return by_id[kind][key]
+
+    def held(row):
+        for x in sorted(actors_named(row)):
+            for kind in ("HoldStyle", "PutStyle"):
+                if x in by_id[kind] and by_id[kind][x].get("ActorKey") in swap:
+                    also(kind, x)
+
+    directors, acts, only, mixed = group_scenes(old["__RowId"], table(GROUPS), table(GROUP_ACTIONS), table(DIRECTORS), a.scenes) if does else ((), (), (), ())
+    for x in sorted(directors):
+        held(also(DIRECTORS, x))
+    for kind, keys in ((GROUP_ACTIONS, acts), (GROUPS, only)):
+        for x in sorted(keys):
+            also(kind, x)
+    for d in does:
+        also("ExecutionCondition", d["ComponentsKey"]["ExecutionCondition"])
+        phase = also("PhaseSetting", d["ComponentsKey"].get("PhaseSetting"))
+        if phase is None:
+            continue
+        param = also("AinParam", phase.get("AinParam"))
+        if param:
+            labels.add((param["AinParamDic"].get("MessageLabel") or {}).get("StringValue") or "")
+        held(phase)
+    labels.discard("")
+    s = load_archive(romfs, "USen")
+    spoken = set(msbt.Msbt.parse(s.get(AI_TEXTS), tag_names(s)).labels.values())
+    anims, played = dict(x.split("=", 1) for x in (a.anim or []) if "=" in x), set()
+    if len(anims) != len(a.anim or []):
+        raise SystemExit("--anim: write OLD=NEW (ltdkit ai show <behaviour> lists the animations).")
+    pack = sarc.Sarc.parse(table_current(romfs, a.mod, AI_PACK))
+    for n in [n for n in pack.names() if n.startswith("AI/%s_" % new)]:
+        pack.files[:] = [f for f in pack.files if f[0] != n]
+    trees = 0
+    for ain in sorted({r["Ain"] for kind, r in made if kind == "PhaseSetting" and r.get("Ain")}):        # the behaviours themselves, where words or movements change
+        if ain_to_pack(ain) not in pack.names():
+            continue
+        tree, own = ainb.Ainb(pack.get(ain_to_pack(ain))), 0
+        words = {v for _, n, v in tree.string_params() if n == "MessageLabel" and v in spoken} if a.say else set()
+        for v in words:
+            own += tree.set_param_values("MessageLabel", v, new + "Wait")
+        for before, after in anims.items():
+            hits = tree.set_param_values("ASName", before, after)
+            own += hits
+            played |= {before} if hits else set()
+        if own:
+            labels |= words
+            refs[ain] = renamed(ain, "", new + "_")
+            tree.rename(path_stem(refs[ain]) + ".root")
+            pack.set(ain_to_pack(refs[ain]), tree.build())
+            trees += 1
+    if set(anims) - played:
+        raise SystemExit("%s: Miis do not play %s with it (ltdkit ai show %s lists the animations)." % (source, ", ".join(sorted(set(anims) - played)), does[0]["Key"] if does else source))
+    if trees or (Path(a.mod) / "romfs" / AI_PACK).is_file():
+        write_mod_file(a.mod, AI_PACK, pack.build())
+        written.append(AI_PACK)
+    for r in table(GROUPS):                        # lists with more in them: the new good's scenes stand beside the old one's
+        if r["__RowId"] in mixed:
+            for x, y in (("GroupList", GROUPS), ("List", "GroupAction")):
+                r[x] += [rewrite_keys(copy.deepcopy(e), refs) for e in r[x] if e[y] in refs]
+    for kind, r in made:
+        r = rewrite_keys(copy.deepcopy(r), refs)
+        if kind == "ExecutionCondition" and int(r["GoodsType"]) == int(old["AIGoodsType"]):
+            r["GoodsType"] = number(r["GoodsType"])
+        if kind in ("HoldStyle", "PutStyle"):
+            r["ActorKey"] = swap[r["ActorKey"]]
+        if kind == "AinParam" and a.say and (r["AinParamDic"].get("MessageLabel") or {}).get("StringValue"):
+            r["AinParamDic"]["MessageLabel"]["StringValue"] = new + "Wait"
+        table(kind).append(r)
+    for d in does:
+        d = rewrite_strings(copy.deepcopy(d), refs)
+        d.update(Key="%s_%s" % (new, d["Key"]), __RowId=renamed(d["__RowId"], "", new + "_"))
+        table("AIDefine").append(d)
+    wish = next((r for r in table(WISHES) if r["WishGoodsKey"] == source), None)
+    if wish:                                       # the gift list shows the goods whose fountain wish came true
+        rows = table(WISHES)
+        rows[:] = [r for r in rows if r["WishGoodsKey"] != new]
+        if len(rows) >= WISH_PLACES:
+            raise SystemExit("The save has no place for one more fountain wish (%d at most)." % WISH_PLACES)
+        own = copy.deepcopy(wish)
+        own.update(WishGoodsKey=new, Label=new, IsAutoComeTrue=not a.wish, FountainLevel=type(wish["FountainLevel"])(a.wish or 0),
+                   SortIndex=type(wish["SortIndex"])(1 + max(int(r["SortIndex"]) for r in rows if r["WishGoodsKey"])),
+                   __RowId="%s/Goods_%s.%s" % (wish["__RowId"].rpartition("/")[0], new, wish["__RowId"].rpartition("/")[2].partition(".")[2]))
+        rows.append(own)
+    for name, doc in docs.items():
+        if name != "Actor":
+            doc.root.sort(key=lambda r: r["__RowId"].encode())
+            write_mod_file(a.mod, rsdb_rel(name), doc.build())
+            written.append(rsdb_rel(name))
+    written.append(remember(romfs, a.mod, source, new, wish and not a.wish))
+    if a.say and not labels:
+        print("Note: Miis say nothing of their own while they use %s, so --say changed nothing." % source)
+    for lang in LANGS:
+        try:
+            rel = "Mals/" + mals_path(romfs, lang).name
+        except SystemExit:
+            continue                               # (a dump without this language)
+        s = sarc.Sarc.parse(table_current(romfs, a.mod, rel))
+        marks = re.compile(r"(?:\{\{[^}]*\}\})*")
+        for file, before, after, words in (("Name", source, new, a.title), ("NamePlural", source + "_Plural", new + "_Plural", a.plural or a.title), ("Caption", "Caption_" + source, "Caption_" + new, a.about)):
+            file = "ReplaceMsg/Goods_%s.msbt" % file
+            if file not in s.names():
+                continue
+            m = msbt.Msbt.parse(s.get(file), tag_names(s))
+            try:
+                text = m.texts[m.index_of(before)]
+            except KeyError:
+                continue
+            put_text(m, after, marks.match(text).group(0) + words if words else text)
+            s.set(file, m.build())
+        if a.say and labels and AI_TEXTS in s.names():
+            m = msbt.Msbt.parse(s.get(AI_TEXTS), tag_names(s))
+            text = m.texts[m.index_of(sorted(labels)[0])]
+            for i, line in enumerate(a.say):
+                put_text(m, new + "Wait" + ("_V%03d" % (i - 1) if i else ""), marks.match(text).group(0) + line)
+            s.set(AI_TEXTS, m.build())
+        write_mod_file(a.mod, rel, s.build())
+        written.append(rel)
+    record_copies(a.mod, copies)
+    print("%s -> %s: a good of its own; Miis can do %d thing(s) with it, as with %s%s." % (source, new, len(does), source, ", and %d with each other" % len(acts) if acts else ""))
+    if scenes and not a.scenes:
+        print("Left out: %d scene(s) that show %s itself (--scenes takes them along)." % (len(scenes), source))
+    if row["IconName"] != old["IconName"]:
+        print("Its picture: ltdkit tex export Icon/%s.bntx.zs --mod %s --out <folder>, paint the PNG, then ltdkit tex build <folder> --mod %s" % (row["IconName"], a.mod, a.mod))
+    finish_mod(a.mod, romfs, a, written, "the commands you ran")
+    return 0
+
+
+# A little quirk is a row that says what a Mii does its own way: how it walks, stands, eats, greets, gets angry, looks, sounds.
+QUIRK_PARTS = {"walk": ("GrpWlkWalkType",), "stand": ("GrpStdStandType",), "eat": ("GrpEatEatType",), "greet": ("GrpGrtGreetingType",), "angry": ("GrpAgyGetAngryType",),
+               "face": ("GrpExpExpressionType", "GrpExpUseExpression", "GrpExpXLink", "GrpExpTagNegative", "GrpExpTagPositive", "GrpExpBlinkPause"),
+               "stomach": ("GrpStmStomachType",), "voice": ("GrpVocVoiceType",), "other": ("GrpOtrOtherType",)}
+NOTHING = 3069107721                               # "None" in these tables
+
+
+def quirk_rows(romfs):
+    s = load_archive(romfs, "USen")
+    m = msbt.Msbt.parse(s.get("ReplaceMsg/Habit_Name.msbt"), tag_names(s))
+    english = {m.label_of(i): re.sub(r"\{\{[^}]*\}\}", "", x).strip() for i, x in enumerate(m.texts)}
+    return [(r, english.get(r["Name"], "")) for r in load_rsdb(romfs, "HabitParam").root]
+
+
+def quirk_part(row):
+    """What a quirk is about: its own field is the one that names it."""
+    return next((p for p, fields in QUIRK_PARTS.items() if int(row[fields[0]]) != NOTHING), "face" if row["GrpExpXLink"] else "other")
+
+
+def cmd_quirk_list(a):
+    shown = 0
+    print("%-24s %-9s %s" % ("key", "about", "name"))
+    for r, en in sorted(quirk_rows(find_romfs(a.romfs)), key=lambda x: (quirk_part(x[0]), x[0]["Name"])):
+        if a.match and not (fnmatch.fnmatch(r["Name"].lower(), a.match.lower()) or fnmatch.fnmatch(en.lower(), a.match.lower())):
+            continue
+        print("%-24s %-9s %s" % (r["Name"], quirk_part(r), en))
+        shown += 1
+    print("%d little quirk(s)." % shown)
+    return 0
+
+
+MII_WORDS = {"catchphrase": "0000", "happy": "0001", "sad": "0002", "angry": "0003", "greeting": "0004", "shout": "0006"}    # a Mii's own expressions
+
+
+def spoken_line(line):
+    """What a Mii says: {catchphrase}, {happy} ... stand for its own expression."""
+    def own(m):
+        if m[1].lower() not in MII_WORDS:
+            raise SystemExit("--say: {%s} is not one of %s" % (m[1], ", ".join("{%s}" % w for w in MII_WORDS)))
+        return ("{{Cap}}" if m[1][0].isupper() else "") + "{{WordLong:%s}}" % MII_WORDS[m[1].lower()]
+    return re.sub(r"(?<!\{)\{(\w+)\}(?!\})", own, line)
+
+
+def quirk_talk(romfs, mod, quirk, says, every):
+    """Miis with this quirk say these lines while they walk (none: no longer). The AI pack's name when it changed."""
+    stock = sarc.Sarc.parse(zs.read(Path(romfs) / AI_PACK))
+    pack = sarc.Sarc.parse(table_current(romfs, mod, AI_PACK))
+    tree, own = lambda name: stock.get("AI/%s.ainb" % name), talktree.module_name(quirk)
+    if not says and "AI/%s.ainb" % own not in pack.names():
+        return None
+    pack.files[:] = [f for f in pack.files if f[0] != "AI/%s.ainb" % own]
+    for walk in talktree.WALKS:
+        member = "AI/%s.ainb" % walk
+        have = talktree.talkers(pack.get(member))
+        if says:
+            pack.set(member, talktree.hang(tree, pack.get(member), [own]))
+        elif own in have:
+            pack.set(member, talktree.hang(tree, tree(walk), [x for x in have if x != own]))
+    if says:
+        pack.set("AI/%s.ainb" % own, talktree.say_module(tree, quirk, AI_TEXTS[:-5], quirk + "Walk", every))
+    write_mod_file(mod, AI_PACK, pack.build())
+    return AI_PACK
+
+
+# The countries whose voices the game has (ltdvoice.h). Each reads any text by the rules of its own language: that is the accent.
+ACCENTS = {"american": "LTD_AMERICAN", "british": "LTD_BRITISH", "french": "LTD_FRENCH", "canadian-french": "LTD_CANADIAN_FRENCH", "german": "LTD_GERMAN", "italian": "LTD_ITALIAN",
+           "spanish": "LTD_SPANISH", "latin-american": "LTD_LATIN_AMERICAN", "dutch": "LTD_DUTCH"}
+ACCENT_LINE = '    if (ltd_has_quirk(mii, "%s")) return %s;\n'
+ACCENTS_C = '''/* Which little quirk gives a Mii which accent. Written by ltdkit quirk clone --accent, which writes it anew each time. */
+#include "ltdvoice.h"
+
+static int accent(uint64_t mii) {
+%s    return LTD_OWN_VOICE;
+}
+void ltd_accents_init(const LtdApi *api) { ltd_voice_init(api, accent); }
+'''
+ACCENTS_START_C = '''#include "ltdmod.h"
+
+void ltd_accents_init(const LtdApi *api);          /* accents.c */
+
+LTD_EXPORT int tomo_mod_init(const LtdApi *api) {
+    ltd_accents_init(api);
+    return 1;
+}
+'''
+
+
+def quirk_accent(mod, quirk, accent):
+    """Miis with this quirk speak with this accent (None: no longer). Builds the mod's code; False when there was nothing to do."""
+    src = Path(mod) / "code" / "src"
+    f = src / "accents.c"
+    have = dict(re.findall(r'ltd_has_quirk\(mii, "(\w+)"\)\) return (LTD_\w+);', f.read_text(encoding="utf-8"))) if f.is_file() else {}
+    if not accent and quirk not in have:
+        return False
+    have.pop(quirk, None)
+    if accent:
+        have[quirk] = ACCENTS[accent]
+    src.mkdir(parents=True, exist_ok=True)
+    f.write_text(ACCENTS_C % "".join(ACCENT_LINE % x for x in have.items()), encoding="utf-8", newline="\n")
+    starts = [c for c in sorted(src.glob("*.c*")) if "tomo_mod_init" in c.read_text(encoding="utf-8", errors="replace")]
+    if not starts:
+        (src / "plugin.c").write_text(ACCENTS_START_C, encoding="utf-8", newline="\n")
+    elif not any("ltd_accents_init" in c.read_text(encoding="utf-8", errors="replace") for c in starts):
+        print("%s: add these two lines, then ltdkit code build %s\n    void ltd_accents_init(const LtdApi *api);      above tomo_mod_init\n    ltd_accents_init(api);                         in it" % (starts[0], mod))
+        return True
+    cmd_code_build(argparse.Namespace(mod=str(mod)))
+    return True
+
+
+def cmd_quirk_clone(a):
+    """A new little quirk: like the one it is copied from, with what it takes from others on top."""
+    romfs = Path(find_romfs(a.romfs))
+    quirks, new = quirk_rows(romfs), a.new_key
+    source = food_key(quirks, a.source)
+    if not PLACE_KEY.fullmatch(new):
+        raise SystemExit("The new key must be letters, digits and _ (start with a letter, at most 48).")
+    if any(r["Name"].lower() == new.lower() for r, _ in quirks):
+        raise SystemExit("The game has a little quirk %s: take another key." % new)
+    by_key = {r["Name"]: r for r, _ in quirks}
+    rel = rsdb_rel("HabitParam")
+    doc = byml.Document.parse(table_current(romfs, a.mod, rel))
+    doc.root[:] = [r for r in doc.root if r["Name"] != new]
+    row = copy.deepcopy(by_key[source])
+    row.update(Name=new, __RowId=renamed(row["__RowId"], source, new), SortKey=type(row["SortKey"])(int(row["SortKey"]) + 1))
+    for part, fields in QUIRK_PARTS.items():
+        if getattr(a, part):
+            other = by_key[food_key(quirks, getattr(a, part))]
+            if quirk_part(other) != part:
+                raise SystemExit("--%s: %s is about %s (ltdkit quirk list)." % (part, other["Name"], quirk_part(other)))
+            row.update({f: copy.deepcopy(other[f]) for f in fields})
+    if a.accent and not a.voice:                   # (an accent alone: not also loud or creepy, like the quirk it is copied from)
+        row.update({f: type(row[f])(NOTHING) for f in QUIRK_PARTS["voice"]})
+    says, every = [spoken_line(x) for x in a.say or []], a.every or [6.0, 15.0]
+    if not 0.5 <= every[0] <= every[-1] <= 600:
+        raise SystemExit("--every: the least and the most seconds between two lines, e.g. --every 6 15")
+    doc.root.append(row)
+    doc.root.sort(key=lambda r: r["__RowId"].encode())
+    write_mod_file(a.mod, rel, doc.build())
+    written = [rel, remember(romfs, a.mod, source, new)] + list(filter(None, [quirk_talk(romfs, a.mod, new, says, (every[0], every[-1]))]))
+    for lang in LANGS:
+        try:
+            rel = "Mals/" + mals_path(romfs, lang).name
+        except SystemExit:
+            continue                               # (a dump without this language)
+        s = sarc.Sarc.parse(table_current(romfs, a.mod, rel))
+        for file, before, after, words in (("Name", source, new, a.title), ("Caption", "Caption_" + source, "Caption_" + new, a.about)):
+            file = "ReplaceMsg/Habit_%s.msbt" % file
+            if file not in s.names():
+                continue
+            m = msbt.Msbt.parse(s.get(file), tag_names(s))
+            try:
+                text = m.texts[m.index_of(before)]
+            except KeyError:
+                continue
+            put_text(m, after, re.match(r"(?:\{\{[^}]*\}\})*", text).group(0) + words if words else text)
+            s.set(file, m.build())
+        if says and AI_TEXTS in s.names():
+            m = msbt.Msbt.parse(s.get(AI_TEXTS), tag_names(s))
+            for i, line in enumerate(says):
+                put_text(m, new + "Walk" + ("_V%03d" % (i - 1) if i else ""), line)
+            s.set(AI_TEXTS, m.build())
+        write_mod_file(a.mod, rel, s.build())
+        written.append(rel)
+    does = ["%s like %s" % (p, next((r["Name"] for r, _ in quirks if quirk_part(r) == p and all(r[f] == row[f] for f in fields)), "?")) for p, fields in QUIRK_PARTS.items() if int(row[fields[0]]) != NOTHING]
+    does += ["speaks %s" % a.accent] * bool(a.accent) + ["talks while walking"] * bool(says)
+    print("%s -> %s: a little quirk of its own (%s)." % (source, new, ", ".join(does)))
+    finish_mod(a.mod, romfs, a, written, "the commands you ran")
+    quirk_accent(a.mod, new, a.accent)
+    return 0
+
+
+def cmd_food_clone(a):
+    romfs = Path(find_romfs(a.romfs))
+    source = food_key(food_rows(romfs), a.source)
+    new = a.new_key
+    if not PLACE_KEY.fullmatch(new):
+        raise SystemExit("The new key must be letters, digits and _ (start with a letter, at most 48).")
+    doc = byml.Document.parse(table_current(romfs, a.mod, FOOD_TABLE))
+    stock = table_look(romfs / FOOD_TABLE).root
+    if any(r["Name"].lower() == new.lower() for r in stock):
+        raise SystemExit("The game has a food %s: take another key." % new)
+    old = next(r for r in stock if r["Name"] == source)
+    doc.root[:] = [r for r in doc.root if r["Name"] != new]        # built again: the same food, not one more
+    first = max(int(r["TemporaryId"]) for r in stock) + 1
+    used = {int(r["TextureId"]) for r in doc.root}
+    picture_number = next(n for n in (500 + (murmur3_32(new.encode()) + i) % 500 for i in range(500)) if n not in used)
+    row = copy.deepcopy(old)
+    row.update(Name=new, TemporaryId=type(old["TemporaryId"])(FOOD_ROOM + len(doc.root)), TextureId=type(old["TextureId"])(picture_number), __RowId=old["__RowId"].replace(source, new))
+    if a.price is not None:
+        row["Price"] = type(old["Price"])(a.price)
+    for given, all_of, before in ((a.taste, TASTES, "Taste"), (a.kind, FOOD_KINDS, "Food")):
+        if given:
+            for x in all_of:
+                row[before + x] = x in given
+    doc.root.append(row)
+    number_foods(doc.root, first)
+    write_mod_file(a.mod, FOOD_TABLE, doc.build())
+
+    before, picture = food_picture(old), food_picture(row)
+    data, ok = rename_bntx_texture(zs.read(romfs / before), before[5:-8], picture[5:-8])
+    if not ok:
+        raise SystemExit("%s: its picture could not be copied." % source)
+    write_mod_file(a.mod, picture, data)
+    record_copies(a.mod, {picture: before})
+    written = [FOOD_TABLE, picture]
+    for lang in LANGS:
+        try:
+            rel = "Mals/" + mals_path(romfs, lang).name
+        except SystemExit:
+            continue                               # (a dump without this language)
+        s = sarc.Sarc.parse(table_current(romfs, a.mod, rel))
+        for file, words in (("Food_Name", a.title), ("Food_NamePlural", a.plural or a.title), ("Food_Caption", a.about)):
+            file = "ReplaceMsg/%s.msbt" % file
+            if file not in s.names():
+                continue
+            m = msbt.Msbt.parse(s.get(file), tag_names(s))
+            try:
+                text = m.texts[m.index_of(source)]
+            except KeyError:
+                continue
+            put_text(m, new, re.match(r"(?:\{\{[^}]*\}\})*", text).group(0) + words if words else text)     # (a or an, one or many: the game's marks in front stay)
+            s.set(file, m.build())
+        write_mod_file(a.mod, rel, s.build())
+        written.append(rel)
+    print("%s -> %s: a food of its own, number %d, $%d.%02d." % (source, new, row["TemporaryId"], *divmod(int(row["Price"]), 100)))
+    print("Its picture: ltdkit tex export %s --mod %s --out <folder>, paint the PNG, then ltdkit tex build <folder> --mod %s" % (picture, a.mod, a.mod))
+    print("Sell it: put %s in the list of a shop of your own (examples/own-buildings)." % new)
+    finish_mod(a.mod, romfs, a, written, "the commands you ran")
     return 0
 
 
@@ -3098,11 +3948,10 @@ def cmd_ai_clone(a):
 
 def cmd_ai_tree(a):
     """A tree's nodes, numbered as ai build's files name them."""
-    from ltdformats import ainbtree
     pack = sarc.Sarc.parse(table_current(find_romfs(a.romfs), a.mod, AI_PACK))
-    name = "AI/%s.root.ainb" % a.tree
+    name = "AI/%s.ainb" % treeedit.full_name(a.tree)
     if name not in pack.names():
-        close = sorted(n[3:-len(".root.ainb")] for n in pack.names() if n.endswith(".root.ainb") and a.tree.lower() in n.lower())[:12]
+        close = sorted(n[3:-5].removesuffix(".root") for n in pack.names() if n.endswith(".ainb") and a.tree.lower().removesuffix(".module") in n.lower())[:12]
         raise SystemExit("No tree %s.%s" % (a.tree, (" Similar: " + ", ".join(close)) if close else ""))
     print(ainbtree.AinbTree(pack.get(name)).describe())
     return 0
@@ -3110,7 +3959,6 @@ def cmd_ai_tree(a):
 
 def tree_specs(folder):
     """[(path, spec)] of the tree files in a folder, checked."""
-    from ltdformats import treeedit
     out = []
     for p in sorted(Path(folder).rglob("*.json")):
         try:
@@ -3125,17 +3973,16 @@ def tree_specs(folder):
 
 
 def cmd_ai_build(a):
-    from ltdformats import treeedit
     romfs = find_romfs(a.romfs)
     pack = sarc.Sarc.parse(table_current(romfs, a.mod, AI_PACK))
 
     def read_tree(name):
-        full = "AI/%s.root.ainb" % name
+        full = "AI/%s.ainb" % treeedit.full_name(name)
         if full not in pack.names():
             raise ValueError("the game has no tree %s" % name)
         return pack.get(full)
     for p, spec in tree_specs(a.dir):
-        full = "AI/%s.root.ainb" % spec["tree"]
+        full = "AI/%s.ainb" % treeedit.full_name(spec["tree"])
         if spec["tree"] != spec["from"] and full in pack.names():
             raise SystemExit("%s: there is a tree %s already (in the game, or built into this mod before)." % (p, spec["tree"]))
         try:
@@ -3316,6 +4163,51 @@ def cmd_font_export(a):
         print("%s  %d KB" % (target, len(plain) // 1024))
         n += 1
     print("%d font(s). They are the game's own: for your own use on this PC only." % n)
+    return 0
+
+
+# What the game writes with which font: its font lists (fcpx) and the font in them that has the letters.
+FONT_USES = {"talk": ("Nomal_00", "NomalL_00"), "menus": ("System_00", "SystemS_00", "SystemL_00"), "serif": ("Mincho_00",), "small": ("Ruby_00",)}
+FONT_ARCHIVES = {"all": "Font.", "CNzh": "Font_CNzh.", "KRko": "Font_KRko.", "TWzh": "Font_TWzh."}
+
+
+def cmd_font_build(a):
+    romfs = find_romfs(a.romfs)
+    files = sorted(p for p in Path(a.dir).rglob("*") if p.suffix.lower() in (".ttf", ".otf"))
+    if not files:
+        raise SystemExit("No .ttf or .otf font in %s." % a.dir)
+    uses = a.where or ["talk", "menus"]
+    done, written = [], []
+    for lang in a.lang or ["all"]:
+        rel = next("Font/" + f.name for f in sorted((Path(romfs) / "Font").iterdir()) if f.name.startswith(FONT_ARCHIVES[lang]))
+        s = sarc.Sarc.parse(table_current(romfs, a.mod, rel))
+        for path in files:
+            plain = path.read_bytes()
+            try:
+                data, have = bfont.encode(plain), bfont.letters(plain)
+            except (ValueError, struct.error, IndexError) as e:
+                raise SystemExit("%s: %s" % (path, e))
+            name = "Mod" + (re.sub(r"[^A-Za-z0-9]", "", path.stem) or "Font")[:28] + "%04x" % (zlib.crc32(plain) & 0xFFFF) + (".bfotf" if plain[:4] == b"OTTO" else ".bfttf")
+            s.set("scft/" + name, data)
+            for use in uses:
+                for chain in FONT_USES[use]:
+                    inner = "fcpx/%s.bfcpx" % chain
+                    if inner not in s.names():
+                        continue
+                    c = bfont.Chain(s.get(inner))
+                    if name in [x[0] for x in c.fonts]:
+                        continue
+                    stock = [x[0] for x in c.fonts if not x[0].startswith("Mod")]
+                    c.add(name, stock[-1], a.size)
+                    s.set(inner, c.build())
+            if lang == (a.lang or ["all"])[0]:
+                missing = [ch for ch in map(chr, [*range(0x21, 0x7F), *(ord(x) for x in "\u00e9\u00e8\u00fc\u00f1\u00df\u00e7")]) if ord(ch) not in have]
+                done.append("%s: %d letter(s)%s" % (path.name, len(have), ", but not %s (those stay in the game's own font)" % " ".join(missing[:12]) if missing else ""))
+        write_mod_file(a.mod, rel, s.build())
+        written.append(rel)
+    print("\n".join(done))
+    print("The game writes with it: %s." % ", ".join({"talk": "what Miis and windows say", "menus": "menus and names", "serif": "the serif letters", "small": "the small letters over others"}[u] for u in uses))
+    finish_mod(a.mod, romfs, a, written, "your font files: share only fonts whose licence allows it")
     return 0
 
 
@@ -3501,7 +4393,7 @@ def cmd_code_build(a):
             raise SystemExit("%s did not compile." % s.name)
         objs.append(o)
     dll = mod / "plugin.dll"
-    r = subprocess.run([str(lld), "/dll", "/noentry", "/nodefaultlib", "/machine:x64", "/out:" + str(dll)] + [str(o) for o in objs]
+    r = subprocess.run([str(lld), "/dll", "/noentry", "/nodefaultlib", "/machine:x64", "/include:ltd_uses_windows", "/out:" + str(dll)] + [str(o) for o in objs]
                        + [str(l) for l in code_import_libs(lld)], capture_output=True, text=True)
     out = (r.stdout + r.stderr).strip()
     if out:
@@ -3528,20 +4420,42 @@ NEWER_CODE = re.compile(rb"ltdscene\.h|LtdLock|ltd_time|(?<![>.\w])(?:(?:pow|exp
 NEEDS = "Needs LTDSDK %s or newer."
 
 
+def see_through(png):
+    from PIL import Image
+    with Image.open(io.BytesIO(png)) as im:
+        return im.convert("RGBA").getextrema()[3][0] < 128
+
+
 def needs_newer(recipe, files):
-    """Does a package use anything that LTDSDK 0.2.0 cannot build?"""
+    """The LTDSDK a package needs when 0.2.0 cannot build it; None when it can."""
+    numbers = lambda v: isinstance(v, list) and any(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v)
+    if any(n.startswith("code/src/") and b"ltdvoice.h" in raw for n, raw in files.items()):
+        return "0.3.0"
+    if any(re.search(r"Cloth\w+_Alb[^/]*\.png$", n) and see_through(raw) for n, raw in files.items()):
+        return "0.3.0"
+    for s in recipe["steps"]:
+        if s["do"] in ("place walls", "font build", "food clone", "goods clone", "quirk clone", "cloth sign") or s["do"] == "layout clone" and "text" in s or any(numbers(v) for k, v in s.items() if k != "loop"):
+            return "0.3.0"
     for s in recipe["steps"]:
         if s["do"] in ("place play", "ai build", "tex clone") or s["do"] == "place clone" and {"shop", "code", "bare"} & set(s) \
                 or s["do"] == "tex build" and {"resize", "format"} & set(s) or s["do"] == "text build" and s.get("lang") == "all":
-            return True
-    return any(n.endswith(".glb") or ".bars.zs/" in n or n.startswith("code/src/") and NEWER_CODE.search(raw) for n, raw in files.items())
+            return "0.2.1"
+    newer = any(n.endswith(".glb") or ".bars.zs/" in n or n.startswith("code/src/") and NEWER_CODE.search(raw) for n, raw in files.items())
+    return "0.2.1" if newer else None
+
+
 COMPILING = False                                 # set by cmd_compile: the steps' "put the folder in mod-kit" hints do not apply
 RECIPE_STEPS = {                                  # do -> (ltdkit words, positional field, the step's input folder field)
     "place clone": (["place", "clone"], "source", None),
     "place look": (["place", "look"], "key", None),
     "place play": (["place", "play"], "key", None),
+    "place walls": (["place", "walls"], "key", None),
     "cloth clone": (["cloth", "clone"], "source", None),
     "part clone": (["part", "clone"], "source", None),
+    "food clone": (["food", "clone"], "source", None),
+    "goods clone": (["goods", "clone"], "source", None),
+    "quirk clone": (["quirk", "clone"], "source", None),
+    "cloth sign": (["cloth", "sign"], "dir", "dir"),
     "layout clone": (["layout", "clone"], "source", None),
     "ai clone": (["ai", "clone"], "behaviour", None),
     "ai build": (["ai", "build"], "dir", "dir"),
@@ -3551,10 +4465,11 @@ RECIPE_STEPS = {                                  # do -> (ltdkit words, positio
     "tex build": (["tex", "build"], "dir", "dir"),
     "model build": (["model", "build"], "dir", "dir"),
     "sound build": (["sound", "build"], "dir", "dir"),
+    "font build": (["font", "build"], "dir", "dir"),
     "code build": (None, None, None),
     "files": (None, "dir", "dir"),
 }
-PACK_TYPES = {"text build": (".txt",), "data build": (".json",), "tex build": (".png",), "model build": (".obj", ".glb"), "sound build": (".wav",), "ai build": (".json",),
+PACK_TYPES = {"text build": (".txt",), "data build": (".json",), "tex build": (".png",), "model build": (".obj", ".glb"), "sound build": (".wav",), "font build": (".ttf", ".otf"), "cloth sign": (".png",), "ai build": (".json",),
               "files": None}          # files: any type, but never a copy of a game file
 CODE_TYPES = (".c", ".cpp", ".h", ".hpp")
 PACK_EXTRA = ("README.md", "README.txt", "LICENSE", "LICENSE.txt", "icon.png", "clock.txt", "settings.txt", "probe.txt")
@@ -3562,15 +4477,67 @@ PACK_MIIS, MII_TYPES = "miis", (".ltd", ".ltdmii")     # Mii files a code mod re
 PACK_LIMITS = (4000, 64 << 20, 256 << 20)         # files, one file, all files (uncompressed)
 
 
+STEPS_FILE = ".ltdkit-steps.json"                 # in the mod folder: the copies made in it so far, as recipe steps
+
+
+def step_id(step):
+    """Which copy a step makes: running a command again for the same one replaces its step."""
+    return step["do"], str(step.get("as") or step.get("key") or step.get(RECIPE_STEPS[step["do"]][1])), str(step.get("layout", ""))
+
+
+def steps_made(src):
+    f = Path(src) / STEPS_FILE
+    try:
+        return [s for s in json.loads(f.read_text(encoding="utf-8")) if s.get("do") in RECIPE_STEPS] if f.is_file() else []
+    except (ValueError, AttributeError):
+        return []
+
+
+def remember_step(parser, a):
+    """After a command that puts a copy into a mod: note it, so that `pack` can put it into the recipe."""
+    do = "%s %s" % (getattr(a, "area", ""), getattr(a, "cmd", ""))
+    words, positional, folder = RECIPE_STEPS.get(do, (None, None, None))
+    if COMPILING or not words or not getattr(a, "mod", None) or getattr(a, "show", False) or folder and do != "cloth sign" or not (Path(a.mod) / "mod.json").is_file():
+        return
+    while True:                                   # the parser of this very command
+        deeper = next((x for x in parser._actions if isinstance(x, argparse._SubParsersAction)), None)
+        if deeper is None:
+            break
+        parser = deeper.choices[getattr(a, deeper.dest)]
+    step = {"do": do}
+    for x in parser._actions:
+        name = max(x.option_strings, key=len)[2:].replace("-", "_") if x.option_strings else x.dest
+        v = getattr(a, x.dest, None)
+        if name in ("help", "mod", "id", "name", "game_version", "romfs") or v is None or x.option_strings and v == x.default:
+            continue
+        step[name] = v
+    if folder:
+        try:
+            step[folder] = Path(a.dir).resolve().relative_to(Path(a.mod).resolve()).as_posix()
+        except ValueError:
+            print("To share this mod, move %s into %s and run the command again: a package can only hold what is in the mod's folder." % (a.dir, a.mod))
+            return
+    steps = steps_made(a.mod)
+    same = [i for i, s in enumerate(steps) if step_id(s) == step_id(step)]
+    if same:
+        steps[same[0]] = step
+    else:
+        steps.append(step)
+    (Path(a.mod) / STEPS_FILE).write_text(json.dumps(steps, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
 def default_recipe(src):
-    steps = []
+    made = steps_made(src)
+    last = [s for s in made if s["do"] == "place walls"]           # (they fit the model, so that has to be there first)
+    steps = [s for s in made if s not in last]
     text = src / "text"
     if text.is_dir():
         for lang in sorted(p.name for p in text.iterdir() if p.is_dir() and p.name in LANGS):
             steps.append({"do": "text build", "dir": "text/" + lang, "lang": lang})
-    for do, folder in (("data build", "data"), ("tex build", "tex"), ("model build", "model"), ("sound build", "sound"), ("ai build", "ai"), ("files", "files")):
+    for do, folder in (("data build", "data"), ("tex build", "tex"), ("model build", "model"), ("sound build", "sound"), ("font build", "font"), ("ai build", "ai"), ("files", "files")):
         if (src / folder).is_dir():
             steps.append({"do": do, "dir": folder})
+    steps += last
     if (src / "code" / "src").is_dir() or (src / "plugin.dll").is_file():
         steps.append({"do": "code build"})
     return {"steps": steps}
@@ -3613,13 +4580,14 @@ def step_argv(step, folder, out):
         if not re.fullmatch(r"[a-z][a-z0-9_-]{0,23}", k) or k in ("mod", "romfs", "out", "profile"):
             raise SystemExit("recipe step %r: option %r is not allowed." % (step["do"], k))
         flag = "--" + k.replace("_", "-")
-        for item in (v if isinstance(v, list) and k != "loop" else [v]):
+        together = isinstance(v, list) and v and (k == "loop" or all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v))     # [0, 90]: one option with two numbers
+        for item in (v if isinstance(v, list) and not together else [v]):
             if item is True:
                 argv.append(flag)
             elif isinstance(item, list):
                 argv += [flag] + [str(x) for x in item]
             elif item not in (False, None):
-                argv += [flag, str(item)]
+                argv += [flag + "=" + item] if isinstance(item, str) and item.startswith("-") else [flag, str(item)]
     return argv + ["--mod", str(out)]
 
 
@@ -3780,7 +4748,7 @@ def copies_of(romfs, src, recipe, into):
     import io
     shutil.copyfile(src / "mod.json", into / "mod.json")
     for step in recipe["steps"]:
-        if step["do"] not in ("code build", "place play") and "dir" not in step:
+        if step["do"] not in ("code build", "place play", "place walls") and "dir" not in step:
             with contextlib.redirect_stdout(io.StringIO()):
                 main(["--romfs", str(romfs)] + step_argv(step, src, into))
     return into
@@ -3789,7 +4757,7 @@ def copies_of(romfs, src, recipe, into):
 def cmd_pack(a):
     recipe = read_recipe(Path(a.source)) if (Path(a.source) / "mod.json").is_file() else {"steps": []}
     does = [s["do"] for s in recipe["steps"]]
-    if (Path(a.source) / "romfs").is_dir() or not {"tex build", "model build"} & set(does) or all("dir" in s or s["do"] in ("code build", "place play") for s in recipe["steps"]):
+    if (Path(a.source) / "romfs").is_dir() or not {"tex build", "model build"} & set(does) or all("dir" in s or s["do"] in ("code build", "place play", "place walls") for s in recipe["steps"]):
         return pack_mod(a, Path(a.source))
     with tempfile.TemporaryDirectory(prefix="ltdpack-") as tmp:
         return pack_mod(a, copies_of(find_romfs(a.romfs), Path(a.source), recipe, Path(tmp)))
@@ -3851,6 +4819,19 @@ def pack_mod(a, base):
                 if c.any():
                     files[d + "/" + p.relative_to(folder).as_posix()] = c.trimmed("LTDSDK")
             report.append("models: %d with changes" % sum(1 for k in files if k.startswith(d + "/")))
+        elif do == "cloth sign":
+            for p in sorted(folder.glob("*.png")):
+                files[d + "/" + p.name] = p.read_bytes()
+            report.append("sign: " + d)
+        elif do == "font build":
+            game = sarc.Sarc.parse(zs.read(next((Path(romfs) / "Font").glob("Font.*.bfarc.zs"))))
+            own = {bfont.decode(game.get(n)).rstrip(b"\0") for n in game.names() if n.startswith("scft/")}
+            for p in sorted(folder.rglob("*")):
+                if p.suffix.lower() in PACK_TYPES[do]:
+                    if p.read_bytes().rstrip(b"\0") in own:
+                        raise SystemExit("%s is the game's own font: a .ltdlmod never carries the game's files." % p)
+                    files[d + "/" + p.relative_to(folder).as_posix()] = p.read_bytes()
+            report.append("fonts: %d" % sum(1 for k in files if k.startswith(d + "/")))
         elif do == "sound build":
             archives, left = {}, 0
             for p in sorted(folder.rglob("*.bwav.wav")):
@@ -3882,8 +4863,13 @@ def pack_mod(a, base):
             report.append("files: %d of the mod's own" % n)
     used = {str(s.get("dir", "")).replace("\\", "/").split("/")[0] for s in recipe["steps"]} | {"code" for s in recipe["steps"] if s["do"] == "code build"}
     left = [x for x in sorted({s["dir"].split("/")[0] for s in default_recipe(src)["steps"] if "dir" in s} | ({"code"} if (src / "code" / "src").is_dir() else set())) if x not in used]
+    has = {step_id(s) for s in recipe["steps"]}
+    left += ["%s %s" % step_id(s)[:2] for s in steps_made(src) if step_id(s) not in has]
     if left:
         report.append("NOT in the package, because recipe.json has no step for it: " + ", ".join(left))
+    if (src / COPIES_FILE).is_file() and not any(s["do"].endswith(("clone", "sign")) for s in recipe["steps"]):
+        report.append("NOT in the package: the copies in this mod (places, clothes, goods ...). They were made with an older LTDSDK: run those commands again, "
+                      "or list them in recipe.json")
     for extra in PACK_EXTRA:
         if (src / extra).is_file():
             files[extra] = (src / extra).read_bytes()
@@ -3898,9 +4884,10 @@ def pack_mod(a, base):
         manifest.pop(k, None)
     manifest["ltdlmod"] = LTDLMOD_FORMAT
     recipe["sdk"] = VERSION
-    if needs_newer(recipe, files):
-        manifest["description"] = (str(manifest.get("description", "")).strip() + " " + NEEDS % VERSION).strip()
-        report.append("needs LTDSDK %s or newer on the player's PC, too (its description says so)" % VERSION)
+    needs = needs_newer(recipe, files)
+    if needs:
+        manifest["description"] = (str(manifest.get("description", "")).strip() + " " + NEEDS % needs).strip()
+        report.append("needs LTDSDK %s or newer on the player's PC, too (its description says so)" % needs)
     files["mod.json"] = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
     files["recipe.json"] = (json.dumps(recipe, indent=2) + "\n").encode("utf-8")
     if len(files) > PACK_LIMITS[0] or sum(len(b) for b in files.values()) > PACK_LIMITS[2] or any(len(b) > PACK_LIMITS[1] for b in files.values()):
@@ -3968,7 +4955,7 @@ def cmd_compile(a):
             print("[%d/%d] %s" % (n, len(recipe["steps"]), step["do"]), flush=True)
             if step["do"] == "code build":
                 if (src / "code" / "src").is_dir():
-                    shutil.copytree(src / "code" / "src", out / "code" / "src")
+                    shutil.copytree(src / "code" / "src", out / "code" / "src", dirs_exist_ok=True)      # (an accent's quirk has put its own code there already)
                     rc = main(["code", "build", str(out)])
                 elif (src / PLUGIN).is_file():
                     shutil.copyfile(src / PLUGIN, out / PLUGIN)
@@ -4103,7 +5090,18 @@ def merge_byml_roots(base, roots, names):
         rows = {r["__RowId"]: r for r in base}
         order = [r["__RowId"] for r in base]
         changes, added, removed, owners = {}, {}, set(), {}
+        longer, touched = {}, {}                             # lists in a row (such as what Miis can do together): every mod's additions
+        for root in roots:
+            for r in root:
+                old = rows.get(r["__RowId"])
+                for k in (k for k, v in old.items() if isinstance(v, list) and r.get(k) != v) if old else ():
+                    touched.setdefault((r["__RowId"], k), []).append(r.get(k))
+        for (rid, k), lists in touched.items():
+            if len(lists) > 1 and (both := merge_lists(rows[rid][k], lists)) is not None:
+                longer.setdefault(rid, {})[k] = both
         for root, name in zip(roots, names):
+            if longer:
+                root = [{**r, **{k: rows[r["__RowId"]][k] for k in longer[r["__RowId"]]}} if r["__RowId"] in longer else r for r in root]
             spec = rows_patch("", base, root)
             for rid, patch in spec.get("change", {}).items():
                 _overlay(changes.setdefault(rid, {}), patch, rid, name, owners)
@@ -4115,6 +5113,9 @@ def merge_byml_roots(base, roots, names):
                 added[rid] = (new, name)
             removed.update(spec.get("remove", []))
         out = [bymljson.merge(rows[rid], changes[rid]) if rid in changes else rows[rid] for rid in order if rid not in removed]
+        for i, r in enumerate(out):
+            if r["__RowId"] in longer:
+                out[i] = {**r, **longer[r["__RowId"]]}
         out += [new for new, _ in added.values()]
         out.sort(key=row_order)
         return out
@@ -4178,6 +5179,19 @@ def merge_sounds(base_raw, raws, names, rel):
     return base.build()
 
 
+def merge_talk(pack, walk, versions):
+    """Several mods' versions of a walking tree when all they did was to hang talking quirks into it: the tree with all of them; else None."""
+    tree = lambda name: pack.get("AI/%s.ainb" % name)
+    plain = tree(walk)
+    # (the modules' nodes have random ids, so not byte by byte: the same names in the same places, the talking ones in any order)
+    def looks(data):
+        names = [(n["name"], n["type"]) for n in ainbtree.AinbTree(data).nodes]
+        return [talktree.PREFIX if n.startswith(talktree.PREFIX) else (n, kind) for n, kind in names], sorted(names)
+
+    if all(looks(v) == looks(talktree.hang(tree, plain, talktree.talkers(v))) for v in versions):
+        return talktree.hang(tree, plain, set().union(*(talktree.talkers(v) for v in versions)))
+
+
 def merge_file(romfs, rel, blobs, names):
     """Merged bytes of one romfs file (blobs: each mod's file as stored, .zs compressed or not)."""
     stock_path = Path(romfs) / rel
@@ -4211,12 +5225,15 @@ def merge_file(romfs, rel, blobs, names):
                 doc = byml.Document.parse(old)
                 doc.root = merge_byml_roots(doc.root, [byml.Document.parse(v).root for v, _ in diff], [n for _, n in diff])
                 s.set(name, doc.build())
+            elif have and name[3:-5] in talktree.WALKS and (both := merge_talk(s, name[3:-5], [v for v, _ in diff])):
+                s.set(name, both)
             else:
                 raise MergeClash("%s :: %s: changed by %s" % (rel, name, " and ".join(n for _, n in diff)))
         out = s.build()
     elif base[:2] in (b"BY", b"YB"):
         doc = byml.Document.parse(base)
-        doc.root = merge_byml_roots(doc.root, [byml.Document.parse(r).root for r in raw], names)
+        roots = [byml.Document.parse(r).root for r in raw]
+        doc.root = gamedata.merge_lists(doc.root, roots) if rel == SAVE_LAYOUT else merge_byml_roots(doc.root, roots, names)
         if rel == PARTS_TABLE:
             check_parts(doc.root, byml.Document.parse(base).root)
         out = doc.build()
@@ -4251,6 +5268,10 @@ def cmd_merge_stage(a):
             data = merge_file(romfs, rel, [(d / "romfs" / rel).read_bytes() for d in ds], names)
         except MergeClash as e:
             raise SystemExit("These mods clash: %s. Untick one of %s." % (e, " / ".join(names)))
+        if rel == FOOD_TABLE:                                 # each mod counted its foods from the same number
+            doc = byml.Document.parse(zs.decompress(data))
+            number_foods(doc.root, len(table_look(romfs / FOOD_TABLE).root))
+            data = zs.compress(doc.build())
         (ds[0] / "romfs" / rel).write_bytes(data)
         for d in ds[1:]:
             (d / "romfs" / rel).unlink()
@@ -4336,6 +5357,7 @@ def main(argv=None):
     lac.add_argument("--move", nargs=2, type=float, metavar=("X", "Y"), help="how far from the original (the screen is 1920 x 1080; y goes up)")
     lac.add_argument("--hidden", action="store_true", help="not shown until a code mod shows it"); lac.add_argument("--mod", required=True)
     lac.add_argument("--code-text", action="store_true", help="a code mod fills in its text (else it shows the original's, or none)")
+    lac.add_argument("--text", help="words of its own, for a text or a button; \"\" = no text")
     lac.add_argument("--id"); lac.add_argument("--name"); lac.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"]); lac.set_defaults(fn=cmd_layout_clone)
 
     tex = top.add_parser("tex", help="textures (BNTX in Tex/ and the layout archives)").add_subparsers(dest="cmd", required=True)
@@ -4414,6 +5436,14 @@ def main(argv=None):
     ppl.add_argument("key", help="the place, e.g. FacilityCornerCafe"); ppl.add_argument("--animation", default="Auto", help="its name in the model (default Auto)")
     ppl.add_argument("--mod", required=True, help="mod folder"); ppl.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"]); ppl.set_defaults(fn=cmd_place_play)
     plk = pl.add_parser("look", help="give a cloned place its own copy of the model and textures, to paint without changing the original")
+    pwl = pl.add_parser("walls", help="walls, door and paths that fit a building's own model")
+    pwl.add_argument("key", help="the place, e.g. FacilityCornerCafe"); pwl.add_argument("--mod", help="mod folder")
+    pwl.add_argument("--fit", action="store_true", help="make the walls from its model, as it is in the mod now")
+    pwl.add_argument("--box", nargs=6, type=float, action="append", metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"), help="or give them yourself, one --box each: two opposite corners (y is up, z is the front)")
+    pwl.add_argument("--door", nargs="+", type=float, metavar="X", help="where the door is: X, or X Z (default: where it was, in the front wall)")
+    pwl.add_argument("--door-width", type=float, default=4.4, help="how wide the spot in front of the door is (default 4.4)")
+    pwl.add_argument("--show", action="store_true", help="only show what it has now")
+    pwl.add_argument("--id"); pwl.add_argument("--name"); pwl.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"]); pwl.set_defaults(fn=cmd_place_walls)
     plk.add_argument("key", help="the clone's key, e.g. ObjSDKFountain"); plk.add_argument("--mod", required=True)
     plk.add_argument("--model", help="the copy's model name (as long as the original's; default: made from the key)")
     plk.add_argument("--remove", action="store_true", help="undo: the clone uses the original's model and textures again")
@@ -4451,6 +5481,12 @@ def main(argv=None):
     fe = fo.add_parser("export", help="the game's fonts as plain .otf / .ttf files")
     fe.add_argument("--out", required=True); fe.add_argument("--match", help="file name pattern, e.g. 'ninP_Seurat*'")
     fe.set_defaults(fn=cmd_font_export)
+    fb = fo.add_parser("build", help="let the game write with your own font (.ttf, .otf); letters it lacks stay in the game's font")
+    fb.add_argument("dir", help="a folder with the font"); fb.add_argument("--mod", required=True)
+    fb.add_argument("--where", action="append", choices=sorted(FONT_USES), help="talk (what Miis and windows say), menus, serif, small; more than one --where is fine (default: talk and menus)")
+    fb.add_argument("--size", type=float, default=1.0, help="bigger or smaller letters, e.g. 1.1")
+    fb.add_argument("--lang", action="append", choices=sorted(FONT_ARCHIVES), help="all = every language but Chinese and Korean, which have fonts of their own: name them too for those")
+    fb.add_argument("--id"); fb.add_argument("--name"); fb.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"]); fb.set_defaults(fn=cmd_font_build)
 
     snd = top.add_parser("sound", help="sounds: music, ambience and short effects").add_subparsers(dest="cmd", required=True)
     sl = snd.add_parser("list", help="the sounds: length, channels, rate, loop")
@@ -4474,7 +5510,7 @@ def main(argv=None):
 
     cl = top.add_parser("cloth", help="clothes: list, copy one under a new key to paint, put a mod's clothes in a wardrobe").add_subparsers(dest="cmd", required=True)
     cll = cl.add_parser("list", help="the game's clothes: type, colours, price, name")
-    cll.add_argument("--match", help="key or name pattern, e.g. '*cap*'"); cll.set_defaults(fn=cmd_cloth_list)
+    cll.add_argument("--match", help="key or name pattern, e.g. '*cap*'"); cll.add_argument("--swings", action="store_true", help="only what swings when a Mii moves (tails, capes, wings, ...), with the bones that do"); cll.set_defaults(fn=cmd_cloth_list)
     clc = cl.add_parser("clone", help="a new piece of clothing, copied from one of the game's, with its own pictures, icons, name and price")
     clc.add_argument("source", help="the piece to copy: its key or English name (ltdkit cloth list)"); clc.add_argument("--as", dest="new_key", required=True, help="the new key, e.g. ClothHeadwearMyCap")
     clc.add_argument("--mod", required=True); clc.add_argument("--title", help="its name in the game (default: the original's)")
@@ -4487,6 +5523,12 @@ def main(argv=None):
     clu = cl.add_parser("unlock", help="put mods' clothes in an island's wardrobe (LTDLauncher does this before a visit)")
     clu.add_argument("--mod", action="append", required=True, help="a mod folder with clothes in its mod.json (repeatable)")
     clu.add_argument("--profile", required=True, help="the profile folder (holding save\\Player.sav)"); clu.set_defaults(fn=cmd_cloth_unlock)
+    cls = cl.add_parser("sign", help="a flat sign above the head from one PNG, see-through where the picture is")
+    cls.add_argument("dir", help="a folder with one .png"); cls.add_argument("--as", dest="new_key", required=True, help="the new key, e.g. ClothHeadwearMySign"); cls.add_argument("--mod", required=True)
+    cls.add_argument("--title", help="its name in the game"); cls.add_argument("--price", type=int); cls.add_argument("--give", type=int, default=3, help="how many the island gets at the first visit (default 3)")
+    cls.add_argument("--width", type=float, default=0.9, help="how wide it is (default 0.9; a Mii is about 1.2 high); the height follows the picture")
+    cls.add_argument("--up", type=float, default=0.45, help="how far above the middle of the head it starts (default 0.45)"); cls.add_argument("--index", type=int, help="its slot in the save (default: chosen from the key)")
+    cls.add_argument("--id"); cls.add_argument("--name"); cls.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"]); cls.set_defaults(fn=cmd_cloth_sign)
     mo = top.add_parser("model", help="3D models: list, export to OBJ for Blender, build changed shapes back in").add_subparsers(dest="cmd", required=True)
     mol = mo.add_parser("list", help="models and their shapes")
     mol.add_argument("--match", default="Mii*", help="name pattern, e.g. 'MiiHairAll01*'"); mol.add_argument("--rig", action="store_true", help="also the bones and animations"); mol.add_argument("--animation", help="only animations of this name (a pattern)"); mol.add_argument("--mod", help="also this mod's own models"); mol.set_defaults(fn=cmd_model_list)
@@ -4499,7 +5541,7 @@ def main(argv=None):
     mob.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"]); mob.set_defaults(fn=cmd_model_build)
     pa = top.add_parser("part", help="Mii parts (eyes, mouths, hair, noses, ...): list, copy one under a new name to paint").add_subparsers(dest="cmd", required=True)
     pal = pa.add_parser("list", help="the types of Mii parts, or the parts of one type")
-    pal.add_argument("--type", help="e.g. Eye, Mouth, Eyebrow"); pal.add_argument("--match", help="name pattern, e.g. 'Eye00*'"); pal.set_defaults(fn=cmd_part_list)
+    pal.add_argument("--type", help="e.g. Eye, Mouth, Eyebrow"); pal.add_argument("--match", help="name pattern, e.g. 'Eye00*'"); pal.add_argument("--swings", action="store_true", help="only parts that swing when the Mii moves (hair), with the bones that do"); pal.set_defaults(fn=cmd_part_list)
     pac = pa.add_parser("clone", help="a new Mii part, copied from one of the game's, with its own pictures and icon; it is added to the Mii editor")
     pac.add_argument("source", help="the part to copy (ltdkit part list)"); pac.add_argument("--as", dest="new_key", required=True, help="the new name, e.g. EyeHeart")
     pac.add_argument("--mod", required=True); pac.add_argument("--index", type=int, help="its number (default: chosen from the name)")
@@ -4508,6 +5550,37 @@ def main(argv=None):
     fd = top.add_parser("food", help="the game's foods (RSDB FoodParam)").add_subparsers(dest="cmd", required=True)
     fl = fd.add_parser("list", help="foods: key, English name, price")
     fl.add_argument("--match", help="key or name pattern, e.g. '*tofu*'"); fl.set_defaults(fn=cmd_food_list)
+    fc = fd.add_parser("clone", help="a new food, copied from one of the game's, with its own name, price, taste and picture")
+    fc.add_argument("source", help="the food to copy: its key or English name (ltdkit food list)"); fc.add_argument("--as", dest="new_key", required=True, help="the new key, e.g. PizzaRoll")
+    fc.add_argument("--mod", required=True); fc.add_argument("--title", help="its name in the game (default: the original's)"); fc.add_argument("--plural", help="its name when there are several")
+    fc.add_argument("--about", help="what the game says about it"); fc.add_argument("--price", type=int, help="in cents: 450 is $4.50")
+    fc.add_argument("--taste", action="append", choices=TASTES, help="what it tastes like (more than one is fine; default: as the original)")
+    fc.add_argument("--kind", action="append", choices=FOOD_KINDS, help="what it is (more than one is fine; default: as the original)")
+    fc.add_argument("--id"); fc.add_argument("--name"); fc.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"]); fc.set_defaults(fn=cmd_food_clone)
+    qu = top.add_parser("quirk", help="little quirks: how Miis walk, stand, eat, greet ... (RSDB HabitParam)").add_subparsers(dest="cmd", required=True)
+    ql = qu.add_parser("list", help="little quirks: key, what they are about, English name")
+    ql.add_argument("--match", help="key or name pattern, e.g. 'walks*'"); ql.set_defaults(fn=cmd_quirk_list)
+    qc = qu.add_parser("clone", help="a new little quirk, copied from one of the game's; it can take its walk, pose, face, voice ... from others, all at once")
+    qc.add_argument("source", help="key or English name, e.g. WalkFloat or 'walks like a robot'; it decides the tab the new one is in"); qc.add_argument("--as", dest="new_key", required=True); qc.add_argument("--mod", required=True)
+    qc.add_argument("--title", help="its name, e.g. 'moves like a superhero'"); qc.add_argument("--about", help="the text under it")
+    qc.add_argument("--say", nargs="+", action="extend", metavar="LINE", help="what a Mii with it says now and then while walking; {catchphrase}, {happy}, {sad}, {angry}, {greeting} and {shout} are the Mii's own expressions")
+    qc.add_argument("--every", type=float, nargs=2, metavar=("LEAST", "MOST"), help="seconds between two lines (6 15)")
+    qc.add_argument("--accent", choices=sorted(ACCENTS), help="a Mii with it speaks with this accent: the voice of that country reads its lines (makes code, game 1.0.0)")
+    for part in QUIRK_PARTS:
+        qc.add_argument("--" + part, metavar="QUIRK", help="also %s like this one" % part if part not in ("face", "stomach", "voice", "other") else "also the %s of this one" % part)
+    qc.add_argument("--id"); qc.add_argument("--name"); qc.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"]); qc.set_defaults(fn=cmd_quirk_clone)
+    gd = top.add_parser("goods", help="what Miis get and use: the level-up gifts and treasures (RSDB GoodsParam)").add_subparsers(dest="cmd", required=True)
+    gl = gd.add_parser("list", help="goods Miis use: key, English name, how many things they do with it, which items they hold")
+    gl.add_argument("--match", help="key or name pattern, e.g. '*set*'"); gl.add_argument("--all", action="store_true", help="the treasures, too"); gl.set_defaults(fn=cmd_goods_list)
+    gc = gd.add_parser("clone", help="a new good, copied from one of the game's: Miis use it the same way, with your item, words and picture")
+    gc.add_argument("source", help="key or English name, e.g. Easel or 'painting set'"); gc.add_argument("--as", dest="new_key", required=True); gc.add_argument("--mod", required=True)
+    gc.add_argument("--title", help="its name"); gc.add_argument("--plural"); gc.add_argument("--about", help="the text under it")
+    gc.add_argument("--item", action="append", metavar="OLD=NEW", help="Miis hold or put down your item (made with place clone) instead, e.g. ItemEasel=ItemTelescope; can be repeated")
+    gc.add_argument("--say", nargs="+", action="extend", metavar="LINE", help="what Miis say to themselves while they use it: one or more lines")
+    gc.add_argument("--anim", action="append", metavar="OLD=NEW", help="Miis move differently while they use it; can be repeated")
+    gc.add_argument("--wish", type=int, metavar="LEVEL", help="players wish for it at the fountain first, from this fountain level on (without it: a gift from the start)")
+    gc.add_argument("--scenes", action="store_true", help="the short scenes with the old good, too")
+    gc.add_argument("--id"); gc.add_argument("--name"); gc.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"]); gc.set_defaults(fn=cmd_goods_clone)
     sh = top.add_parser("shop", help="the supermarket").add_subparsers(dest="cmd", required=True)
     ss = sh.add_parser("specials", help="today's four daily specials of an island (Player.sav); --set changes them (backs the save up first)")
     ss.add_argument("--profile", required=True, help="the profile folder (holding save\\Player.sav)")
@@ -4526,7 +5599,9 @@ def main(argv=None):
     cp.add_argument("--force", action="store_true", help="replace a mod folder of the same id that was not built from a .ltdlmod")
     cp.set_defaults(fn=cmd_compile)
     a = p.parse_args(argv)
-    return a.fn(a)
+    done = a.fn(a)
+    remember_step(p, a)
+    return done
 
 
 if __name__ == "__main__":

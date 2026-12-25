@@ -13,10 +13,14 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import uuid
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -29,7 +33,7 @@ MODS = ROOT / "mod-kit"
 PROFILES = ROOT / "native-test" / "profiles"
 DATA = ROOT / "linux" / "local-data"
 GAME_VERSION = "1.0.0"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SAVE_FILES = ("Map.sav", "Mii.sav", "Player.sav")
 KEEP_BACKUPS = 5
 KEEP_LOGS = 20
@@ -662,12 +666,14 @@ SETTINGS = [       # key, section, label, hint, default, [(value, words)] (None:
     ("resolution_scale", "Display", "Resolution", "Lower is much lighter on a weak graphics chip.", "1.0", [("0.5", "540p (fastest)"), ("0.6667", "720p"), ("1.0", "1080p"), ("1.5", "1620p"), ("2.0", "4K")]),
     ("widescreen", "Display", "Widescreen", "More picture at the sides on an ultrawide monitor.", "off", [("off", "Off (16:9)"), ("auto", "Fit the screen")]),
     ("frame_rate", "Display", "Frame rate", "Automatic drops to 30 while a scene is too heavy.", "60", [("60", "60 fps"), ("auto", "Automatic"), ("30", "30 fps")]),
+    ("show_fps", "Display", "Show FPS", "Frames per second: in a corner of the game, or in the window's title.", "game",
+     [("game", "On the game"), ("title", "In the title bar"), ("off", "Off")]),
     ("vsync", "Display", "Vsync", "How finished frames reach the monitor.", "auto", [("auto", "Automatic"), ("display", "Follow the monitor"), ("clock", "Steady clock"), ("on", "On"), ("off", "Off (may tear)"), ("mailbox", "Mailbox")]),
     ("console_mode", "Display", "Console mode", "What the game is told. Leave it at docked.", "docked", [("docked", "Docked"), ("handheld", "Handheld")]),
     ("profile", "Graphics", "Quality", "Low sets 540p and a steady clock for weak PCs.", "custom", [("custom", "Custom"), ("low", "Low (weak PC)")]),
     ("gpu", "Graphics", "Graphics card", "auto, or part of its name (AMD, Intel, RTX).", "auto", None),
     ("anisotropic_filtering", "Graphics", "Texture filtering", "Sharper textures at flat angles.", "game", [("game", "Game"), ("2", "2x"), ("4", "4x"), ("8", "8x"), ("16", "16x")]),
-    ("frame_time_overlay", "Graphics", "Frame time in the title bar", "Frames per second in the window's title.", "off", [("off", "Off"), ("on", "On")]),
+    ("frame_time_overlay", "Graphics", "Frame time graph", "A small graph over the game with the time of every frame.", "off", [("off", "Off"), ("on", "On")]),
     ("stats_overlay", "Graphics", "Stats box", "Frames per second over the game (F2).", "off", [("off", "Off"), ("on", "On")]),
     ("shader_wait", "Performance", "Shader wait", "Hold shows a correct picture; skip has no late frames.", "hold", [("hold", "Hold"), ("skip", "Skip")]),
     ("shader_prepare", "Performance", "Shader preparation", "On the first start: several minutes, once.", "first_run", [("first_run", "On the first start"), ("background", "In the background"), ("off", "Off")]),
@@ -678,7 +684,9 @@ SETTINGS = [       # key, section, label, hint, default, [(value, words)] (None:
     ("language", "Sound and language", "Language", "Automatic follows your system.", "auto", [("auto", "Automatic"), ("ja", "Japanese"), ("en-US", "English (US)"), ("en-GB", "English (UK)"), ("fr", "French"), ("fr-CA", "French (Canada)"), ("de", "German"), ("it", "Italian"), ("es", "Spanish (Spain)"), ("es-419", "Spanish (Latin America)"), ("zh-Hans", "Chinese (simplified)"), ("zh-Hant", "Chinese (traditional)"), ("ko", "Korean"), ("nl", "Dutch")]),
     ("mouse", "Gameplay", "Mouse controls", "The mouse moves the game's hand.", "on", [("on", "On"), ("off", "Off")]),
     ("fast_menus", "Gameplay", "Faster menus and loading", "Not while a Mii speaks.", "off", [("off", "Off"), ("on", "On")]),
-    ("fast_forward", "Gameplay", "Fast forward", "While Tab or both stick buttons are held.", "2", [("2", "2x"), ("3", "3x"), ("4", "4x")]),
+    ("fast_forward", "Gameplay", "Fast forward", "Tab, or both stick buttons together.", "2", [("2", "2x"), ("3", "3x"), ("4", "4x")]),
+    ("fast_forward_button", "Gameplay", "Fast forward button", "Hold it down, or press it once to stay fast until you press it again.", "hold", [("hold", "Hold"), ("toggle", "Press on / off")]),
+    ("discord_status", "Gameplay", "Discord status", "Friends see that you play, on which island and how many mods are on.", "name", [("name", "With the island's name"), ("plain", "Without the name"), ("off", "Off")]),
 ]
 
 
@@ -824,6 +832,65 @@ def session_report(log, code, seconds):
 
 
 # ---------------------------------------------------------------- a visit
+class DiscordStatus:
+    """"Playing Living the Dream Launcher" in Discord while the game runs (as launcher/DiscordStatus.cs). Talks only to the Discord app on
+    this computer. Without Discord nothing happens; when it is opened later, the status appears then."""
+    APP = "1585798725786148896"                         # the launcher's public number at Discord, not a key
+    PLACES = ("", "app/com.discordapp.Discord", "app/dev.vencord.Vesktop", ".flatpak/com.discordapp.Discord/xdg-run", "snap.discord")
+
+    def __init__(self, mods, island=None, folder=None, retry=30):
+        self.folder, self.retry, self.ended = Path(folder or os.environ.get("XDG_RUNTIME_DIR") or "/tmp"), retry, threading.Event()
+        self.island = island                            # asked in the background: reading a save takes a moment
+        self.activity = {"details": "On the island", "state": "No mods" if not mods else "1 mod" if mods == 1 else "%d mods" % mods, "timestamps": {"start": int(time.time())},
+                         "buttons": [{"label": "Download", "url": "https://gamebanana.com/tools/25569"}]}
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        try:
+            name = " ".join((self.island() or "").split()) if self.island else ""
+        except Exception:                               # a new island, or a save that cannot be read
+            name = ""
+        if name:
+            self.activity["details"] = "On " + name[:60]
+        while not self.ended.is_set():
+            for path in [self.folder / place / ("discord-ipc-%d" % i) for place in self.PLACES for i in range(10)]:
+                if path.exists() and not self.ended.is_set():
+                    try:
+                        with socket.socket(socket.AF_UNIX) as s:
+                            s.settimeout(1)
+                            s.connect(str(path))
+                            self.talk(s)
+                    except (OSError, ValueError):
+                        pass
+            self.ended.wait(self.retry)
+
+    def talk(self, s):
+        send = lambda kind, text: s.sendall(struct.pack("<II", kind, len(text)) + text)
+        send(0, json.dumps({"v": 1, "client_id": self.APP}).encode())
+        have, shown = b"", False
+        while not self.ended.is_set():                  # until Discord closes it, or the game ends
+            try:
+                more = s.recv(65536)
+            except socket.timeout:
+                continue
+            if not more:
+                return
+            have += more
+            while len(have) >= 8 and len(have) >= 8 + struct.unpack_from("<I", have, 4)[0]:
+                kind, length = struct.unpack_from("<II", have)
+                text, have = have[8:8 + length], have[8 + length:]
+                if kind == 2:
+                    return
+                if kind == 3:
+                    send(4, text)
+                if kind == 1 and not shown and json.loads(text).get("evt") == "READY":
+                    send(1, json.dumps({"cmd": "SET_ACTIVITY", "nonce": str(uuid.uuid4()), "args": {"pid": os.getpid(), "activity": self.activity}}).encode())
+                    shown = True
+
+    def close(self):
+        self.ended.set()
+
+
 def game_running():
     """True while a game started by this launcher runs (it holds the lock file)."""
     DATA.mkdir(parents=True, exist_ok=True)
@@ -860,7 +927,7 @@ class Visit:
         if mods and no_mods(profile):
             raise Problem("The island \"%s\" is set to be visited without mods." % profile)
         check_clashes(mods or [])
-        self.stage = self.process = self.log = None
+        self.stage = self.process = self.log = self.discord = None
         self.notes = []                                 # things the player should know that did not stop the visit
         self.profile = PROFILES / profile
         DATA.mkdir(parents=True, exist_ok=True)
@@ -905,6 +972,9 @@ class Visit:
             with open(self.log, "wb") as out:
                 self.process = subprocess.Popen([str(WORK / "tomodachi_native"), str(elf), str(int(seconds))], cwd=WORK, env=self.env,
                                                 stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+            if get_setting("discord_status") != "off":
+                name = lambda: next(v["value"] for v in ltdkit_json("save", "show", "--profile", self.profile)["values"] if v["key"] == "island")
+                self.discord = DiscordStatus(len(mods or []), None if get_setting("discord_status") == "plain" else name)
             remember_visit(profile, mods)
         except BaseException:
             self.close()
@@ -918,7 +988,9 @@ class Visit:
             env["SSBU_FONTS"] = str(BUILD / "sysdata" / "fonts")
         if options().get("renderer_fixes", True):
             env.update(FIXES)
-        none = DATA / "no-mods"                         # without mods: an empty folder, or the port looks in a default one
+        if get_setting("fast_forward_button") == "toggle":
+            env["LTD_FF_TOGGLE"] = "1"
+        none = DATA / "no-mods"                        # without mods: an empty folder, or the port looks in a default one
         none.mkdir(exist_ok=True)
         env["TOMO_MODS"] = str(self.stage or none)
         env.update(extra)
@@ -938,6 +1010,8 @@ class Visit:
             os.killpg(self.process.pid, signal.SIGTERM)
 
     def close(self):
+        if self.discord:
+            self.discord.close()
         if self.stage:
             remove_stage(self.stage)
             self.stage = None

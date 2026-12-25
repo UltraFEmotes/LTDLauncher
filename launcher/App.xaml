@@ -121,6 +121,22 @@
    <Setter Property="Padding" Value="15,11"/>
    <Setter Property="Margin" Value="0,0,0,10"/>
   </Style>
+  <!-- v0.3: a line of the Controls page: what it is, and the button or key it is on -->
+  <Style x:Key="KeyRow" TargetType="Button">
+   <Setter Property="Cursor" Value="{DynamicResource HandCursor}"/>
+   <Setter Property="Margin" Value="0,0,0,4"/>
+   <Setter Property="Template"><Setter.Value>
+    <ControlTemplate TargetType="Button">
+     <Border x:Name="Plate" CornerRadius="10" Background="{TemplateBinding Background}" BorderBrush="{DynamicResource Edge}" BorderThickness="1.5" Padding="10,0" Height="29">
+      <ContentPresenter VerticalAlignment="Center"/>
+     </Border>
+     <ControlTemplate.Triggers>
+      <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Plate" Property="BorderBrush" Value="{DynamicResource PickedEdge}"/></Trigger>
+      <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Plate" Property="BorderBrush" Value="{DynamicResource Ink}"/></Trigger>
+     </ControlTemplate.Triggers>
+    </ControlTemplate>
+   </Setter.Value></Setter>
+  </Style>
   <Style x:Key="CardTitle" TargetType="TextBlock">
    <Setter Property="FontSize" Value="19"/><Setter Property="FontWeight" Value="Bold"/><Setter Property="TextWrapping" Value="Wrap"/>
   </Style>

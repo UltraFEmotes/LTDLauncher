@@ -15,12 +15,13 @@ import os
 from pathlib import Path
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from ltdformats import bflyt, bfres, gltf, rig, zs, sarc, msbt, msbp, byml, bymljson, restbl, bntx, texenc, ltdtex, bwav, bars, ainb, gamedata, miifile, miilook  # noqa: E402
+from ltdformats import ainbtree, talktree, bflyt, bfont, bfres, gltf, rig, walls, zs, sarc, msbt, msbp, byml, bymljson, restbl, bntx, texenc, ltdtex, bwav, bars, ainb, gamedata, miifile, miilook  # noqa: E402
 import ltdkit  # noqa: E402
 
 PASSED = 0
@@ -471,6 +472,19 @@ def real(romfs):
         textures(romfs, Path(tmp))
         sounds(romfs, Path(tmp))
         layouts(romfs, Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        new_things(romfs, Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        quirks(romfs, Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        remembered(romfs, Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        remembered_place(romfs, Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        holes(romfs, Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        thread_values(romfs, Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
         models(romfs, Path(tmp))
         trees(romfs, Path(tmp))
         rigs(romfs, Path(tmp))
@@ -693,7 +707,40 @@ def synthetic_layout():
     marked = bflyt.by_code(holder(words(b""), words(b"=../Other/T_Text_00\0"), words(b"")))
     check(mark(bflyt.by_code(words(b""))) == b"@" and [mark(s) for s in inside(marked)] == [b"@"] * 3 and len(marked) == struct.unpack_from("<I", marked, 4)[0] and all(s[:4] == b"txt1" for s in inside(marked))
           and bflyt.by_code(holder()) == holder(), "texts are marked for code, in a button with several of them too")
+    text = lambda s: s[struct.unpack_from("<I", s, 0x64)[0]:][:struct.unpack_from("<H", s, 0x56)[0]].decode("utf-16-le")        # where the game itself looks for them
+    said = bflyt.with_words(words(b""), "Hi there")
+    check(text(said) == "Hi there\0" and mark(said) == b"@" and struct.unpack_from("<f", said, 0x60)[0] == 0 and len(said) == struct.unpack_from("<I", said, 4)[0], "words of its own are stored where the game reads them")
     check(refused(f.clone, "First", "Second") and refused(f.clone, "First", "x" * 25) and refused(bflyt.Bflyt.parse, data + b"\0") and refused(bflyt.Bflyt.parse, b"FLYT"[::-1] + data[4:]), "names in use, long names and damaged menus are refused")
+
+
+def synthetic_walls():
+    """Walls from a model: a house with a lower wing and a roof that hangs over its front."""
+    def box(x0, y0, z0, x1, y1, z1):
+        p = [(x, y, z) for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)]
+        return p, [t for a, b, c, d in ((0, 1, 3, 2), (4, 5, 7, 6), (0, 1, 5, 4), (2, 3, 7, 6), (0, 2, 6, 4), (1, 3, 7, 5)) for t in ((a, b, c), (a, c, d))]
+    house, wing, roof, mat = box(-4, 0, -4, 2, 8, 3), box(2, 0, -4, 4, 3, 0), box(-4, 3, 3, 2, 3.3, 5), box(-6, 0, -6, 6, .1, 6)
+    every, low, ring = walls.fit([house, wing, roof, mat])
+    inside = lambda bs, x, y, z: any(b[0] < x < b[3] and b[1] < y < b[4] and b[2] < z < b[5] for b in bs)
+    check(inside(low, -3.5, 1, 2.5) and inside(low, 3.5, 1, -1) and inside(every, 0, 7, 0) and not inside(every, 3.5, 6, -2), "walls: the house and its lower wing are closed, up to their own height")
+    check(not inside(low, 0, 1, 4) and inside(every, 0, 3.1, 4) and not inside(every, 3.5, 1, 2) and not inside(every, 5, .05, 5), "walls: one can stand under a roof and on a mat")
+    check(len(every) <= 12 and walls.front(low, -1) == 3 and inside(ring, -1, 1, 0) and not inside(ring, -1, 1, 2.6), "walls: few boxes, the front is found, the round cursor reaches the wall")
+    check(walls.fit([mat]) == ([], [], []) and walls.boxes_of(walls.shape(low)) == [tuple(round(v, 3) for v in b) for b in low], "walls: a flat thing has none; the boxes come back from their file")
+
+
+def synthetic_fonts():
+    """A font scrambled and back, its letters, and a font list."""
+    cmap = struct.pack(">4H", 0, 1, 3, 1) + struct.pack(">I", 12) + struct.pack(">7H", 4, 32, 0, 4, 4, 1, 0) + struct.pack(">2H", 0x43, 0xFFFF) + b"\0\0" + struct.pack(">2H", 0x41, 0xFFFF) + struct.pack(">2H", 0, 1) + b"\0" * 4
+    plain = b"\0\1\0\0" + struct.pack(">4H", 1, 16, 0, 0) + b"cmap" + struct.pack(">3I", 0, 28, len(cmap)) + cmap
+    check(bfont.decode(bfont.encode(plain)).rstrip(b"\0") == plain.rstrip(b"\0") and bfont.letters(plain) == {0x41, 0x42, 0x43}, "a font is stored as the game does, and its letters are found")
+    check(refused(bfont.encode, b"ttcf" + b"\0" * 60) and refused(bfont.encode, b"hello"), "a font collection and other files are refused")
+    names = b"a.bfttf\0b.bfotf\0"
+    rows = b"".join(struct.pack("<If8I", 0, 1.0, 0, at, 4, 0x3F800000, 0, 0, n, r) for at, n, r in ((0x20 + 80 + 8, 1, 0x20 + 80), (0x20 + 80 + 16, 0, 0x20 + 88)))
+    data = struct.pack("<4s4HII", b"FCPX", 0xFEFF, 20, 0, 0x309, 0x18 + 0x20 + 80 + 8 + 16, 1) + struct.pack("<2If2I", 4, 1, 48.0, 0, 2) + struct.pack("<5I", 0x20, 0xE06B, 0, 0, 0)[:0] + b""
+    data = data[:0x28] + struct.pack("<4I", 0x20, 0xE06B, 0, 0) + rows + struct.pack("<2I", 0x200B, 0x200B) + names
+    f = bfont.Chain(data)
+    check(f.build() == data and [x[0] for x in f.fonts] == ["a.bfttf", "b.bfotf"], "a font list is written back the same")
+    f.add("Mine.bfttf", "b.bfotf", 1.25)
+    check([(x[0], x[1]) for x in bfont.Chain(f.build()).fonts] == [("a.bfttf", [0x200B, 0x200B]), ("Mine.bfttf", []), ("b.bfotf", [])], "an own font goes in front of the game's, which stays for the letters it lacks")
 
 
 def synthetic_models():
@@ -875,6 +922,302 @@ def layouts(romfs, tmp):
             check(isinstance(e.code, str), "a piece or menu that is not there is refused")
 
 
+def new_things(romfs, tmp):
+    """0.3.0: walls and door, own fonts, words on a button, new foods (of two mods, too), what swings, a flat sign."""
+    from PIL import Image
+    run = lambda *a: ltdkit.main(["--romfs", romfs, *map(str, a)])
+    a, b = tmp / "stage" / "ModA", tmp / "stage" / "ModB"
+    # walls and door
+    run("place", "clone", "FacilitySupermarket", "--as", "FacilityTestHut", "--mod", a, "--id", "ModA")
+    before = zs.read(Path(romfs) / "Pack/Actor/FacilitySupermarket.pack.zs")
+    run("place", "walls", "FacilityTestHut", "--mod", a, "--fit", "--door", "-2", "3.5")
+    pack = sarc.Sarc.parse(zs.read(a / "romfs/Pack/Actor/FacilityTestHut.pack.zs"))
+    bodies = ltdkit.place_shapes(pack, "FacilityTestHut")
+    shape = lambda n: walls.boxes_of(byml.Document.parse(pack.get(bodies[n])).root)
+    whole = [min(x[i] for x in shape("Body")) for i in range(3)] + [max(x[i + 3] for x in shape("Body")) for i in range(3)]
+    check(all(abs(x - y) < .4 for x, y in zip(whole, (-3.9, 0, -3.9, 3.9, 8.7, 3.9))) and shape("Entrance") == [(-4.2, 0, 1.9, .2, .4, 4.5)], "walls made from the supermarket's model are about as big as the game's own, and the door is where it was asked for")
+    check(all("TestHut" in f for f in bodies.values()) and not any("ShapeParam/FacilitySupermarket" in n for n in pack.names()), "a copy's shapes have names of their own")
+    grid = byml.Document.parse((a / "romfs/WalkingGrid/FacilityTestHut.byml").read_bytes()).root
+    row = next(r for r in byml.Document.parse(zs.read(a / "romfs" / ltdkit.PASSABLE_TABLE)).root if "FacilityTestHut" in str(r.get("WalkingGrid")))
+    check(row["WalkingGrid"].endswith("WalkingGrid/FacilityTestHut.byml") and (grid["XGoal"], grid["ZGoal"]) in ((0, 3), (-1, 3)) and before == zs.read(Path(romfs) / "Pack/Actor/FacilitySupermarket.pack.zs"), "Miis walk to the new door")
+    run("place", "walls", "FacilityTestHut", "--mod", a, "--box", "0", "0", "0", "3", "3", "3", "--box", "-3", "0", "-3", "0", "5", "0")
+    check(len(walls.boxes_of(byml.Document.parse(sarc.Sarc.parse(zs.read(a / "romfs/Pack/Actor/FacilityTestHut.pack.zs")).get(bodies["Body"])).root)) == 2, "walls can be given as boxes")
+    # words
+    run("layout", "clone", "L_Key_01", "--layout", "Common_Footer_00", "--as", "L_Mine_00", "--text", "Hi there", "--mod", a)
+    piece = ltdkit.open_layout(a / "romfs", None, ltdkit.layout_file(romfs, "Common_Footer_00"))[2].pane("L_Mine_00").data
+    at = struct.unpack_from("<I", piece, 0x7C)[0]
+    inner = piece[at:at + struct.unpack_from("<I", piece, at + 4)[0]]
+    check(inner[:4] == b"txt1" and inner[struct.unpack_from("<I", inner, 0x64)[0]:].startswith("Hi there\0".encode("utf-16-le")), "a copied button has its own words")
+    # fonts: one of the game's own stands in for a modder's
+    fonts = sarc.Sarc.parse(zs.read(next((Path(romfs) / "Font").glob("Font.*.bfarc.zs"))))
+    (tmp / "font").mkdir()
+    (tmp / "font" / "Mine.otf").write_bytes(bfont.decode(fonts.get("scft/ninP_TsukuMin-HV_003.bfotf")))
+    run("font", "build", tmp / "font", "--mod", a, "--where", "talk")
+    built = sarc.Sarc.parse(zs.read(next((a / "romfs/Font").glob("Font.*.bfarc.zs"))))
+    chain = lambda n: [x[0] for x in bfont.Chain(built.get("fcpx/%s.bfcpx" % n)).fonts]
+    check(chain("Nomal_00")[-2].startswith("ModMine") and chain("Nomal_00")[-2] in [n[5:] for n in built.names()] and not any(x.startswith("Mod") for x in chain("System_00")), "an own font is used for talking only, in front of the game's")
+    # foods of two mods
+    run("food", "clone", "Apple pie", "--as", "TestPie", "--mod", a, "--title", "Test pie", "--price", "650", "--taste", "Salty")
+    run("food", "clone", "Bacon", "--as", "TestBacon", "--mod", a)
+    run("food", "clone", "Anpan", "--as", "OtherBun", "--mod", b, "--id", "ModB", "--title", "Other bun")
+    foods = lambda m: {r["Name"]: r for r in byml.Document.parse(zs.read(m / "romfs" / ltdkit.FOOD_TABLE)).root}
+    pie, count = foods(a)["TestPie"], len(foods(Path(romfs).parent / "none") if False else byml.Document.parse(zs.read(Path(romfs) / ltdkit.FOOD_TABLE)).root)
+    check(pie["Price"] == 650 and pie["TasteSalty"] and not pie["TasteSweet"] and (a / "romfs" / ltdkit.food_picture(pie)).is_file() and int(pie["TemporaryId"]) == count, "a new food has its own price, taste and picture, and the next number")
+    run("merge-stage", tmp / "stage")
+    both = foods(a)
+    check(sorted(int(both[n]["TemporaryId"]) for n in ("TestPie", "TestBacon", "OtherBun")) == [count, count + 1, count + 2] and not (b / "romfs" / ltdkit.FOOD_TABLE).exists(), "the foods of two mods are numbered through")
+    said = msbt.Msbt.parse(ltdkit.load_archive(a / "romfs", "USen").get("ReplaceMsg/Food_Name.msbt"))
+    check(all(n in said.labels.values() for n in ("TestPie", "OtherBun")), "and both have their names")
+    # goods: a guitar of its own, and a painting set with its own words; made twice, they are still one each
+    c = tmp / "goods"
+    run("place", "clone", "ItemGuitar", "--as", "ItemTestGuitar", "--mod", c, "--id", "Goods")
+    for _ in range(2):
+        run("goods", "clone", "Guitar", "--as", "TestGuitar", "--mod", c, "--title", "test guitar", "--item", "ItemGuitar=ItemTestGuitar", "--say", "La la la", "Lo lo lo")
+    run("goods", "clone", "painting set", "--as", "TestPaint", "--mod", c, "--say", "I see blue")
+    rows = lambda x, m=None: byml.Document.parse(zs.read((m / "romfs" if m else Path(romfs)) / ltdkit.rsdb_rel(x))).root
+    mine = lambda x, key: [r for r in rows(x, c) if Path(r["__RowId"]).name.startswith(key + "_")]
+    good = [r for r in rows("GoodsParam", c) if r["Name"] == "TestGuitar"]
+    number = ltdkit.murmur3_32(b"TestGuitar")
+    check(len(good) == 1 and int(good[0]["AIGoodsType"]) == number and good[0]["IconName"] == "ItemTestGuitar" and len(rows("GoodsParam", c)) == len(rows("GoodsParam")) + 2, "a new good is one row, with its own number and picture")
+    does, asks = mine("AIDefine", "TestGuitar"), mine("ExecutionCondition", "TestGuitar")
+    ids = {r["__RowId"] for x in ("ExecutionCondition", "PhaseSetting") for r in rows(x, c)}
+    check(len(does) == 24 and all(v in ids for d in does for n, v in d["ComponentsKey"].items() if n in ("ExecutionCondition", "PhaseSetting") and v), "Miis can do 24 things with it, and every one has its rows")
+    check(all(int(r["GoodsType"]) == number and int(r["NessessaryGoods"]["KeyForGoodsHash"]) == number and r["NessessaryGoods"]["KeyForGoods"] == good[0]["__RowId"] for r in asks), "and only those who own it do them")
+    held = [r for x in ("HoldStyle", "PutStyle") for r in mine(x, "TestGuitar")]
+    named = str(mine("PhaseSetting", "TestGuitar"))
+    check(held and all("ItemTestGuitar" in r["ActorKey"] for r in held) and all(r["__RowId"] in named for r in held), "they hold the new item")
+    ai = sarc.Sarc.parse(zs.read(c / "romfs" / ltdkit.AI_PACK))
+    stock = sarc.Sarc.parse(zs.read(Path(romfs) / ltdkit.AI_PACK))
+    new = [n for n in ai.names() if n not in stock.names()]
+    labels = lambda n: {v for _, x, v in ainb.Ainb(ai.get(n)).string_params() if x == "MessageLabel"}
+    texts = msbt.Msbt.parse(ltdkit.load_archive(c / "romfs", "USen").get(ltdkit.AI_TEXTS))
+    words = lambda x: texts.texts[texts.index_of(x)]
+    check(new == ["AI/TestGuitar_PlayGuitar.root.ainb", "AI/TestPaint_Painting.root.ainb"] and labels(new[0]) == {"TestGuitarWait"} and words("TestGuitarWait").endswith("La la la") and words("TestGuitarWait_V000").endswith("Lo lo lo"), "they sing the new words, from a behaviour of its own")
+    said = {(r["AinParamDic"].get("MessageLabel") or {}).get("StringValue") for r in mine("AinParam", "TestPaint")} - {None, ""}
+    check(said == {"TestPaintWait"} and words("TestPaintWait").endswith("I see blue"), "words that stand in a table are changed there")
+    old = lambda x: {r["__RowId"]: r for r in rows(x)}
+    check(all({r["__RowId"]: r for r in rows(x, c)}[i] == r for x in ("GoodsParam", "AIDefine", "ExecutionCondition", "PhaseSetting", "AinParam") for i, r in old(x).items()), "nothing of the game's own changed")
+    together = [mine(x, "TestGuitar") for x in (ltdkit.GROUPS, ltdkit.GROUP_ACTIONS, ltdkit.DIRECTORS)]
+    names = [{r["__RowId"] for r in x} for x in together]
+    check(all(names) and all(r["MasterModule"] in names[2] for r in together[1]) and all(r["GoodsCondition"]["Goods"]["KeyForGoods"] == good[0]["__RowId"] for r in together[2]), "what several Miis do with a guitar, they do with the new one")
+    stem = lambda x: Path(x).name
+    own = {stem(x)[len("TestGuitar_"):] for x in names[0] | names[1]}
+    leads = lambda r: [stem(e[y]) for x, y in (("GroupList", ltdkit.GROUPS), ("List", "GroupAction")) for e in r[x]]
+    copied = {stem(x) for x in names[0]}                       # (a list with nothing but guitar scenes has a copy of its own)
+    lists = [leads(r) for r in rows(ltdkit.GROUPS, c) if r["__RowId"] not in names[0] and "TestGuitar_" + stem(r["__RowId"]) not in copied]
+    check(any(x in own for r in lists for x in r) and all("TestGuitar_" + x in r for r in lists for x in r if x in own), "wherever the game picks a guitar scene, the new one can come up, too")
+    # what swings
+    unit = lambda key: next(r for r in ltdkit.load_rsdb(romfs, "ClothModelParam").root if r["ModelUnit"]["ModelResName"] == key)["ModelUnit"]
+    check(ltdkit.swinging(romfs, unit("ClothAccessoryWaistCat")) == ["Accessory_Waist", "Accessory_Waist_1", "Accessory_Waist_2"], "the cat tail swings on three bones")
+    # a flat sign
+    (tmp / "sign").mkdir()
+    im = Image.new("RGBA", (200, 100), (0, 0, 0, 0))
+    im.paste((255, 0, 0, 255), (20, 20, 180, 80))
+    im.save(tmp / "sign" / "sign.png")
+    run("cloth", "sign", tmp / "sign", "--as", "ClothHeadwearTestSign", "--mod", tmp / "signmod", "--width", "1", "--title", "Test sign")
+    look = ltdkit.cloth_look(ltdkit.SIGN, "ClothHeadwearTestSign")
+    (part,) = ltdkit.open_model(romfs, tmp / "signmod", "Model/%s.bfres.zs" % look).shapes()
+    p = part.placed()[0]
+    check(len(p) == 8 and abs(max(x[0] for x in p) - .5) < 1e-3 and abs(max(x[1] for x in p) - min(x[1] for x in p) - .5) < 1e-3, "a sign has the picture's shape")
+    cut = bntx.Bntx.parse(zs.read(tmp / "signmod/romfs/Tex" / (look + "_Body_Msk.bntx.zs"))).textures[0].image().convert("RGBA")
+    check(cut.getpixel((2, 2))[0] < 20 and cut.getpixel((cut.width // 2, cut.height // 2))[0] > 235, "and is cut out where the picture is see-through")
+
+
+def quirks(romfs, tmp):
+    """0.3.0: little quirks of a modder's own: looks from several, talking on the way, accents; of two mods, too."""
+    run = lambda *a: ltdkit.main(["--romfs", romfs, *map(str, a)])
+    a, b = tmp / "stage" / "ModA", tmp / "stage" / "ModB"
+    rows = lambda m=None: {r["Name"]: r for r in byml.Document.parse(zs.read((Path(m) / "romfs" if m else Path(romfs)) / ltdkit.rsdb_rel("HabitParam"))).root}
+    pack = lambda m=None: sarc.Sarc.parse(zs.read((Path(m) / "romfs" if m else Path(romfs)) / ltdkit.AI_PACK))
+    talks = lambda m: [talktree.talkers(pack(m).get("AI/%s.ainb" % w)) for w in talktree.WALKS]
+
+    def starts(m):
+        """Every tree the mod changed starts at nodes that are there when it starts."""
+        old, new = pack(), pack(m)
+        for name in new.names():
+            if name in old.names() and old.get(name) == new.get(name):
+                continue
+            doc = ainbtree.AinbDoc.parse(new.get(name))
+            ainbtree.AinbTree.parse(new.get(name))
+            if not doc.commands or not all(doc.nodes[struct.unpack_from("<H", c, 20)[0]][6] & ainbtree.START for c in doc.commands):
+                return False
+        return True
+
+    def words(m, file, label):
+        x = msbt.Msbt.parse(ltdkit.load_archive(Path(m) / "romfs", "USen").get(file), ltdkit.tag_names(ltdkit.load_archive(romfs, "USen")))
+        return x.texts[x.index_of(label)]
+
+    hero = ("quirk", "clone", "WalkFloat", "--as", "TestHero", "--mod", a, "--id", "ModA", "--title", "is a test", "--about", "Tests.", "--stand", "StandProudly", "--greet", "GreetingMacho")
+    for _ in range(2):
+        run(*hero, "--say", "Up and away!", "Never fear, {catchphrase}!", "--every", "5", "9")
+    stock, mine = rows(), rows(a)
+    new = mine["TestHero"]
+    check(len(mine) == len(stock) + 1 and all(mine[n] == r for n, r in stock.items()), "a new little quirk is one row, and nothing of the game's changed")
+    check(new["GrpWlkWalkType"] == stock["WalkFloat"]["GrpWlkWalkType"] and new["GrpStdStandType"] == stock["StandProudly"]["GrpStdStandType"] and new["GrpGrtGreetingType"] == stock["GreetingMacho"]["GrpGrtGreetingType"], "it walks, stands and greets like three of the game's")
+    check(words(a, "ReplaceMsg/Habit_Name.msbt", "TestHero").endswith("is a test") and words(a, "ReplaceMsg/Habit_Caption.msbt", "Caption_TestHero").endswith("Tests."), "it has its name and text")
+    check(words(a, ltdkit.AI_TEXTS, "TestHeroWalk") == "Up and away!" and words(a, ltdkit.AI_TEXTS, "TestHeroWalk_V000") == "Never fear, {{WordLong:0000}}!", "it says its lines, with the Mii's own catchphrase")
+
+    def places(m=None):
+        fields = {int(e["Hash"]): e for x in byml.Document.parse(zs.read((Path(m) / "romfs" if m else Path(romfs)) / ltdkit.SAVE_LAYOUT)).root["Data"].values() for e in x}
+        return {int(y["Hash"]): int(y["Value"]) for y in fields[0x2166826B]["DefaultValue"]}
+
+    number = lambda quirk: ltdkit.murmur3_32(quirk.encode())
+    old, now = places(), places(a)
+    check(set(now) - set(old) == {number("TestHero")} and all(now[x] == y for x, y in old.items()) and len(set(now.values())) == len(now), "a save has a place for it, and the game's own quirks keep theirs")
+    check(talks(a) == [["Say_TestHero.module"]] * 2 and "AI/Say_TestHero.module.ainb" in pack(a).names() and starts(a), "both ways of walking somewhere run its talk")
+    run("quirk", "clone", "WalkRhythm", "--as", "TestChat", "--mod", a, "--say", "La la la")
+    check(talks(a) == [["Say_TestChat.module", "Say_TestHero.module"]] * 2 and starts(a), "two talking quirks stand side by side")
+    run("quirk", "clone", "WalkRhythm", "--as", "OtherChat", "--mod", b, "--id", "ModB", "--say", "Hello")
+    # accents
+    source = a / "code/src/accents.c"
+    run("quirk", "clone", "VoiceLoud", "--as", "TestBritish", "--mod", a, "--accent", "british")
+    run("quirk", "clone", "VoiceLoud", "--as", "TestFrench", "--mod", a, "--accent", "french", "--voice", "VoiceSmall")
+    mine, said = rows(a), source.read_text()
+    check(int(mine["TestBritish"]["GrpVocVoiceType"]) == ltdkit.NOTHING and mine["TestFrench"]["GrpVocVoiceType"] == stock["VoiceSmall"]["GrpVocVoiceType"], "an accent alone changes nothing else of the voice")
+    check('"TestBritish")) return LTD_BRITISH;' in said and '"TestFrench")) return LTD_FRENCH;' in said and (a / ltdkit.PLUGIN).is_file(), "two accents, one piece of code")
+    run("quirk", "clone", "VoiceLoud", "--as", "TestFrench", "--mod", a)
+    check("TestFrench" not in source.read_text() and "TestBritish" in source.read_text(), "an accent can be taken away again")
+    # as a package
+    src = tmp / "src"
+    src.mkdir()
+    (src / "mod.json").write_text(json.dumps({"id": "Accents", "name": "Accents", "version": "1.0.0", "author": "T", "description": "Test.", "gameVersion": "1.0.0"}))
+    (src / "recipe.json").write_text(json.dumps({"steps": [
+        {"do": "quirk clone", "source": "WalkFloat", "as": "PackHero", "say": ["Up!", "And away!"], "every": [5, 9], "title": "is packed"},
+        {"do": "quirk clone", "source": "VoiceLoud", "as": "PackAccent", "accent": "german"}]}))
+    run("pack", src, "--out", tmp / "p.ltdlmod")
+    check("Needs LTDSDK 0.3.0" in json.loads(zipfile.ZipFile(tmp / "p.ltdlmod").read("mod.json"))["description"], "a package with a quirk says what it needs")
+    run("compile", tmp / "p.ltdlmod", "--into", tmp / "ex")
+    built = next(p.parent for p in (tmp / "ex").glob("*/mod.json"))
+    check({"PackHero", "PackAccent"} <= set(rows(built)) and talks(built) == [["Say_PackHero.module"]] * 2 and starts(built) and (built / ltdkit.PLUGIN).is_file(), "and builds with its lines and its accent")
+    # two mods
+    run("merge-stage", tmp / "stage")
+    check({"TestHero", "TestChat", "TestBritish", "OtherChat"} <= set(rows(a)) and talks(a) == [["Say_OtherChat.module", "Say_TestChat.module", "Say_TestHero.module"]] * 2 and starts(a), "the quirks of two mods work together")
+    check(words(a, ltdkit.AI_TEXTS, "OtherChatWalk") == "Hello" and {number(x) for x in ("TestHero", "TestChat", "TestBritish", "OtherChat")} <= set(places(a)) and len(set(places(a).values())) == len(places(a)), "with their lines and their places in the save")
+    alone = tmp / "alone"
+    run(*[alone if x == a else x for x in hero], "--say", "One")
+    run(*[alone if x == a else x for x in hero])
+    check(talks(alone) == [[], []] and all(pack(alone).get("AI/%s.ainb" % w) == pack().get("AI/%s.ainb" % w) for w in talktree.WALKS) and "AI/Say_TestHero.module.ainb" not in pack(alone).names(), "without lines the game's walks are as they were")
+
+
+def remembered(romfs, tmp):
+    """0.3.0: pack puts the copies a mod was made with into the package, without a recipe.json."""
+    def make(run, src):
+        run("goods", "clone", "Guitar", "--as", "CatGuitar", "--mod", src, "--title", "wrong", "--about", "x")
+        run("goods", "clone", "Guitar", "--as", "CatGuitar", "--mod", src, "--title", "cat guitar", "--about", "Purrs.", "--say", "Meow, meow!", "One more!")
+        run("quirk", "clone", "WalkRhythm", "--as", "Chatterbox", "--mod", src, "--title", "talks", "--about", "Never stops.", "--say", "What a day!", "--every", "3", "7")
+        run("quirk", "clone", "VoiceLoud", "--as", "British", "--mod", src, "--title", "has a British accent", "--about", "Tea?", "--accent", "british")
+        run("food", "clone", "Apple pie", "--as", "MoonPie", "--mod", src, "--title", "Moon pie", "--about", "Far.", "--price", "650")
+    src, steps = packed_same(romfs, tmp, make, ["goods clone", "quirk clone", "quirk clone", "food clone", "code build"])
+    check(steps[0].get("title") == "cat guitar" and steps[0].get("say") == ["Meow, meow!", "One more!"], "with the options of the last time")
+    (src / "recipe.json").write_text(json.dumps({"steps": [{"do": "code build"}]}))
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        ltdkit.main(["--romfs", romfs, "pack", str(src), "--out", str(tmp / "q.ltdlmod")])
+    check("NOT in the package" in said.getvalue() and "goods clone CatGuitar" in said.getvalue(), "a recipe that leaves something out is told so")
+
+
+def remembered_place(romfs, tmp):
+    """The same with a building that got a look of its own."""
+    def make(run, src):
+        run("place", "clone", "ObjDrinkingFountain", "--as", "ObjMine", "--mod", src, "--price", "300")
+        run("place", "look", "ObjMine", "--mod", src)
+    packed_same(romfs, tmp, make, ["place clone", "place look"])
+
+
+def packed_same(romfs, tmp, make, want):
+    """Makes a mod with commands, packs it, builds the package: the same files as the mod has. The mod's folder and its steps."""
+    run = lambda *a: ltdkit.main(["--romfs", romfs, *map(str, a)])
+    src = tmp / "src"
+    src.mkdir()
+    (src / "mod.json").write_text(json.dumps({"id": "Mine", "name": "Mine", "version": "1.0.0", "author": "T", "description": "Test.", "gameVersion": "1.0.0"}))
+    make(run, src)
+    steps = ltdkit.read_recipe(src)["steps"]
+    check([s["do"] for s in steps] == want, "every copy is noted, one made again only once: %s" % [s["do"] for s in steps])
+    run("pack", src, "--out", tmp / "p.ltdlmod")
+    run("compile", tmp / "p.ltdlmod", "--into", tmp / "ex")
+    built = next(p.parent for p in (tmp / "ex").glob("*/mod.json"))
+    files = lambda m: {p.relative_to(m / "romfs").as_posix(): p.read_bytes() for p in (m / "romfs").rglob("*") if p.is_file()}
+    mine, theirs = files(src), files(built)
+    check(sorted(mine) == sorted(theirs), "the package builds the same files (%d and %d)" % (len(mine), len(theirs)))
+    def inside(raw):
+        raw = zs.decompress(raw) if raw[:4] == b"\x28\xb5\x2f\xfd" else raw
+        s = sarc.Sarc.parse(raw) if raw[:4] == b"SARC" else None
+        return {n: s.get(n) for n in s.names()} if s else {"": raw}
+    differ = []
+    for k in mine:
+        if k in theirs and mine[k] != theirs[k] and k != ltdkit.RESTBL_PATH:      # (an archive's files can lie in another order: a few bytes more or less)
+            x, y = inside(mine[k]), inside(theirs[k])
+            differ += ["%s %s" % (k, n) for n in sorted(set(x) | set(y)) if x.get(n) != y.get(n)]
+    check(not differ, "with the same things inside: %s" % differ[:6])
+    ltdkit.sync_restbl(built, romfs)
+    check(files(built) == theirs, "and a size table that fits its own files")
+    check((built / "plugin.dll").is_file() == (src / "plugin.dll").is_file(), "and its code, if it has any")
+    return src, steps
+
+
+def holes(romfs, tmp):
+    """0.3.0: see-through parts of a shirt's picture are cut out of the shirt."""
+    from PIL import Image
+    run = lambda *a: ltdkit.main(["--romfs", romfs, *map(str, a)])
+    src = tmp / "src"
+    src.mkdir()
+    (src / "mod.json").write_text(json.dumps({"id": "Holes", "name": "Holes", "version": "1.0.0", "author": "T", "description": "Test.", "gameVersion": "1.0.0"}))
+    run("cloth", "clone", "ClothTopsTshirtHalfSimple", "--as", "ClothTopsHoley", "--mod", src, "--colors", "1")
+    name = next((src / "romfs/Tex").glob("*_Alb.00.bntx.zs")).name[:-len(".bntx.zs")]
+    base = name[:-len("_Alb.00")]
+    mask = lambda m: bntx.Bntx.parse(zs.read(m / "romfs/Tex" / (base + "_Msk.bntx.zs"))).textures[0].image().convert("RGBA").getchannel("R")
+    whole = mask(src)
+    png = src / "tex/Tex" / (name + ".bntx.zs") / (name + ".png")
+    png.parent.mkdir(parents=True)
+
+    def paint(*spots):
+        im = Image.new("RGBA", whole.size, (200, 40, 40, 255))
+        for x, y in spots:
+            im.paste((0, 0, 0, 0), (x - 12, y - 12, x + 12, y + 12))
+        im.save(png)
+        run("tex", "build", src / "tex", "--mod", src)
+
+    paint((100, 200), (300, 200))
+    m = mask(src)
+    check(m.getpixel((100, 200)) < 20 and m.getpixel((300, 200)) < 20 and m.getpixel((200, 200)) > 235, "see-through parts of the picture are cut out of the shirt")
+    seen = bntx.Bntx.parse(zs.read(src / "romfs/Tex" / (name + ".bntx.zs"))).textures[0].image().convert("RGBA")
+    check(seen.getextrema()[3] == (255, 255) and seen.getpixel((112, 200))[0] > 150, "and the colour goes on under the edge")
+    paint((100, 200))
+    m = mask(src)
+    check(m.getpixel((100, 200)) < 20 and m.getpixel((300, 200)) > 235, "a hole that is gone from the picture is gone from the shirt")
+    (src / "recipe.json").write_text(json.dumps({"steps": [{"do": "cloth clone", "source": "ClothTopsTshirtHalfSimple", "as": "ClothTopsHoley", "colors": 1}, {"do": "tex build", "dir": "tex"}]}))
+    run("pack", src, "--out", tmp / "p.ltdlmod")
+    check("Needs LTDSDK 0.3.0" in json.loads(zipfile.ZipFile(tmp / "p.ltdlmod").read("mod.json"))["description"], "a package with such a shirt says what it needs")
+    run("compile", tmp / "p.ltdlmod", "--into", tmp / "ex")
+    built = next(p.parent for p in (tmp / "ex").glob("*/mod.json"))
+    check(mask(built).tobytes() == m.tobytes(), "and the shirt built from it has the same hole")
+    paint()
+    check(mask(src).tobytes() == whole.tobytes(), "without holes the shirt is whole again")
+
+
+def thread_values(romfs, tmp):
+    """0.3.0: __thread values of a code mod are the plugin's own, in every thread."""
+    import threading
+    (tmp / "code/src").mkdir(parents=True)
+    (tmp / "mod.json").write_text(json.dumps({"id": "T", "name": "T", "version": "1.0.0", "author": "T", "gameVersion": "1.0.0"}))
+    (tmp / "code/src/t.c").write_text("""#include "ltdmod.h"
+static __thread int zero; static __thread int seven = 7;
+LTD_EXPORT int look(void) { int r = zero * 1000 + seven; zero++; seven++; return r; }
+LTD_EXPORT int tomo_mod_init(const LtdApi *api) { return 1; }
+""")
+    ltdkit.main(["--romfs", romfs, "code", "build", str(tmp)])
+    code = """import ctypes, sys, threading
+go, old, new, d = threading.Event(), [], [], None
+def wait(): go.wait(20); old.append((d.look(), d.look()))
+first = [threading.Thread(target=wait) for _ in range(6)]
+[t.start() for t in first]; d = ctypes.CDLL(sys.argv[1]); go.set(); [t.join() for t in first]
+later = [threading.Thread(target=lambda: new.append((d.look(), d.look()))) for _ in range(20)]
+[t.start() for t in later]; [t.join() for t in later]
+print(set(old) | set(new), d.look())"""
+    said = subprocess.run([sys.executable, "-c", code, str(tmp / ltdkit.PLUGIN)], capture_output=True, text=True, timeout=60).stdout.strip()
+    check(said == "{(7, 1008)} 7", "a plugin's values for each thread: " + said)
+
+
 def models(romfs, tmp):
     """model export / build: a longer nose and a new hairstyle on copies, and a .ltdlmod that carries them with clothes and paint."""
     mod, out = tmp / "mm", tmp / "mm" / "model"
@@ -911,7 +1254,7 @@ def models(romfs, tmp):
     check(ltdkit.same_mesh(a[name].placed(), mesh[name]) and all(a[name].triangles(k) == a[name].triangles() for k in range(a[name].lods)) and new.build() == new.data, "the new shape is in the model, near and far")
     check(all(a[k].buffers == b[k].buffers and [m["raw"] for m in a[k].meshes] == [m["raw"] for m in b[k].meshes] for k in b if k != name), "the model's other shapes stay as they are")
     r = row(mod / "romfs", "HairTestM")
-    check(r["ModelUnitForHat"]["PhivePhcl"] == "" and r["ModelUnit"]["PhivePhcl"] != "" and [x for x in rows(mod / "romfs") if x["FileName"] not in ("NoseTestM", "HairTestM")] == rows(romfs), "a new shape stops swinging, everything else keeps its physics")
+    check(r["ModelUnitForHat"]["PhivePhcl"] != "" and r["ModelUnit"]["PhivePhcl"] != "" and [x for x in rows(mod / "romfs") if x["FileName"] not in ("NoseTestM", "HairTestM")] == rows(romfs), "a new shape keeps swinging, and so does everything else")
     check(not any((Path(romfs) / "Model" / f.name).is_file() for f in (mod / "romfs/Model").iterdir()), "model build changes the copies, not the game's models")
     text = files[nose].read_text(encoding="utf-8")
     for bad, what in ((text.replace("o " + name, "o Something"), "an object that is no shape of the model"), (text.replace("o NoseLine", "o Nose__mt_Nose.001\no NoseLine") + "o %s.002\nf 1/1/1 2/2/2 3/3/3\n" % name, "two objects for one shape")):
@@ -1063,7 +1406,7 @@ def buildings(romfs, tmp):
         says, recipe = json.loads(z.read("mod.json"))["description"], json.loads(z.read("recipe.json"))
         later = dict(recipe, sdk="99.0.0", steps=[{"do": "dance build", "dir": "dance"}])
         rest = {n: z.read(n) for n in inside if n != "recipe.json"}
-    needs = ltdkit.NEEDS % ltdkit.VERSION
+    needs = ltdkit.NEEDS % "0.2.1"
     check(says.endswith(needs) and recipe["sdk"] == ltdkit.VERSION, "the package says which LTDSDK it needs")
     for step in ("dance build", "place clone"):                # a step, and an option, that this LTDSDK does not know
         later["steps"] = [{"do": step, "source": "FacilitySupermarket", "as": "FacilityX", "dance": "yes"}]
@@ -1118,8 +1461,8 @@ def examples(romfs, tmp):
         with contextlib.redirect_stdout(said):
             run("compile", tmp / (src.name + ".ltdlmod"), "--into", tmp / "ex")
         built = next(p.parent for p in (tmp / "ex").glob("*/mod.json") if json.loads(p.read_text(encoding="utf-8"))["compiledFrom"]["file"] == src.name + ".ltdlmod")
-        check((built / ltdkit.PLUGIN).is_file(), "%s: builds from its package" % src.name)
-        check(("Needs LTDSDK" in json.loads(zipfile.ZipFile(tmp / (src.name + ".ltdlmod")).read("mod.json"))["description"]) == (src.name in ("free-mii-parts", "code-probe")), "%s: says what it needs" % src.name)
+        check((built / ltdkit.PLUGIN).is_file() or not (src / "code").is_dir(), "%s: builds from its package" % src.name)
+        check(("Needs LTDSDK" in json.loads(zipfile.ZipFile(tmp / (src.name + ".ltdlmod")).read("mod.json"))["description"]) == (src.name in ("free-mii-parts", "code-probe", "own-accessories", "own-gifts")), "%s: says what it needs" % src.name)
 
 
 def refused(fn, *a):
@@ -1197,7 +1540,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--romfs")
     ap.add_argument("--synthetic-only", action="store_true")
-    ap.add_argument("--part", help="only one part of the tests with the game's files: clothes, mii_parts, textures, sounds, layouts, models, trees, rigs, buildings, examples")
+    ap.add_argument("--part", help="only one part of the tests with the game's files: clothes, mii_parts, textures, sounds, layouts, new_things, quirks, remembered, remembered_place, holes, thread_values, models, trees, rigs, buildings, examples")
     a = ap.parse_args()
     if a.part:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1211,6 +1554,8 @@ def main():
     synthetic_textures()
     synthetic_sound()
     synthetic_layout()
+    synthetic_walls()
+    synthetic_fonts()
     synthetic_models()
     mii_files()
     mii_look()

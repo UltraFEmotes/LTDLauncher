@@ -1,0 +1,10 @@
+{
+  "id": "OwnGifts",
+  "name": "Own gifts",
+  "version": "1.0.0",
+  "author": "LTDSDK",
+  "description": "Example: a cat guitar, a superhero walk, a chatterbox and a British accent, all as level-up gifts.",
+  "gameVersion": "1.0.0",
+  "kind": "mixed",
+  "entryPoint": "plugin.dll"
+}

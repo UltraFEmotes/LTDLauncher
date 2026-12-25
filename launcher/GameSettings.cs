@@ -133,6 +133,8 @@ public sealed class GameSettings
             C("off", "Off (16:9)", "auto", "Fit the screen")),
         new("frame_rate", Display, "Frame rate", "60 always, automatic (60, or 30 while a scene is too heavy), or 30 as on the Switch.", "choice", "60",
             C("60", "60 fps", "auto", "Automatic (60 or 30)", "30", "30 fps")),
+        new("show_fps", Display, "Show FPS", "Frames per second: in a corner of the game, or in the window's title.", "choice", "game",
+            C("game", "On the game", "title", "In the title bar", "off", "Off")),
         new("vsync", Display, "Vsync", "How finished frames reach the monitor.", "choice", "auto",
             C("auto", "Automatic", "display", "Follow the monitor", "clock", "Steady clock", "on", "On", "off", "Off (may tear)", "mailbox", "Mailbox")),
         new("console_mode", Display, "Console mode", "What the game is told about docked or handheld. Leave it at docked.", "choice", "docked",
@@ -145,7 +147,7 @@ public sealed class GameSettings
         new("gpu", Graphics, "Graphics card", "auto, a number from the game log, or part of the name (Intel, RTX...).", "text", "auto", []),
         new("anisotropic_filtering", Graphics, "Texture filtering", "Sharper textures at flat angles. 'Game' keeps the game's own values.", "choice", "game",
             C("game", "Game", "2", "2x", "4", "4x", "8", "8x", "16", "16x")),
-        new("frame_time_overlay", Graphics, "Frame time in the title bar", "Shows frames per second and frame time in the window title.", "toggle", "off", OnOff),
+        new("frame_time_overlay", Graphics, "Frame time graph", "A small graph over the game with the time of every frame. For finding stutters.", "toggle", "off", OnOff),
         new("stats_overlay", Graphics, "Stats box", "A small box with frames per second and frame time over the game (F2).", "toggle", "off", OnOff, Live: true),
 
         new("shader_wait", Performance, "Shader wait", "Hold: a frame waits for a new shader (correct picture). Skip: the object appears a moment later.", "choice", "hold",
@@ -168,8 +170,14 @@ public sealed class GameSettings
 
         new("mouse", Gameplay, "Mouse controls", "The mouse moves the game's hand: left click A, right click B, the wheel ZL / ZR.", "toggle", "on", OnOff, Live: true),
         new("fast_menus", Gameplay, "Faster menus and loading", "Loading screens, wipes and menus at twice the speed (not while a Mii speaks).", "toggle", "off", OnOff, Live: true),
-        new("fast_forward", Gameplay, "Fast-forward speed", "While Tab or both stick buttons are held.", "choice", "2",
+        new("fast_forward", Gameplay, "Fast-forward speed", "Tab, or both stick buttons together.", "choice", "2",
             C("2", "2x", "3", "3x", "4", "4x"), Live: true),
+        // (the launcher's own key: the game starts with LTD_FF_TOGGLE, FixesHost.cs)
+        new("fast_forward_button", Gameplay, "Fast-forward button", "Hold it down, or press it once to stay fast until you press it again.", "choice", "hold",
+            C("hold", "Hold", "toggle", "Press on / off")),
+        // (the launcher's own key, too: DiscordStatus.cs)
+        new("discord_status", Gameplay, "Discord status", "Friends see that you play, on which island and how many mods are on.", "choice", "name",
+            C("name", "With the island's name", "plain", "Without the name", "off", "Off")),
     ];
 
     public static IEnumerable<string> Sections => [Display, Graphics, Performance, Sound, Gameplay];

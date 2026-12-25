@@ -29,6 +29,8 @@ In `sdk-tools/examples`:
 | `free-mii-parts` | New buttons in the Mii editor, and drawing on faces. See [Mii parts](mii-parts.md). |
 | `genders-and-pronouns` | New buttons on the game's screens, and other words in sentences. See [Menus](menus.md). |
 | `starter-miis` | More Miis to start with. See [Menus](menus.md). |
+| `own-accessories` | A fox tail that swings, and a flat sign. See [Clothing](clothing.md). |
+| `own-gifts` | A cat guitar, two little quirks and an accent. See [Goods, quirks and accents](goods-and-quirks.md). |
 | `code-probe` | A tool to look into the running game. See [below](#find-your-own-functions). |
 
 ## Windows, questions and money
@@ -62,6 +64,14 @@ static void hat_seller(void *unused) {
 | `ltd_screen_shown(c, name)` | Is this screen of the game open? |
 
 To run a scene when the player enters a building, see [Places and objects](places.md#a-building-that-does-something).
+
+## Accents
+
+`ltdvoice.h` lets Miis speak with the voice of another country. See [Goods, quirks and accents](goods-and-quirks.md#accents).
+
+## Values for each thread
+
+`__thread` and `thread_local` work as you would expect, also when several code mods are on.
 
 ## Known functions
 

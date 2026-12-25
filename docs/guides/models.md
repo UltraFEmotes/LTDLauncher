@@ -74,7 +74,7 @@ ltdkit model build .\my-moves --mod .\mod-kit\MyMod
 
 * The pictures stay where the UV map puts them. A new piece needs a UV map too: put it on a spot with the colour you want.
 * The new shape is used near and far, so keep it light. The game's hair has 500 to 3500 triangles.
-* Hair that swings stops swinging when its shape changes.
+* Changed hair keeps swinging. New points move with the nearest old ones.
 * To start over, delete the model's file from your mod.
 * A few shapes cannot be replaced. `model list` marks them.
 * A `.ltdlmod` holds only what you changed. Share shapes and movements you made yourself.

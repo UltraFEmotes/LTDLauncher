@@ -15,6 +15,7 @@
 * [Saves](launcher/saves.md)
 * [Miis](launcher/miis.md)
 * [Look](launcher/look.md)
+* [Controls](launcher/controls.md)
 
 ## Guides
 
@@ -23,9 +24,11 @@
 * [Textures](guides/textures.md)
 * [Sounds](guides/sounds.md)
 * [Places and objects](guides/places.md)
+* [Food](guides/food.md)
 * [Clothing](guides/clothing.md)
 * [Mii parts](guides/mii-parts.md)
 * [3D models](guides/models.md)
+* [Goods, quirks and accents](guides/goods-and-quirks.md)
 * [Mii behaviour](guides/behaviour.md)
 * [Minigames](guides/minigames.md)
 * [Menus](guides/menus.md)

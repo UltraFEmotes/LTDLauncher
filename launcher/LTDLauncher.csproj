@@ -7,12 +7,13 @@
     <Nullable>enable</Nullable>
     <DefaultItemExcludes>$(DefaultItemExcludes);release\**;local-data\**;local-theme\**</DefaultItemExcludes>
     <AssemblyName>LTDLauncher</AssemblyName>
-    <Version>0.2.0</Version>
+    <Version>0.3.0</Version>
     <ApplicationIcon>ltdlauncher.ico</ApplicationIcon>
     <!-- the builder's own folders stay out of the released files -->
     <PathMap>$(MSBuildProjectDirectory)=/launcher</PathMap>
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="tests\**\*.cs" />
+    <EmbeddedResource Include="ltdlauncher.ico" LogicalName="ltdlauncher.ico" />
   </ItemGroup>
 </Project>

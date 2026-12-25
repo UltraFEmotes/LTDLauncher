@@ -25,14 +25,15 @@
    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
 
    <Border Grid.Row="1" CornerRadius="18" Background="{DynamicResource Bar}" BorderBrush="{DynamicResource EdgeStrong}" BorderThickness="1.5"
-        MaxWidth="880" Margin="0,8,0,5" Padding="7,5" >
-    <UniformGrid Columns="6">
-     <Button x:Name="TabPlay" Content="Play" Click="Nav_Click" CommandParameter="play" Height="45" Margin="3,0"/>
-     <Button x:Name="TabVersions" Content="Versions" Click="Nav_Click" CommandParameter="versions" Height="45" Margin="3,0"/>
-     <Button x:Name="TabMods" Content="Mods" Click="Nav_Click" CommandParameter="mods" Height="45" Margin="3,0"/>
-     <Button x:Name="TabMiis" Content="Miis" Click="Nav_Click" CommandParameter="miis" Height="45" Margin="3,0"/>
-     <Button x:Name="TabSaves" Content="Saves" Click="Nav_Click" CommandParameter="saves" Height="45" Margin="3,0"/>
-     <Button x:Name="TabSettings" Content="Settings" Click="Nav_Click" CommandParameter="settings" Height="45" Margin="3,0"/>
+        MaxWidth="960" Margin="0,8,0,5" Padding="7,5" >
+    <UniformGrid Columns="7">
+     <Button x:Name="TabPlay" Content="Play" Click="Nav_Click" CommandParameter="play" Height="45" Margin="3,0" Padding="4,8"/>
+     <Button x:Name="TabVersions" Content="Versions" Click="Nav_Click" CommandParameter="versions" Height="45" Margin="3,0" Padding="4,8"/>
+     <Button x:Name="TabMods" Content="Mods" Click="Nav_Click" CommandParameter="mods" Height="45" Margin="3,0" Padding="4,8"/>
+     <Button x:Name="TabMiis" Content="Miis" Click="Nav_Click" CommandParameter="miis" Height="45" Margin="3,0" Padding="4,8"/>
+     <Button x:Name="TabSaves" Content="Saves" Click="Nav_Click" CommandParameter="saves" Height="45" Margin="3,0" Padding="4,8"/>
+     <Button x:Name="TabControls" Content="Controls" Click="Nav_Click" CommandParameter="controls" Height="45" Margin="3,0" Padding="4,8"/>
+     <Button x:Name="TabSettings" Content="Settings" Click="Nav_Click" CommandParameter="settings" Height="45" Margin="3,0" Padding="4,8"/>
     </UniformGrid>
    </Border>
 
@@ -71,8 +72,8 @@
         <TextBlock x:Name="ModeBadge" Text="Mods off" FontWeight="Bold" FontSize="14"/>
        </Border>
        <Border x:Name="FixesBadge" Visibility="Collapsed" Background="#FFE6F4DC" BorderBrush="#5E9A3C" BorderThickness="1.2" CornerRadius="16" Padding="13,5" Margin="3,0"
-           ToolTip="The experimental AMD fixes are on (Settings).">
-        <TextBlock Text="AMD fixes on" FontWeight="Bold" FontSize="14" Foreground="#24561A"/>
+           ToolTip="LTDLauncher's renderer fixes are on (Settings).">
+        <TextBlock Text="Fixes on" FontWeight="Bold" FontSize="14" Foreground="#24561A"/>
        </Border>
       </WrapPanel>
       <Border x:Name="LastSessionCard" Visibility="Collapsed" CornerRadius="19" Background="{DynamicResource CardNote}" BorderBrush="{DynamicResource Edge}" BorderThickness="1.5"
@@ -280,6 +281,56 @@
     </StackPanel>
    </ScrollViewer>
 
+   <!-- v0.3: controllers and keys (MainWindow.Controls.cs) -->
+   <ScrollViewer x:Name="ControlsView" Grid.Row="2" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <StackPanel MaxWidth="960" Margin="0,6,0,8">
+     <Border Style="{StaticResource SettingsCard}">
+      <StackPanel>
+       <DockPanel>
+        <Button x:Name="PadConnect" DockPanel.Dock="Right" Content="Connect a controller" Click="PadConnect_Click" Width="212" Margin="12,0,0,0" VerticalAlignment="Center"/>
+        <StackPanel VerticalAlignment="Center">
+         <TextBlock Text="Controls" Style="{StaticResource CardTitle}"/>
+         <TextBlock x:Name="PadStatus" Style="{StaticResource CardHint}" FontSize="14" AutomationProperties.LiveSetting="Polite"/>
+        </StackPanel>
+       </DockPanel>
+       <Grid x:Name="ConnectHelp" Visibility="Collapsed" Margin="0,11,0,2">
+        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+        <StackPanel Margin="0,0,16,0">
+         <TextBlock Text="Switch 2" Style="{StaticResource SettingLabel}"/>
+         <TextBlock Style="{StaticResource CardHint}" Text="Pro Controller 2 or Joy-Con 2: hold its small Sync button until the lights run. It connects by itself. Don't add it in Windows' settings. This is brand new, so tell us how yours does!"/>
+        </StackPanel>
+        <StackPanel Grid.Column="1" Margin="0,0,16,0">
+         <TextBlock Text="Switch" Style="{StaticResource SettingLabel}"/>
+         <TextBlock Style="{StaticResource CardHint}" Text="Pro Controller or Joy-Con: hold its small Sync button until the lights run, and wait a moment. A Pro Controller also works with its cable."/>
+        </StackPanel>
+        <StackPanel Grid.Column="2">
+         <TextBlock Text="Xbox, PlayStation and others" Style="{StaticResource SettingLabel}"/>
+         <TextBlock Style="{StaticResource CardHint}" Text="Plug it in, or add it in Windows' Bluetooth settings. Then it shows up here."/>
+         <Button Content="Bluetooth settings" Click="PadBluetooth_Click" FontSize="13" MinHeight="34" Width="172" Padding="10,5" Margin="0,7,0,0" HorizontalAlignment="Left"/>
+        </StackPanel>
+       </Grid>
+      </StackPanel>
+     </Border>
+     <Border x:Name="PadCard" Style="{StaticResource SettingsCard}">
+      <StackPanel>
+       <WrapPanel x:Name="PadChips" HorizontalAlignment="Center" Margin="8,2,0,8"/>
+       <TextBlock x:Name="PadPrompt" FontSize="17" FontWeight="Bold" TextAlignment="Center" TextWrapping="Wrap" MinHeight="24" Margin="0,0,0,8" AutomationProperties.LiveSetting="Assertive"/>
+       <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="1*" MinWidth="168"/><ColumnDefinition Width="1.9*"/><ColumnDefinition Width="1*" MinWidth="168"/></Grid.ColumnDefinitions>
+        <StackPanel x:Name="LeftKeys"/>
+        <local:PadPicture x:Name="PadArt" Grid.Column="1" Margin="14,18,14,0" VerticalAlignment="Center"/>
+        <StackPanel x:Name="RightKeys" Grid.Column="2"/>
+       </Grid>
+       <WrapPanel HorizontalAlignment="Center" Margin="0,12,0,0">
+        <Button Content="Back to normal" Click="PadReset_Click" Width="160" Margin="4,0"/>
+        <Button x:Name="PadRumble" Content="Test rumble" Click="PadRumble_Click" Width="140" Margin="4,0"/>
+        <Button x:Name="PadFirst" Content="Make it player 1" Click="PadFirst_Click" Width="170" Margin="4,0"/>
+       </WrapPanel>
+      </StackPanel>
+     </Border>
+    </StackPanel>
+   </ScrollViewer>
+
    <ScrollViewer x:Name="SettingsView" Grid.Row="2" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
     <Grid Margin="13,10,13,13" MaxWidth="730" VerticalAlignment="Center">
      <Border CornerRadius="37" Background="{DynamicResource Shade}" Margin="1,5,0,0"/>
@@ -321,9 +372,9 @@
       <!-- Experimental fixes for this PC -->
       <Border x:Name="FixesCard" Style="{StaticResource SettingsCard}">
        <StackPanel>
-        <TextBlock Text="AMD fixes (experimental)" Style="{StaticResource CardTitle}"/>
-        <TextBlock Style="{StaticResource CardHint}" Text="For AMD Radeon graphics where the game froze after creating a Mii and Mii portraits stayed empty. Starts the same game and save with the project's renderer fixes. Off by default; turn it off again if anything looks worse."/>
-        <CheckBox x:Name="AmdFixesToggle" Content="Use the AMD fixes when visiting the island" Margin="0,9,0,0"
+        <TextBlock Text="Renderer fixes" Style="{StaticResource CardTitle}"/>
+        <TextBlock Style="{StaticResource CardHint}" Text="Empty Mii portraits, freezes and black flashes, mostly on AMD graphics. The launcher's own extras need them too: FPS in the game, going inside from anywhere, fast-forward that stays on, and Switch 2 controllers. Leave them on, unless the picture is wrong."/>
+        <CheckBox x:Name="AmdFixesToggle" Content="Use LTDLauncher's renderer fixes" Margin="0,9,0,0"
            Checked="AmdFixes_Changed" Unchecked="AmdFixes_Changed"/>
         <TextBlock x:Name="AmdFixesStatus" Style="{StaticResource CardHint}" Margin="36,3,0,0"/>
        </StackPanel>
@@ -332,11 +383,13 @@
       <!-- Controls -->
       <Border Style="{StaticResource SettingsCard}">
        <DockPanel>
-        <Button DockPanel.Dock="Right" Content="Open controllers.ini" Click="OpenControllers_Click" FontSize="13" MinHeight="34" Width="182" Padding="10,5" Margin="10,0,0,0" VerticalAlignment="Center"/>
+        <WrapPanel DockPanel.Dock="Right" VerticalAlignment="Center">
+         <Button Content="Open Controls" Click="OpenControlsPage_Click" FontSize="13" MinHeight="34" Width="140" Padding="10,5" Margin="6,0,0,0"/>
+         <Button Content="Open controllers.ini" Click="OpenControllers_Click" FontSize="13" MinHeight="34" Width="182" Padding="10,5" Margin="6,0,0,0"/>
+        </WrapPanel>
         <StackPanel>
          <TextBlock Text="Controls" Style="{StaticResource CardTitle}"/>
-         <TextBlock Style="{StaticResource CardHint}" Text="Every PC setting lives here; the game starts without its F1 page. Buttons are remapped by pressing them, which happens in the game: tick the box below, start, then F1 > Controls. The mapping is saved in controllers.ini."/>
-         <CheckBox x:Name="RemapNextStart" Margin="0,8,0,0" Content="Next start only: allow the in-game F1 page (to remap buttons)"/>
+         <TextBlock Style="{StaticResource CardHint}" Text="Buttons, keys and controllers have their own page now. Stick dead zones and other fine tuning are in controllers.ini."/>
         </StackPanel>
        </DockPanel>
       </Border>

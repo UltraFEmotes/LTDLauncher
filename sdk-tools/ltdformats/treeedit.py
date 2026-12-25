@@ -7,6 +7,7 @@
       "edit": [ ... ]                             what to do, in this order
     }
 
+A name such as "WalkAround.module" is a module: a piece that trees run. "from" and "tree" are both trees or both modules.
 A node is its number in the "from" tree (ltdkit ai tree lists them), or the name an earlier "copy" gave it with "as".
 
     {"do": "input", "node": 3, "name": "MessageLabel", "value": "MyGame_Start"}
@@ -25,7 +26,7 @@ import struct
 
 from .ainbtree import PLUG_TYPES, AinbDoc, AinbError
 
-TREE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,47}")
+TREE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,47}(\.module)?")
 FIELDS = {                                         # do -> (needed, allowed besides)
     "input": ({"node", "name"}, {"value", "blackboard"}),
     "property": ({"node", "name", "value"}, set()),
@@ -37,12 +38,19 @@ FIELDS = {                                         # do -> (needed, allowed besi
 }
 
 
+def full_name(name):
+    """A tree's file name: "Walk" is Walk.root, "Walk.module" one of the pieces that trees run."""
+    return name if name.endswith((".root", ".module")) else name + ".root"
+
+
 def check(spec):
     if not isinstance(spec, dict):
         raise AinbError('a tree file is {"tree": ..., "from": ..., "edit": [...]}')
     for k in ("tree", "from"):
         if not isinstance(spec.get(k), str) or not TREE_NAME.fullmatch(spec[k]):
             raise AinbError('"%s" must be a tree\'s name (letters, digits and _)' % k)
+    if spec["tree"].endswith(".module") != spec["from"].endswith(".module"):
+        raise AinbError('"tree" and "from" must both be trees or both be modules (NAME.module)')
     uses = spec.get("uses", {})
     if not isinstance(uses, dict) or not all(isinstance(v, str) and TREE_NAME.fullmatch(v) for v in uses.values()):
         raise AinbError('"uses" is {"short name": "tree name", ...}')
@@ -58,7 +66,7 @@ def build(spec, read_tree):
     check(spec)
     doc = AinbDoc.parse(read_tree(spec["from"]))
     if spec["tree"] != spec["from"]:
-        doc.header[1] = doc.string(spec["tree"] + ".root")       # the file's own name
+        doc.header[1] = doc.string(full_name(spec["tree"]))      # the file's own name
     others = {k: AinbDoc.parse(read_tree(v)) for k, v in spec.get("uses", {}).items()}
     names = {}
 

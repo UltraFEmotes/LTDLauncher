@@ -1,0 +1,6 @@
+{"steps": [
+  {"do": "cloth clone", "source": "ClothAccessoryWaistCat", "as": "ClothAccessoryWaistFox", "title": "Fox tail", "price": 1400, "colors": 3},
+  {"do": "model build", "dir": "model"},
+  {"do": "tex build", "dir": "tex"},
+  {"do": "cloth sign", "dir": "sign", "as": "ClothHeadwearHiSign", "title": "Hi sign", "price": 900, "width": 0.8, "up": 0.5}
+]}

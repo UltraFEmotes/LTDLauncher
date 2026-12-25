@@ -80,6 +80,7 @@ public partial class MainWindow : Window
             VersionLabel.Text = v is null ? "Unofficial" : $"Unofficial / v{v.Major}.{v.Minor}.{v.Build}";
         }
         BuildLookUi();
+        BuildControlsUi();
         LoadLocalTheme();
         ApplyGameFont();
         ShowLook(look);
@@ -440,8 +441,8 @@ public partial class MainWindow : Window
         loadingSettings = false;
         AmdFixesToggle.IsEnabled = hasProject && fixesAvailable && !busy;
         AmdFixesStatus.Text = !hasProject ? "Only for the project build (Versions)."
-            : !fixesAvailable ? "The fixed renderer is not built on this PC (native-test\\renderer-fix-amd-noopt\\build-host-fixes.cmd)."
-            : profile.AmdFixes ? "On: Visit Island starts the fixed renderer. Your settings, controls and save are shared with the normal start."
+            : !fixesAvailable ? "This copy of the launcher came without them."
+            : profile.AmdFixes ? "On. Your settings, controls and island are the same with and without them."
             : "Off: Visit Island starts the normal renderer.";
         FixesBadge.Visibility = FixesActive ? Visibility.Visible : Visibility.Collapsed;
 
@@ -491,7 +492,7 @@ public partial class MainWindow : Window
             jump.Click += (_, _) => card.BringIntoView();
             SettingsJump.Children.Add(jump);
         }
-        var fixesJump = new Button { Content = "AMD fixes", FontSize = 13, MinHeight = 34, Padding = new Thickness(8, 4, 8, 4), Margin = new Thickness(3, 0, 3, 6) };
+        var fixesJump = new Button { Content = "Renderer fixes", FontSize = 13, MinHeight = 34, Padding = new Thickness(8, 4, 8, 4), Margin = new Thickness(3, 0, 3, 6) };
         fixesJump.Click += (_, _) => FixesCard.BringIntoView();
         SettingsJump.Children.Add(fixesJump);
     }
@@ -661,7 +662,7 @@ public partial class MainWindow : Window
         if (loadingSettings || runningGame is not null) return;
         bool on = AmdFixesToggle.IsChecked == true;
         if (on == profile.AmdFixes) return;
-        Save(profile with { AmdFixes = on }, on ? "AMD fixes on: the next visit starts the fixed renderer." : "AMD fixes off: the next visit starts the normal renderer.");
+        Save(profile with { AmdFixes = on }, on ? "Renderer fixes on, from the next visit." : "Renderer fixes off, from the next visit.");
     }
 
     /// <summary>v0.2.0: what the game cannot start without, told before the start instead of at the end of its log.</summary>
@@ -692,6 +693,12 @@ public partial class MainWindow : Window
         });
         OpenLastLog.IsEnabled = report.LogPath is not null;
         DiagnosticsLast.Text = $"{DateTime.Now:HH:mm} - {report.Title}. " + string.Join(". ", report.Details) + ".";
+    }
+
+    static string DiscordChoice(NativeProject native)
+    {
+        try { return (new GameSettings(native.GraphicsIni).Get("discord_status") ?? "name").Trim().ToLowerInvariant(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { return "off"; }
     }
 
     private ProjectCard[] ActiveMods() => projectCards.Where(c => c.Compatible && c.Selected).ToArray();
@@ -816,8 +823,9 @@ public partial class MainWindow : Window
         var items = new (string Id, System.Windows.Controls.Button Tab, System.Windows.Controls.ScrollViewer View)[]
         {
             ("play", TabPlay, HomeView), ("versions", TabVersions, VersionsView),
-            ("mods", TabMods, ModsView), ("miis", TabMiis, MiisView), ("saves", TabSaves, SavesView), ("settings", TabSettings, SettingsView)
+            ("mods", TabMods, ModsView), ("miis", TabMiis, MiisView), ("saves", TabSaves, SavesView), ("controls", TabControls, ControlsView), ("settings", TabSettings, SettingsView)
         };
+        if (page != "controls") StopPads();
         foreach (var (id, tab, view) in items)
         {
             bool active = id == page;
@@ -830,6 +838,7 @@ public partial class MainWindow : Window
             {
                 if (id == "miis") LoadMiiSaves();
                 if (id == "saves") LoadSaves();
+                if (id == "controls") StartPads();
                 view.ScrollToTop();
                 if (moveFocus) tab.Focus();
             }
@@ -838,6 +847,7 @@ public partial class MainWindow : Window
 
     protected override void OnPreviewKeyDown(System.Windows.Input.KeyEventArgs e)
     {
+        if (PadKey(e)) return;
         if (e.Key == System.Windows.Input.Key.Escape && HomeView.Visibility != Visibility.Visible)
         {
             ShowPage("play");
@@ -1036,6 +1046,7 @@ public partial class MainWindow : Window
         NativeConsentAttempt? nativeAttempt = null;
         var native = projectSelected ? project : null;
         string? fixesLog = null;
+        DiscordStatus? discord = null;
         var started = DateTime.Now;
         int? exitCode = null;
         try
@@ -1047,6 +1058,7 @@ public partial class MainWindow : Window
                 catch (AbandonedMutexException) { ownsLock = true; }
                 if (!ownsLock) { SetStatus("A project launch is already open."); return; }
                 if (!GameFilesReady(native)) return;
+                await PadLink.WaitUntilFree(native);   // (the Controls page may have just let a controller go)
             }
             ProcessStartInfo start;
             var selected = native is null ? Array.Empty<ProjectCard>() : ActiveMods();
@@ -1059,7 +1071,7 @@ public partial class MainWindow : Window
             // v0.11: code mods (plugin.dll, LTDSDK ltdkit code) run with the fixed renderer too: it has the same plugin loader
             // (tomo.c, plugin api 2). Only the reviewed SDK packages stay pinned to the normal renderer's runtime hash.
             if (useFixes && selected.Any(c => NativeBridgeGate.IsReservedId(c.Mod.Manifest.Id)))
-                throw new InvalidOperationException("The reviewed SDK packages are checked against the normal renderer only. Turn off the AMD fixes (Settings) for that visit, or untick them.");
+                throw new InvalidOperationException("The reviewed SDK packages are checked against the normal renderer only. Turn off the renderer fixes (Settings) for that visit, or untick them.");
             if (native is null) start = LauncherCore.BuildLaunch(profile);
             else if (selected.Length == 0)
             {
@@ -1142,16 +1154,20 @@ public partial class MainWindow : Window
                         .AuthorizeSpawn(native, stage, start.Environment);
                 if (native.AlreadyRunning()) throw new InvalidOperationException("A native game opened during preflight. Nothing was launched.");
             }
-            bool remap = native is not null && RemapNextStart.IsChecked == true;
-            if (remap) NativeProject.AllowInGameMenu(start);      // once: the F1 page, to remap buttons
-            if (native is not null)                              // and graphics.ini agrees, so no other way of starting the game shows the page
-                try { new GameSettings(native.GraphicsIni).Set("menu", remap ? "on" : "off"); }
+            if (native is not null)                              // graphics.ini agrees with SSBU_MENU=0, so no other way of starting the game shows its F1 page
+                try { new GameSettings(native.GraphicsIni).Set("menu", "off"); }
                 catch (Exception iniError) when (iniError is IOException or UnauthorizedAccessException or InvalidOperationException) { }
             started = DateTime.Now;
             process = Process.Start(start);
-            RemapNextStart.IsChecked = false;
             if (process is null) { SetStatus("Windows did not start the game."); return; }
             runningGame = process;
+            if (native is not null && DiscordChoice(native) is var shows and not "off")
+            {
+                var kit = new MiiManager(native);
+                var save = native.Profile;
+                discord = DiscordStatus.Start(stage is null ? 0 : selected.Length,
+                    shows == "plain" ? null : () => kit.SaveValues(save).FirstOrDefault(v => v.Key == "island")?.Value);
+            }
             if (native is not null) VisitMemory.Remember(native.Profile, selected.Select(c => c.Mod));
             nativeAttempt?.RecordChildStarted();
             Visit.IsEnabled = false;
@@ -1166,7 +1182,7 @@ public partial class MainWindow : Window
                 catch (InvalidOperationException) { /* A rapid exit may already have closed the wrapper pipes. */ }
             }
             SetStatus(native is null ? "Game started. The launcher is waiting for it to exit."
-                : stage is null ? (fixesLog is null ? "Native launch started. Mods are off and saves stay in the project." : "Native launch started with the AMD fixes. Mods are off.")
+                : stage is null ? (fixesLog is null ? "Native launch started. Mods are off and saves stay in the project." : "Native launch started with the renderer fixes. Mods are off.")
                 : "Modded launch started with its separate island save.");
             await process.WaitForExitAsync();
             exitCode = process.ExitCode;
@@ -1195,6 +1211,7 @@ public partial class MainWindow : Window
                 catch (Win32Exception) { ended = false; }
                 process.Dispose();
             }
+            discord?.Dispose();
             if (ended) stage?.Dispose();
             else if (stage is not null) SetStatus("Could not confirm exit. The session's mod files were kept.");
             if (ownsLock) launchLock?.ReleaseMutex();

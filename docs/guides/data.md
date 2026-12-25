@@ -45,3 +45,5 @@ ltdkit shop specials --profile <profile folder> --set "carrot cake" cheesecake "
 ```
 
 `shop specials --set` changes today's Daily Specials in a save. It backs the save up first.
+
+To add a food of your own, see [Food](food.md).

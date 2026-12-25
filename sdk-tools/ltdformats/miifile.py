@@ -237,9 +237,9 @@ MII_VALUES = (
     ("activeness", "Activeness", "int", PERSONAL[2], (1, 8), ""),
     ("commonsense", "Common sense", "int", PERSONAL[3], (1, 8), ""),
     ("gaiety", "Gaiety", "int", PERSONAL[4], (1, 8), ""),
-    ("speed", "Voice speed", "int", PERSONAL[6], (0, 100), ""),
-    ("pitch", "Voice pitch", "int", PERSONAL[8], (0, 100), ""),
-    ("depth", "Voice depth", "int", PERSONAL[5], (0, 100), ""),
+    ("speed", "Voice speed", "int", PERSONAL[6], (0, 50), ""),
+    ("pitch", "Voice pitch", "int", PERSONAL[8], (0, 50), ""),
+    ("depth", "Voice depth", "int", PERSONAL[5], (0, 50), ""),
     ("tension", "Voice tension", "int", PERSONAL[9], (-50, 100), ""),
     ("intonation", "Voice intonation", "int", PERSONAL[7], (0, 5), ""),
 )

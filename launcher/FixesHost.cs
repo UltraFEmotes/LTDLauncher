@@ -28,10 +28,25 @@ public sealed class FixesHost(NativeProject project)
     public void Deploy()
     {
         if (!Available) throw new InvalidOperationException("The fixed host is not built (build-host-fixes.cmd).");
+        DeployIcon();
         if (File.Exists(Deployed) && Hash(Deployed).SequenceEqual(Hash(Source))) return;
         var temp = Deployed + ".tmp";
         File.Copy(Source, temp, overwrite: true);
         File.Move(temp, Deployed, overwrite: true);
+    }
+
+    /// <summary>The game window's icon: the renderer looks for a file of this name beside its program.</summary>
+    private void DeployIcon()
+    {
+        try
+        {
+            using var own = typeof(FixesHost).Assembly.GetManifestResourceStream("ltdlauncher.ico");
+            var file = Path.Combine(project.Work, "opensmash.ico");
+            if (own is null || (File.Exists(file) && new FileInfo(file).Length == own.Length)) return;
+            using var to = File.Create(file);
+            own.CopyTo(to);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }      // only a picture: the game starts without it
     }
 
     private static byte[] Hash(string path)
@@ -93,6 +108,9 @@ public sealed class FixesHost(NativeProject project)
         // v0.12, on unless local-data\keep-textures.txt = "off": a texture the game freed but still draws with keeps its
         // picture, as the OpenGL renderer does (the shops' walls went black for a frame)
         if (!LocalSwitch(project, "keep-textures.txt", "off")) start.Environment["LTD_VK_KEEPDEAD"] = "1";
+        // v0.2.1, Settings > Fast-forward button: one press of Tab (or both stick buttons) keeps it on until the next press
+        try { if (string.Equals(new GameSettings(project.GraphicsIni).Get("fast_forward_button"), "toggle", StringComparison.OrdinalIgnoreCase)) start.Environment["LTD_FF_TOGGLE"] = "1"; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { }      // (then it is held, as before)
         Directory.CreateDirectory(start.Environment["SSBU_USERDATA"]!);
         return (start, log);
     }

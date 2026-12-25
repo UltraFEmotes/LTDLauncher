@@ -121,7 +121,8 @@ class Shape:
             return [[(self.bone, 1.0)]] * self.count
         bones = self.file.moving(self.model)[0]
         shares = self.rows("_w0") if "_w0" in self.attributes else [(1.0,)] * self.count
-        return [[(bones[int(i)], w) for i, w in zip(ids, row) if w > 0] or [(bones[int(ids[0])], 1.0)] for ids, row in zip(self.rows("_i0"), shares)]
+        n = self.skin                                              # how many of them count; what comes after is filler (often a 1)
+        return [[(bones[int(i)], w) for i, w in zip(ids[:n], row[:n]) if w > 0] or [(bones[int(ids[0])], 1.0)] for ids, row in zip(self.rows("_i0"), shares)]
 
     def _own_space(self):
         """For a shape whose points each hang on one bone: that bone's place, per point (they are stored in the bone's space)."""

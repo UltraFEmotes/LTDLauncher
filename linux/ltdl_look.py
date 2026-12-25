@@ -145,6 +145,7 @@ def colours(look, under=None):
     out["Muted"] = (*(colour("#51482F") if look["Text"] == "auto" and look["Panels"] == DEFAULT["Panels"] else mix(ink(look), panels, 0.25)), 1)
     out["GoldInk"] = (*best(out["Gold"][:3]), 1)
     out["BackInk"] = (*best(behind), 1)
+    out["Orange"] = (*colour("#FF9A55" if luminance(panels) < 0.25 else "#D64B00"), 1)
     out["Problem"] = (*colour("#FFA085" if luminance(panels) < 0.25 else "#B03A1E"), 1)
     out["Wave"] = (*colour("#FFF5AE"), 0x69 / 255) if look["Buttons"] == DEFAULT["Buttons"] else (1, 1, 1, 0x4C / 255)
     out["Marks"] = (*(colour("#EDC262") if look["Buttons"] == DEFAULT["Buttons"] else out["Edge"][:3]), 0x75 / 255 * 0.24)

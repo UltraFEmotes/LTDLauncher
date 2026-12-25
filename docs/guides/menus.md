@@ -11,7 +11,8 @@ ltdkit layout clone L_BtnXGender_00 --layout MiiEditor_Gender_00 --as L_BtnMine 
 | --- | --- |
 | `--move X Y` | Puts the copy that far from the original. The screen is 1920 x 1080 and Y goes up. |
 | `--hidden` | The copy is not shown until a code mod shows it. |
-| `--code-text` | A code mod fills in the text. Without it, the copy has no text of its own. |
+| `--text "Words"` | Gives the copy words of its own. |
+| `--code-text` | A code mod fills in the text. |
 
 A new button does nothing by itself: a [code mod](code.md) gives it something to do.
 

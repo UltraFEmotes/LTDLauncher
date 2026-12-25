@@ -10,6 +10,7 @@ import re
 import shutil
 import string
 import subprocess
+import sys
 import threading
 import time
 
@@ -21,6 +22,7 @@ from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, Pango  # noqa: E402
 
 import ltdl_core as core  # noqa: E402
 import ltdl_look as L  # noqa: E402
+import ltdl_pads  # noqa: E402
 
 LOOK_FILE = core.DATA / "look.json"
 MII_FILES = ("Mii files", ["*.ltdmii", "*.ltd"])
@@ -55,6 +57,8 @@ button.caption:hover { background: $Gold; color: $GoldInk; } button.caption.clos
 .dot { border-radius: 7px; min-width: 13px; min-height: 13px; } .dot.good { background: #5E9A3C; } .dot.slow { background: #E3A008; } .dot.bad { background: #C0392B; }
 .chip { border: 1.5px solid $FieldEdge; border-radius: 6px; min-width: 31px; min-height: 19px; }
 .themedot { border-radius: 10px; min-width: 12px; min-height: 12px; }
+button.keyrow { background: $Cream; color: $Ink; border: 1.5px solid $Edge; border-radius: 10px; box-shadow: none; min-height: 26px; padding: 0 10px; font-size: 13px; font-weight: normal; }
+button.keyrow:hover { border-color: $PickedEdge; } button.keyrow:focus-visible { border-color: $Ink; } button.keyrow.asked { background: $Gold; color: $GoldInk; } .moved { color: $Orange; font-weight: bold; } .prompt { font-size: 17px; }
 scrolledwindow, viewport, stack { background: transparent; }
 scrollbar { background: transparent; border: none; } scrollbar trough { background: $ScrollTrack; border: none; border-radius: 7px; min-width: 13px; }
 scrollbar slider { background: $ScrollThumb; border: 1px solid $ScrollEdge; border-radius: 6px; min-width: 9px; min-height: 30px; margin: 1px; }
@@ -306,7 +310,7 @@ class Launcher:
     def __init__(self, first_file=None):
         self.loop, self.first_file, self.busy, self.visit, self.last, self.loading = GLib.MainLoop(), first_file, False, None, None, False
         self.log, self.rows, self.save_timer, self.mii_of, self.keep, self.session = [], [], 0, None, [], []
-        self.f1_page, self.game_font, self.pointer = False, None, None
+        self.game_font, self.pointer = None, None
         self.load_font()                                        # before the first letter is drawn
         self.css = Gtk.CssProvider()
         display = Gdk.Display.get_default()
@@ -323,7 +327,7 @@ class Launcher:
         self.win.set_child(over)
         self.stack = Gtk.Stack(vexpand=True)
         self.page.append(self.stack)
-        for name, make in (("play", self.play_page), ("versions", self.versions_page), ("mods", self.mods_page), ("miis", self.miis_page), ("saves", self.saves_page), ("settings", self.settings_page)):
+        for name, make in (("play", self.play_page), ("versions", self.versions_page), ("mods", self.mods_page), ("miis", self.miis_page), ("saves", self.saves_page), ("controls", self.controls_page), ("settings", self.settings_page)):
             self.stack.add_named(make(), name)
         drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
         drop.connect("drop", self.dropped)
@@ -344,6 +348,7 @@ class Launcher:
         if self.first_file:
             GLib.timeout_add(400, lambda: self.take_file(self.first_file) and False)
         self.loop.run()
+        self.pads.close()
         self.write_look()
         return 0
 
@@ -365,11 +370,11 @@ class Launcher:
     def nav_bar(self):
         self.tabs = {}
         bar = box(across=True, gap=6, homogeneous=True, classes=["bar"])
-        for name in ("Play", "Versions", "Mods", "Miis", "Saves", "Settings"):
+        for name in ("Play", "Versions", "Mods", "Miis", "Saves", "Controls", "Settings"):
             b = Puff(name, lambda n=name.lower(): self.show_page(n), "nav", side=6)
             self.tabs[name.lower()] = b
             bar.append(b)
-        c = Clamp(bar, 880)
+        c = Clamp(bar, 960)
         c.set_hexpand(True)
         c.set_margin_top(4)
         c.set_margin_bottom(5)
@@ -379,6 +384,7 @@ class Launcher:
         for n, b in self.tabs.items():
             b.mark(n == name)
         self.stack.set_visible_child_name(name)
+        (self.pads.open if name == "controls" else self.pads.close)()
         if name == "miis":
             self.load_miis()
         elif name == "saves":
@@ -973,12 +979,10 @@ class Launcher:
         if not core.profiles():
             core.new_profile("Island")
             self.refresh()
-        name, mods, menu = core.active_profile(), self.picked(), self.f1_page
-        self.f1_page = False
-        self.f1_box.set_active(False)
+        name, mods = core.active_profile(), self.picked()
 
         def play():
-            v = core.Visit(name, mods, say=lambda t: GLib.idle_add(lambda: self.note(t) and False), game_menu=menu)
+            v = core.Visit(name, mods, say=lambda t: GLib.idle_add(lambda: self.note(t) and False))
             GLib.idle_add(opened, v)
             v.wait()
             return v
@@ -1016,6 +1020,11 @@ class Launcher:
                         box(label("Build again", "cardtitle"), label("After an update of the launcher or your graphics driver nothing has to be built again. If parts are missing, run this in a terminal; it goes on where it stopped:\n"
                                                                      "linux/install.sh <your game file> <your prod.keys>", "hint", selectable=True), classes=["card"], margin_top=8),
                         label("Game files and updates are not included.", "hint", margin_top=9), classes=["panel"], margin_top=10, margin_bottom=14, margin_start=12, margin_end=12), 730, middle=True)
+
+    # ---- Controls
+    def controls_page(self):
+        self.pads = ltdl_pads.Controls(self, sys.modules[__name__])
+        return self.pads.view
 
     # ---- Mods
     def mods_page(self):
@@ -1305,10 +1314,8 @@ class Launcher:
         fixes.connect("toggled", lambda _: core.set_option("renderer_fixes", fixes.get_active()))
         fix_card = box(label("Renderer fixes", "cardtitle"), label("Empty Mii portraits, freezes and black flashes, mostly on AMD graphics. Leave them on, unless the picture is wrong.", "hint"), fixes, classes=["card"])
         jumps.append(("Renderer fixes", fix_card))
-        self.f1_box = Gtk.CheckButton(child=label("Next start only: allow the in-game F1 page (to remap buttons)"), margin_top=8)
-        self.f1_box.connect("toggled", lambda _: setattr(self, "f1_page", self.f1_box.get_active()))
-        controls = box(box(label("Controls", "cardtitle"), label("Every PC setting lives here; the game starts without its F1 page. Buttons are remapped by pressing them, which happens in the game: tick the box below, start, then F1 > Controls. "
-                                                                 "The mapping is saved in controllers.ini.", "hint"), self.f1_box, hexpand=True), Puff("Open controllers.ini", lambda: self.open_path(core.CONTROLS), "small", side=13), across=True, gap=10, classes=["card"])
+        controls = box(box(label("Controls", "cardtitle"), label("Buttons, keys and controllers have their own page now. Stick dead zones and other fine tuning are in controllers.ini.", "hint"), hexpand=True),
+                       Puff("Open Controls", lambda: self.show_page("controls"), "small", side=13), Puff("Open controllers.ini", lambda: self.open_path(core.CONTROLS), "small", side=13), across=True, gap=10, classes=["card"])
         self.diagnostics, self.activity = label("No session yet in this launcher window.", "hint"), label("", "hint", selectable=True)
         about = box(label("Launcher", "cardtitle"), label("Everything is in one folder:\n%s" % core.ROOT, "hint", selectable=True), classes=["card"])
         diagnose = box(box(label("Diagnostics", "cardtitle", hexpand=True, valign=CENTER), Puff("Logs folder", lambda: self.open_path(core.DATA / "logs"), "small"), across=True), self.diagnostics,
