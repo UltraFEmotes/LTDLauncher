@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LTDLauncher for Linux.
+"""LTDLauncher for Linux and macOS.
 
     ltdlauncher.py                         the launcher window
     ltdlauncher.py some-mod.ltdlmod        the same, and offers to install the mod
@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -115,7 +116,7 @@ def window(first_file=None, first_tab=0):
     title = tk.Frame(head, bg=YELLOW)
     title.pack(side="left", pady=10)
     tk.Label(title, text="LTDLauncher", bg=YELLOW, fg=HEAD, font=F(20, "bold")).pack(anchor="w")
-    tk.Label(title, text="Unofficial. Linux version %s, game %s" % (core.VERSION, core.GAME_VERSION), bg=YELLOW, fg=HEAD, font=F(9)).pack(anchor="w")
+    tk.Label(title, text="Unofficial. %s version %s, game %s" % (core.SYSTEM, core.VERSION, core.GAME_VERSION), bg=YELLOW, fg=HEAD, font=F(9)).pack(anchor="w")
 
     play_box = tk.Frame(root, bg=CREAM)
     play_box.pack(fill="x", padx=18, pady=(14, 6))
@@ -249,7 +250,7 @@ def window(first_file=None, first_tab=0):
             refresh_mods()
 
     def install_mod(path=None):
-        path = path or filedialog.askopenfilename(parent=root, title="Choose a mod", filetypes=[("LTDLauncher mods", "*.ltdlmod"), ("All files", "*")])
+        path = path or filedialog.askopenfilename(parent=root, title="Choose a mod", filetypes=[("LTDLauncher mods", ("*.ltdlmod", "*.zip")), ("All files", "*")])
         if not path:
             return
         try:
@@ -275,7 +276,7 @@ def window(first_file=None, first_tab=0):
             messagebox.showinfo("LTDLauncher", "The game makes this file at its first start:\n%s" % path, parent=root)
             return
         try:
-            subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            core.open_with_system(path)
         except OSError:
             messagebox.showinfo("LTDLauncher", "It is here:\n%s" % path, parent=root)
 
@@ -575,7 +576,7 @@ def window(first_file=None, first_tab=0):
     def visit():
         gone = core.missing_parts()
         if gone:
-            messagebox.showwarning("LTDLauncher", "The game is not built yet.\n\nOpen a terminal in the LTDLauncher folder and run:\nlinux/install.sh <your game file> <your prod.keys>", parent=root)
+            messagebox.showwarning("LTDLauncher", "The game is not built yet.\n\nOpen a terminal in the LTDLauncher folder and run:\n%s <your game file> <your prod.keys>" % core.INSTALL, parent=root)
             return
         if not core.profiles():
             core.new_profile("Island")
@@ -635,7 +636,7 @@ def window(first_file=None, first_tab=0):
     refresh_settings()
     refresh_islands()
     gone = core.missing_parts()
-    status.set("Ready." if not gone else "The game is not built yet: run linux/install.sh in a terminal.")
+    status.set("Ready." if not gone else "The game is not built yet: run %s in a terminal." % core.INSTALL)
     poll()
     tabs.select(first_tab)
     if first_file:
@@ -669,11 +670,19 @@ def own_python_has_gtk():
         return False
 
 
+def tell(text):
+    """One message in a window of the system."""
+    if core.MAC:
+        subprocess.run(["/usr/bin/osascript", "-e", "on run a", "-e", "display alert \"LTDLauncher\" message (item 1 of a)", "-e", "end run", text], stdout=subprocess.DEVNULL)
+    elif shutil.which("zenity"):
+        subprocess.run(["zenity", "--error", "--no-markup", "--title=LTDLauncher", "--text=" + text], stderr=subprocess.DEVNULL)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("file", nargs="?")
     p.add_argument("--plain", action="store_true"); p.add_argument("--theme", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--list", action="store_true"); p.add_argument("--play", action="store_true")
+    p.add_argument("--list", action="store_true"); p.add_argument("--play", action="store_true"); p.add_argument("--tell", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--island"); p.add_argument("--no-mods", action="store_true"); p.add_argument("--f1-menu", action="store_true"); p.add_argument("--seconds", type=int, default=0)
     p.add_argument("--env", action="append", default=[]); p.add_argument("--install"); p.add_argument("--yes", action="store_true")
     p.add_argument("--tick", action="append", default=[]); p.add_argument("--untick", action="append", default=[])
@@ -735,6 +744,8 @@ def main():
             return 0
     except core.Problem as e:
         print("STOPPED: %s" % e, file=sys.stderr)
+        if a.tell:                                              # started by an island's shortcut: nobody sees the terminal's text
+            tell(str(e))
         return 1
     if a.theme:
         core.take_theme()
@@ -745,8 +756,8 @@ def main():
     try:
         import tkinter  # noqa: F401
     except ImportError:
-        print("The window needs Tk for Python (package python3-tk, python3-tkinter or tk). linux/install.sh installs it.\n"
-              "Without it: ltdlauncher.py --play", file=sys.stderr)
+        print("The window needs Tk for Python (package python3-tk, python3-tkinter or tk; python-tk on a Mac). %s installs it.\n"
+              "Without it: ltdlauncher.py --play" % core.INSTALL, file=sys.stderr)
         return 1
     again = window(a.file)
     while again == "again":

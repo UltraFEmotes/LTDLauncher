@@ -466,6 +466,25 @@ int tomo_audio_volume(void) { return g_audio_out ? (int)(SDL_GetAudioStreamGain(
 int tomo_audio_set_volume(int percent) { return g_audio_out && SDL_SetAudioStreamGain(g_audio_out, (float)percent / 100.0f); }
 static float rdf(uint64_t a) { uint32_t u = rd32(a); float f; memcpy(&f, &u, 4); return f; }
 static void wrf(uint64_t a, float f) { uint32_t u; memcpy(&u, &f, 4); wr32(a, u); }
+/* LTD: what is played when the game's sound comes too late (a slow PC, a long load): the last sample fades out, and the silence after
+ * it is a little longer than the hole, so the sound gets a head start again. Without that the queue stayed empty after one late
+ * frame, and every small delay from then on was a click of its own: a crackling "like fireworks" (an Intel Mac build through
+ * Rosetta, 26 Dec 2026). LTD_AUDIO_CUSHION=<ms>, 0 = only the hole. Runs with the stream locked. */
+static int g_cushion = 50, g_fed, g_fade_in;
+static int16_t g_last[2];
+static volatile LONG g_late;
+static void SDLCALL audio_late(void *user, SDL_AudioStream *to, int need, int total) {
+    (void)user; (void)total;
+    if (need <= 0) return;
+    if (g_fed) InterlockedIncrement(&g_late);
+    for (int left = need / 4 + 1 + g_cushion * 48; left > 0; left -= 240) {
+        int16_t pcm[240 * 2];
+        for (int k = 0; k < 240; k++) for (int ch = 0; ch < 2; ch++) pcm[k * 2 + ch] = (int16_t)(g_last[ch] * (239 - k) / 240);
+        g_last[0] = g_last[1] = 0;
+        SDL_PutAudioStreamData(to, pcm, (left < 240 ? left : 240) * 4);
+    }
+    g_fed = 0; g_fade_in = 1;
+}
 static int audio_out_open(void) {
     if (g_audio_on >= 0) return g_audio_on;
     const char *e = getenv("TOMO_AUDIO");
@@ -476,7 +495,8 @@ static int audio_out_open(void) {
     g_audio_out = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
     if (!g_audio_out) { printf("audio: no playback device: %s (silent)\n", SDL_GetError()); return 0; }
     int percent = nnaudio_default_volume();
-    if (!tomo_audio_set_volume(percent) || !SDL_ResumeAudioStreamDevice(g_audio_out)) {
+    if (getenv("LTD_AUDIO_CUSHION")) { int ms = atoi(getenv("LTD_AUDIO_CUSHION")); g_cushion = ms < 0 ? 0 : ms > 120 ? 120 : ms; }
+    if (!SDL_SetAudioStreamGetCallback(g_audio_out, audio_late, NULL) || !tomo_audio_set_volume(percent) || !SDL_ResumeAudioStreamDevice(g_audio_out)) {
         printf("audio: playback setup failed: %s (silent)\n", SDL_GetError());
         SDL_DestroyAudioStream(g_audio_out); g_audio_out = NULL; return 0;
     }
@@ -520,8 +540,19 @@ static void audio_out_frame(void) {
             float x = g_mix[k][ch] * 0.8f;
             pcm[k * 2 + ch] = (int16_t)(x > 32767.0f ? 32767 : x < -32768.0f ? -32768 : x);
         }
-    if (SDL_GetAudioStreamQueued(g_audio_out) < 48000 * 4 / 6)          /* at most ~170 ms queued: the game runs ahead otherwise */
-        SDL_PutAudioStreamData(g_audio_out, pcm, (int)sizeof pcm);
+    SDL_LockAudioStream(g_audio_out);
+    if (SDL_GetAudioStreamQueued(g_audio_out) < 48000 * 4 / 6) {        /* at most ~170 ms queued: the game runs ahead otherwise */
+        int16_t out[240 * 2];
+        for (int k = 0; k < 240 * 2; k++) out[k] = g_fade_in ? (int16_t)(pcm[k] * (k / 2) / 240) : pcm[k];
+        SDL_PutAudioStreamData(g_audio_out, out, (int)sizeof out);
+        g_last[0] = out[478]; g_last[1] = out[479];
+        g_fed = 1; g_fade_in = 0;
+    }
+    SDL_UnlockAudioStream(g_audio_out);
+    {   /* once a minute, only when it happened */
+        static int frames; static LONG told;
+        if (++frames % 12000 == 0) { LONG n = g_late; if (n != told) printf("audio: the sound came too late %ld times in the last minute\n", (long)(n - told)); told = n; }
+    }
     {   /* TOMO_AUDIO_WAV=<file>: everything mixed, as a 48 kHz stereo WAV (the header is rewritten every second) */
         static FILE *wav; static int tried; static uint32_t bytes;
         if (!tried) { tried = 1; const char *e = getenv("TOMO_AUDIO_WAV"); if (e && e[0]) { wav = fopen(e, "wb"); if (wav) fwrite("RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x80\xbb\0\0\0\xee\x02\0\x04\0\x10\0data\0\0\0\0", 1, 44, wav); } }
@@ -2427,20 +2458,50 @@ static const ImportDef tomo_overrides[] = {
 #include <stddef.h>
 #include "tomo_mod.h"
 typedef char tomo_ctx_prefix_is_ctx[offsetof(TomoCtx, tpidr) == offsetof(Ctx, tpidr) ? 1 : -1];
-static int mod_hook(uint64_t addr, void (*repl)(TomoCtx *, void *), void *user, TomoGuestFn *orig) {
-    return hook_install(addr, (void (*)(Ctx *, void *))repl, user, (ImportFn *)orig) != 0;
-}
 /* LTD: a mod may call with its own copy of the registers. Mods built before SDK 0.3.1 know a Ctx without its last fields (ex_addr
  * and on), and every lifted function writes `fn` there: past the end of the copy, into the mod's stack (macOS: crash in the game
  * right after the hook, 26 Dec 2026). Such a call runs on a whole Ctx, and the registers go back into the copy. */
+static void ctx_whole(Ctx *whole, const TomoCtx *c) {
+    memset(whole, 0, sizeof *whole);
+    memcpy(whole, c, offsetof(Ctx, ex_addr));
+    whole->ex_addr = ~0ull;
+}
 static void mod_call(TomoCtx *c, uint64_t addr) {
     if ((Ctx *)c == current_ctx()) { call_indirect((Ctx *)c, addr); return; }
     Ctx whole;
-    memset(&whole, 0, sizeof whole);
-    memcpy(&whole, c, offsetof(Ctx, ex_addr));
-    whole.ex_addr = ~0ull;
+    ctx_whole(&whole, c);
     call_guest(&whole, addr);
     memcpy(c, &whole, offsetof(Ctx, ex_addr));
+}
+/* LTD: orig(c) of a hook is the same call by another way (a mod that keeps the registers, runs the original on its copy and
+ * goes on: "stack smashing detected" on SteamOS, 25 Dec 2026, whose compiler checks for it). So a mod gets a small function
+ * per hook that runs the original on a whole Ctx when the registers are not the thread's own. */
+#define MOD_ORIGS 512
+static ImportFn g_mod_orig[MOD_ORIGS];
+static int g_mod_orig_n;
+static void mod_orig(TomoCtx *c, int i) {
+    if ((Ctx *)c == current_ctx()) { g_mod_orig[i]((Ctx *)c); return; }
+    Ctx whole;
+    ctx_whole(&whole, c);
+    call_host_fn(&whole, g_mod_orig[i]);
+    memcpy(c, &whole, offsetof(Ctx, ex_addr));
+}
+#define MO_ROW(M, H, L) M(H, L, 0) M(H, L, 1) M(H, L, 2) M(H, L, 3) M(H, L, 4) M(H, L, 5) M(H, L, 6) M(H, L, 7) \
+                        M(H, L, 8) M(H, L, 9) M(H, L, a) M(H, L, b) M(H, L, c) M(H, L, d) M(H, L, e) M(H, L, f)
+#define MO_ALL(M, H) MO_ROW(M, H, 0) MO_ROW(M, H, 1) MO_ROW(M, H, 2) MO_ROW(M, H, 3) MO_ROW(M, H, 4) MO_ROW(M, H, 5) MO_ROW(M, H, 6) MO_ROW(M, H, 7) \
+                     MO_ROW(M, H, 8) MO_ROW(M, H, 9) MO_ROW(M, H, a) MO_ROW(M, H, b) MO_ROW(M, H, c) MO_ROW(M, H, d) MO_ROW(M, H, e) MO_ROW(M, H, f)
+#define MO_FN(a, b, c) static void mod_orig_##a##b##c(TomoCtx *x) { mod_orig(x, 0x##a##b##c); }
+#define MO_NAME(a, b, c) mod_orig_##a##b##c,
+MO_ALL(MO_FN, 0) MO_ALL(MO_FN, 1)
+static const TomoGuestFn g_mod_orig_fn[MOD_ORIGS] = {MO_ALL(MO_NAME, 0) MO_ALL(MO_NAME, 1)};
+static int mod_hook(uint64_t addr, void (*repl)(TomoCtx *, void *), void *user, TomoGuestFn *orig) {
+    if (!orig || g_mod_orig_n == MOD_ORIGS) return hook_install(addr, (void (*)(Ctx *, void *))repl, user, (ImportFn *)orig) != 0;
+    int i = g_mod_orig_n++;
+    *orig = g_mod_orig_fn[i];                      /* before the hook is live */
+    if (hook_install(addr, (void (*)(Ctx *, void *))repl, user, &g_mod_orig[i])) return 1;
+    *orig = 0;
+    g_mod_orig_n--;
+    return 0;
 }
 static void mod_log(const char *fmt, ...) {
     va_list ap;

@@ -3,6 +3,7 @@ It talks to the game's own controller code (tomodachi_pads --pad-serve, renderer
 shows and changes is exactly what the game will do."""
 import math
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import threading
@@ -114,6 +115,209 @@ def command():
     env = {k: v for k, v in os.environ.items() if not k.startswith(("RECOMP_", "SSBU_", "TOMO_", "LTD_"))}
     env["SSBU_CONFIG"] = str(core.CONTROLS)
     return [str(own), "--pad-serve"], env, str(core.WORK)
+
+
+def plugged_in():
+    """A cheap look before the controller part is started; macOS has no such list, so there it always starts."""
+    return core.MAC or any(Path("/dev/input").glob("js*"))
+
+
+class Walk:
+    """A controller moves through the launcher: stick or cross to the next thing that way, A presses it, B goes back, L and R
+    turn the pages, Plus opens the island. Its line runs while the launcher is in front and no game is open; the Controls
+    page borrows it, so that two programs never hold one controller."""
+    WAYS = ((12, 16, Gtk.DirectionType.LEFT), (13, 17, Gtk.DirectionType.UP), (14, 18, Gtk.DirectionType.RIGHT), (15, 19, Gtk.DirectionType.DOWN))
+    FIRST, NEXT = 380, 130                             # ms until a held direction repeats, and between two repeats
+
+    def __init__(self, launcher):
+        self.launcher, self.link, self.down, self.way, self.timer, self.fails, self.greeted = launcher, None, {}, None, 0, 0, False
+        GLib.timeout_add(700, self.look)
+
+    @staticmethod
+    def front():
+        return next((w for w in Gtk.Window.list_toplevels() if w.is_active()), None)
+
+    def free(self):
+        l = self.launcher
+        return l.visit is None and not l.busy and not getattr(l, "was_occupied", False)
+
+    def look(self):
+        """Every moment: is the line needed?"""
+        want = self.free() and self.front() is not None and self.launcher.pads.link is None and self.fails < 3 and not core.missing_parts()
+        if want and not self.link and plugged_in():
+            try:
+                self.link = Link(self.told, *command())
+            except (core.Problem, OSError):
+                self.fails += 1
+        elif self.link and not want:
+            self.close()
+        return True
+
+    def give(self):
+        """The line, for the Controls page."""
+        link, self.link = self.link, None
+        self.turn(None)
+        return link
+
+    def take(self, link):
+        """The Controls page is done with its line."""
+        if self.link or link.closed or not self.free():
+            link.close()
+        else:
+            self.link, link.said = link, self.told
+
+    def close(self):
+        if self.link:
+            self.link.close()
+        self.link, self.down = None, {}
+        self.turn(None)
+
+    def told(self, what, parts):
+        if what == "state":
+            index = int(parts[0]) if parts and parts[0].isdigit() else -1
+            self.state(index, self.link.states.get(index, (0,)))
+        elif what == "pads":
+            self.down = {k: v for k, v in self.down.items() if k in {p[0] for p in self.link.pads}}
+            if self.link.pads and not self.greeted:
+                self.greeted = True
+                self.launcher.note("Controller: A presses, B goes back, L and R turn the pages, + opens your island.")
+        elif what in ("error", "gone"):
+            self.fails += 1
+            self.close()
+
+    def state(self, index, state, quiet=False):
+        """The buttons of one controller now; quiet: they are meant for something else (a button being changed)."""
+        now = {i for i in range(24) if state[0] >> i & 1}
+        fresh, self.down[index] = now - self.down.get(index, now), now
+        if quiet or not self.front():
+            self.turn(None)
+            return
+        self.turn(next((way for a, b, way in self.WAYS if a in now or b in now), None))
+        for button in sorted(fresh):
+            self.press(button)
+
+    def turn(self, way):
+        if way == self.way:
+            return
+        self.way = way
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+        if way is not None:
+            self.move()
+            self.timer = GLib.timeout_add(self.FIRST, self.again, True)
+
+    def again(self, first=False):
+        self.move()
+        if first:
+            self.timer = GLib.timeout_add(self.NEXT, self.again)
+            return False
+        return True
+
+    def move(self):
+        w = self.front()
+        if not w:
+            return
+        at = w.get_focus()
+        list_ = at.get_ancestor(Gtk.Popover) if at else None
+        if isinstance(at, Gtk.Scale) and self.way in (Gtk.DirectionType.LEFT, Gtk.DirectionType.RIGHT):
+            a = at.get_adjustment()
+            a.set_value(a.get_value() + a.get_step_increment() * (1 if self.way == Gtk.DirectionType.RIGHT else -1))
+        elif list_:
+            list_.child_focus(self.way)
+        elif at and at.get_mapped():
+            to = self.nearest(w, at)
+            to.grab_focus() if to else self.scroll(w)          # nothing more that way: the page scrolls on
+        else:
+            self.begin(w)
+        w.set_focus_visible(True)
+
+    PASS = (Gtk.ScrolledWindow, Gtk.Viewport, Gtk.FlowBox, Gtk.FlowBoxChild, Gtk.Stack, Gtk.Label)
+
+    def places(self, w):
+        """Everything in a window that can take the keyboard."""
+        if not w.get_mapped() or not w.is_sensitive() or isinstance(w, Gtk.Popover):
+            return
+        if w.get_focusable() and not isinstance(w, self.PASS):
+            yield w
+        if not isinstance(w, (Gtk.Editable, Gtk.Scale)):
+            child = w.get_first_child()
+            while child:
+                yield from self.places(child)
+                child = child.get_next_sibling()
+
+    def nearest(self, w, at):
+        """The next thing in the direction held. GTK's own search stops at rows that have something at their right end only."""
+        D, view = Gtk.DirectionType, at.get_ancestor(Gtk.ScrolledWindow)
+        ok, a = at.compute_bounds(w)
+        ax, ay, aw, ah = (a.get_x(), a.get_y(), a.get_width(), a.get_height()) if ok else (0, 0, 0, 0)
+        best = {}
+        for to in self.places(w):
+            ok, b = to.compute_bounds(w)
+            if to is at or not ok:
+                continue
+            x, y, wide, high = b.get_x(), b.get_y(), b.get_width(), b.get_height()
+            far = {D.DOWN: y - ay - ah, D.UP: ay - y - high, D.RIGHT: x - ax - aw, D.LEFT: ax - x - wide}[self.way]
+            up = self.way in (D.UP, D.DOWN)
+            beside = max(0, x - ax - aw, ax - x - wide) if up else max(0, y - ay - ah, ay - y - high)
+            if far < -5 or (beside and not up):                # sideways stays in the row
+                continue
+            off = abs(x + wide / 2 - ax - aw / 2) if up else abs(y + high / 2 - ay - ah / 2)
+            score, same = far + beside * .2 + off * .01, to.get_ancestor(Gtk.ScrolledWindow) is view
+            if same not in best or score < best[same][0]:
+                best[same] = (score, to)
+        return best.get(True, best.get(False, (0, None)))[1]    # the same page first, then the rest of the window
+
+    def scroll(self, w):
+        view = self.view(w)
+        if view and self.way in (Gtk.DirectionType.UP, Gtk.DirectionType.DOWN):
+            a = view.get_vadjustment()
+            a.set_value(a.get_value() + (90 if self.way == Gtk.DirectionType.DOWN else -90))
+
+    def view(self, w):
+        """The page that scrolls."""
+        if isinstance(w, Gtk.ScrolledWindow):
+            return w if w.get_mapped() else None
+        child = w.get_first_child()
+        while child:
+            found = None if isinstance(child, Gtk.Popover) else self.view(child)
+            if found:
+                return found
+            child = child.get_next_sibling()
+
+    def begin(self, w):
+        """Where a window starts."""
+        if w is self.launcher.win:
+            self.launcher.tabs[self.launcher.stack.get_visible_child_name()].grab_focus()
+        elif w.get_default_widget():
+            w.get_default_widget().grab_focus()
+        else:
+            w.child_focus(Gtk.DirectionType.TAB_FORWARD)
+
+    def press(self, button):
+        w, l = self.front(), self.launcher
+        at = w.get_focus()
+        list_ = at.get_ancestor(Gtk.Popover) if at else None
+        if button == 0:
+            at.activate() if at and at.get_mapped() else self.begin(w)
+            w.set_focus_visible(True)
+        elif button == 1:
+            if list_:
+                list_.popdown()
+            elif w is not l.win:
+                w.close()
+            else:
+                l.show_page("play")
+                self.begin(w)
+        elif w is l.win and not list_ and button in (6, 7):
+            names = list(l.tabs)
+            l.show_page(names[(names.index(l.stack.get_visible_child_name()) + (1 if button == 7 else -1)) % len(names)])
+            self.begin(w)
+            w.set_focus_visible(True)
+        elif w is l.win and not list_ and button == 10 and l.visit_button.get_sensitive():
+            l.show_page("play")
+            l.visit_button.grab_focus()
+            l.start_visit()
 
 
 def game_key(key):
@@ -329,17 +533,21 @@ class Controls:
             return
         self.shown, self.chosen, self.waiting = KEYBOARD, False, -1
         try:
-            what, env, folder = self.start()
-            self.link = Link(self.told, what, env, folder)
+            self.link = self.launcher.walk.give()
+            if self.link:
+                self.link.said = self.told
+                GLib.idle_add(lambda: self.link and self.told("pads", []) and False)
+            else:
+                self.link = Link(self.told, *self.start())
             self.status.set_label("Changes work in the running game right away." if core.game_running() else "Plugged in controllers show up by themselves.")
         except (core.Problem, OSError) as e:
             self.status.set_label(str(e))
         self.show()
 
     def close(self):
-        if self.link:
-            self.link.close()
-        self.link, self.waiting = None, -1
+        link, self.link, self.waiting = self.link, None, -1
+        if link:
+            self.launcher.walk.take(link)
 
     def told(self, what, parts):
         at = lambda i: parts[i] if i < len(parts) else ""
@@ -356,6 +564,8 @@ class Controls:
             self.show()
         elif what == "state":
             self.art.show_state(self.link.states.get(self.shown, (0, 0, 0, 0, 0)))
+            index = int(at(0)) if at(0).isdigit() else -1
+            self.launcher.walk.state(index, self.link.states.get(index, (0,)), quiet=self.waiting >= 0)
         elif what == "bind" and at(2) == "done":
             t, self.waiting, now = self.waiting, -1, self.link.maps.get(self.shown)
             if t >= 0 and now:

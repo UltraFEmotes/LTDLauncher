@@ -15,8 +15,52 @@ public static class ModFileInstall
     public const string Extension = ".ltdlmod";
     private const long ManifestLimit = 16384;
 
-    /// <summary>What a .ltdlmod says about itself (read without unpacking it).</summary>
-    public static ModFileInfo Read(string path)
+    /// <summary>v0.3.2: mod pages pack the .ltdlmod into a .zip, often with a readme beside it: the mod files in there.</summary>
+    private static ZipArchiveEntry[] Packed(ZipArchive zip) => zip.GetEntry("mod.json") is not null ? []
+        : zip.Entries.Where(e => e.Name.EndsWith(Extension, StringComparison.OrdinalIgnoreCase) && !e.Name.StartsWith("._", StringComparison.Ordinal)).ToArray();
+
+    /// <summary>Is this file a mod? (A .zip can also be an island's save.)</summary>
+    public static bool IsMod(string path)
+    {
+        if (path.EndsWith(Extension, StringComparison.OrdinalIgnoreCase)) return true;
+        if (!path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) return false;
+        try
+        {
+            using var zip = ZipFile.OpenRead(path);
+            return zip.GetEntry("recipe.json") is not null || Packed(zip).Length > 0;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException) { return false; }
+    }
+
+    /// <summary>Hands on the .ltdlmod itself, taken out of the .zip it was downloaded in if need be (gone again afterwards).</summary>
+    private static T WithModFile<T>(string path, Func<string, T> use)
+    {
+        string? taken = null;
+        try
+        {
+            using (var zip = ZipFile.OpenRead(path))
+            {
+                var mods = Packed(zip);
+                if (mods.Length > 1) throw new InvalidOperationException("This zip holds several mods. Unpack it and install the one you want.");
+                if (mods.Length == 1)
+                {
+                    if (mods[0].Length > 512L << 20) throw new InvalidOperationException("The mod in this zip is too large.");
+                    taken = Path.Combine(Path.GetTempPath(), $"ltdl-mod-{Guid.NewGuid():N}{Extension}");
+                    mods[0].ExtractToFile(taken);
+                }
+            }
+            return use(taken ?? path);
+        }
+        finally
+        {
+            if (taken is not null) try { File.Delete(taken); } catch (IOException) { }
+        }
+    }
+
+    /// <summary>What a .ltdlmod (or the .zip it was downloaded in) says about itself.</summary>
+    public static ModFileInfo Read(string path) => WithModFile(path, ReadModFile);
+
+    private static ModFileInfo ReadModFile(string path)
     {
         using var zip = ZipFile.OpenRead(path);
         string Text(string name)
@@ -59,7 +103,9 @@ public static class ModFileInstall
     }
 
     /// <summary>Builds the mod into the project's mod-kit folder (ltdkit compile). Returns ltdkit's report.</summary>
-    public static string Install(NativeProject project, string path)
+    public static string Install(NativeProject project, string path) => WithModFile(path, mod => Build(project, mod));
+
+    private static string Build(NativeProject project, string path)
     {
         var into = Path.Combine(project.ProjectRoot, "mod-kit");
         var (code, output) = new MiiManager(project).RunFor(15 * 60 * 1000, "compile", path, "--into", into);

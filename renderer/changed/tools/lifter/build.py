@@ -33,6 +33,7 @@ TARGET_ANDROID = os.environ.get('RECOMP_TARGET') == 'android'
 ANDROID_ABI = os.environ.get('RECOMP_ANDROID_ABI', 'arm64-v8a')
 TARGET_POSIX = TARGET_LINUX or TARGET_MACOS or TARGET_ANDROID
 PLAT_FLAGS = ['-fPIC', '-fvisibility=hidden', '-include', os.path.join(HERE, 'plat', 'plat_pre.h')] if TARGET_POSIX else []
+MACOS_LIBS = ['-Wl,-rpath,@executable_path/' + os.environ['RECOMP_MACOS_LIBS']] if os.environ.get('RECOMP_MACOS_LIBS') else []      # setup.py deps_macos
 MACOS_MIN = ['-mmacosx-version-min=14.4'] if TARGET_MACOS else []     # os_sync_wait_on_address (plat_posix.c): macOS 14.4+
 PLAT_FLAGS += MACOS_MIN
 PLAT_FLAGS += ['--target=%s-linux-android29' % ('x86_64' if ANDROID_ABI == 'x86_64' else 'aarch64')] if TARGET_ANDROID else []
@@ -432,7 +433,7 @@ def cmd_link(host_only=False):
         return 1
     if TARGET_MACOS:          # host alone (build.py host): the game library's names are left to be found at load
         game = ['-Wl,-undefined,dynamic_lookup'] if host_only else [os.path.join(HERE, GAME_DLL)]
-        r = subprocess.run([CLANG] + MACOS_MIN + objs + game + ['-Wl,-rpath,@executable_path'] + LIBS + ['-o', out], capture_output=True, text=True, errors='replace')
+        r = subprocess.run([CLANG] + MACOS_MIN + objs + game + ['-Wl,-rpath,@executable_path'] + MACOS_LIBS + LIBS + ['-o', out], capture_output=True, text=True, errors='replace')
     elif TARGET_LINUX:
         game = ['-L', HERE, '-l:' + GAME_DLL] if not host_only or os.path.exists(os.path.join(HERE, GAME_DLL)) else ['-Wl,--unresolved-symbols=ignore-in-object-files']      # host alone without the library: a compile + link check, not runnable
         r = subprocess.run([CLANG] + objs + game + ['-Wl,-rpath,$ORIGIN'] + LIBS + ['-o', out], capture_output=True, text=True, errors='replace')

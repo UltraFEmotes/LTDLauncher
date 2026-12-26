@@ -636,6 +636,22 @@ Console.WriteLine("profiles and unlocks: all checks above passed");
     Require(code.HasCode && ModFileInstall.Describe(code).Contains("CONTAINS CODE"), "a .ltdlmod with code is flagged before install");
     Reject(() => ModFileInstall.Read(Make("old", Ok.Replace("\"ltdlmod\":1", "\"ltdlmod\":9"), "{\"steps\":[]}")), "an unknown .ltdlmod format is refused");
     Reject(() => ModFileInstall.Read(Make("nomanifest", "{}", "{}")), "a file without the ltdlmod marker is refused");
+    string Pack(string name, params string[] files)
+    {   // v0.3.2: the .zip of a mod page
+        var f = Path.Combine(Path.GetTempPath(), "ltdl-test-" + name + ".zip");
+        if (File.Exists(f)) File.Delete(f);
+        using var z = System.IO.Compression.ZipFile.Open(f, System.IO.Compression.ZipArchiveMode.Create);
+        using (var w = new StreamWriter(z.CreateEntry("README.txt").Open())) w.Write("hello");
+        for (int i = 0; i < files.Length; i++) System.IO.Compression.ZipFileExtensions.CreateEntryFromFile(z, files[i], $"mods/{i}.ltdlmod");
+        return f;
+    }
+    var one = Make("inzip", Ok, "{\"steps\":[{\"do\":\"data build\",\"dir\":\"data\"}]}", "data/x.rows.json");
+    var page = Pack("page", one);
+    int before = Directory.GetFiles(Path.GetTempPath(), "ltdl-mod-*").Length;
+    Require(ModFileInstall.IsMod(page) && ModFileInstall.Read(page).Id == "t.data", "a mod is read out of the .zip of a mod page");
+    Require(ModFileInstall.IsMod(one) && !ModFileInstall.IsMod(Pack("save")) && !ModFileInstall.IsMod(Path.Combine(Path.GetTempPath(), "ltdl-test-none.zip")), "a .zip without a mod stays a save");
+    Reject(() => ModFileInstall.Read(Pack("two", one, one)), "a .zip with several mods is refused with a reason");
+    Require(Directory.GetFiles(Path.GetTempPath(), "ltdl-mod-*").Length == before, "nothing of the .zip stays in the temp folder");
 }
 Console.WriteLine(".ltdlmod files: all checks above passed");
 {   // v0.12: the first-run setup: the installer's progress lines and the checks before it starts

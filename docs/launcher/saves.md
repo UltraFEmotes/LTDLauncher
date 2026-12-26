@@ -8,11 +8,18 @@ Every profile is an island of its own. The **Saves** page lists them.
 | **Play on this** | Uses this profile for your visits. |
 | **Edit save** | Money, island name, your name, and the hemisphere. |
 | **Import** | Puts another save into this profile. |
-| **Export** | Writes the save to a `.zip` you can keep, share, or import on another PC (Windows or Linux). |
+| **Export** | Writes the save to a `.zip` you can keep, share, or import on another computer (Windows, Linux or macOS). |
 | **Open folder** | Shows the profile's files. |
+| **Shortcut** | Makes an icon that opens this island right away, without the launcher's window. See [below](#a-shortcut-to-an-island). |
 | **Backups** | Puts an older save back. |
 
 A save is three files (`Map.sav`, `Mii.sav`, `Player.sav`) and a few folders. It has to come from game 1.0.0.
+
+## A shortcut to an island
+
+**Shortcut** puts an icon for the island on your desktop (Windows), in your application menu (Linux) or into your Applications folder (macOS). It starts the game with the mods you have ticked.
+
+On a Steam Deck, find the icon in the application menu, right-click it and choose **Add to Steam**. Then the island is in your Steam library. We could not try this on a real Steam Deck yet, so tell us how it goes.
 
 ## Backups
 

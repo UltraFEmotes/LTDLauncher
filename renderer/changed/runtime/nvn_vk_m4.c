@@ -1134,6 +1134,7 @@ static LONG64 g_mem_dropped;
 static int mem_short(void) {
     static volatile LONG64 last;
     static volatile LONG is, said;
+    if (g_offline) return 0;                       /* --prepare-shaders: no game needs the room; without this an 8 GB PC installed with next to no shaders made */
     LONG64 now = (LONG64)GetTickCount64();
     if (now - last >= 100) {
         MEMORYSTATUSEX ms;

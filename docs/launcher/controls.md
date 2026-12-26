@@ -38,6 +38,24 @@ Switch 2 controllers are brand new here. If yours does not work, tell us which o
 
 Motion controls are not used by Switch 2 controllers yet.
 
+## Use the launcher with a controller
+
+You can put the mouse away. Connect a controller and press a direction in the launcher.
+
+| Button | What it does |
+| --- | --- |
+| Stick or D-pad | Moves the frame |
+| A | Presses what is in the frame |
+| B | Closes a window or a list, or goes back to the first page |
+| L and R | Go to the next page |
+| + | Visits the island |
+
+{% hint style="info" %}
+A and B are where they are on a Nintendo controller: A on the right, B at the bottom.
+{% endhint %}
+
+This works on the **Controls** page too. When it asks for a new button, the next one you press is the new button.
+
 ## Fine tuning
 
 Dead zones, trigger points and rumble strength are in `controllers.ini`. Open it with **Settings > Controls > Open controllers.ini**. The file explains itself, and the game reads a change within a second.

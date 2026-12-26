@@ -35,6 +35,7 @@ void register_imports(const ImportDef *defs, int count);
 ImportFn import_lookup(const char *name);    /* registered handler of an imported function, or NULL */
 Ctx *current_ctx(void);                     /* the context call_guest runs on this host thread */
 void call_guest(Ctx *c, uint64_t addr);
+void call_host_fn(Ctx *c, void (*fn)(Ctx *));        /* the same with a function of this program (a hook's original) */
 uint64_t guest_function_of(uint64_t host_rip);
 void print_import_summary(FILE *out);
 void trace_printf(const char *fmt, ...);

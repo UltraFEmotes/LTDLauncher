@@ -15,8 +15,8 @@
 #include <link.h>
 #endif
 #include <limits.h>
-#if (defined(__APPLE__) && defined(__aarch64__)) || defined(__ANDROID__)
-#define PLAT_OWN_FIBERS 1                      /* no working ucontext (macOS arm64, Android's bionic): plat_fiber_switch */
+#if defined(__APPLE__) || defined(__ANDROID__)
+#define PLAT_OWN_FIBERS 1                      /* no working ucontext (macOS, Android's bionic): plat_fiber_switch */
 #else
 #include <ucontext.h>
 #endif
@@ -630,17 +630,17 @@ BOOL FlsSetValue(DWORD i, PVOID v) { return pthread_setspecific((pthread_key_t)i
  * On ucontext. As on Windows a fiber can be resumed on another thread than the one it last ran on (the running fiber is
  * per thread: t_fiber); swapcontext also saves and restores the signal mask, one system call per switch. The stack is
  * reserved whole at creation (MAP_NORESERVE: pages are used as touched), not grown from a commit size. */
-#if defined(PLAT_OWN_FIBERS) && defined(__aarch64__)
-/* macOS on Apple Silicon has no working ucontext, Android none: a switch of the callee-saved registers instead (x19-x28,
- * fp, lr, sp, d8-d15; everything else is the caller's to keep across a call). A new fiber's first switch "returns" into
- * fiber_entry on its own stack. The signal mask is not switched (ucontext did that with one system call per switch). */
-typedef struct { uint64_t r[13]; uint64_t d[8]; } FiberRegs;        /* r: x19..x28, fp, lr, sp */
-void plat_fiber_switch(FiberRegs *from, FiberRegs *to);
 #ifdef __APPLE__
 #define PLAT_FIBER_SYM "_plat_fiber_switch"
 #else
 #define PLAT_FIBER_SYM "plat_fiber_switch"
 #endif
+#if defined(PLAT_OWN_FIBERS) && defined(__aarch64__)
+/* macOS has no working ucontext (deprecated, hidden without _XOPEN_SOURCE), Android none: a switch of the callee-saved registers instead (x19-x28,
+ * fp, lr, sp, d8-d15; everything else is the caller's to keep across a call). A new fiber's first switch "returns" into
+ * fiber_entry on its own stack. The signal mask is not switched (ucontext did that with one system call per switch). */
+typedef struct { uint64_t r[13]; uint64_t d[8]; } FiberRegs;        /* r: x19..x28, fp, lr, sp */
+void plat_fiber_switch(FiberRegs *from, FiberRegs *to);
 __asm__(".text\n.globl " PLAT_FIBER_SYM "\n.p2align 2\n" PLAT_FIBER_SYM ":\n"
         "  mov x9, sp\n"
         "  stp x19, x20, [x0, #0]\n  stp x21, x22, [x0, #16]\n  stp x23, x24, [x0, #32]\n  stp x25, x26, [x0, #48]\n"
@@ -652,11 +652,11 @@ __asm__(".text\n.globl " PLAT_FIBER_SYM "\n.p2align 2\n" PLAT_FIBER_SYM ":\n"
         "  ret\n");
 typedef struct { FiberRegs uc; LPFIBER_START_ROUTINE fn; LPVOID param; void *stack; size_t stack_size; int is_thread; } Fiber;
 #elif defined(PLAT_OWN_FIBERS)
-/* Android on x86-64 (the emulator): the same for the System V registers: rbx, rbp, r12-r15, rsp, the return address, and
+/* Intel Macs and Android on x86-64 (the emulator): the same for the System V registers: rbx, rbp, r12-r15, rsp, the return address, and
  * the SSE / x87 control words. */
 typedef struct { uint64_t r[8]; uint32_t mxcsr, fpcw; } FiberRegs;  /* r: rbx rbp r12 r13 r14 r15 rsp rip */
 void plat_fiber_switch(FiberRegs *from, FiberRegs *to);
-__asm__(".text\n.globl plat_fiber_switch\n.p2align 4\nplat_fiber_switch:\n"
+__asm__(".text\n.globl " PLAT_FIBER_SYM "\n.p2align 4\n" PLAT_FIBER_SYM ":\n"
         "  movq %rbx, 0(%rdi)\n  movq %rbp, 8(%rdi)\n  movq %r12, 16(%rdi)\n  movq %r13, 24(%rdi)\n  movq %r14, 32(%rdi)\n  movq %r15, 40(%rdi)\n"
         "  leaq 8(%rsp), %rax\n  movq %rax, 48(%rdi)\n  movq (%rsp), %rax\n  movq %rax, 56(%rdi)\n  stmxcsr 64(%rdi)\n  fnstcw 68(%rdi)\n"
         "  movq 0(%rsi), %rbx\n  movq 8(%rsi), %rbp\n  movq 16(%rsi), %r12\n  movq 24(%rsi), %r13\n  movq 32(%rsi), %r14\n  movq 40(%rsi), %r15\n"
@@ -796,7 +796,9 @@ static uintptr_t hpage(void) { if (!g_hpage) g_hpage = (uintptr_t)getpagesize();
 static int host_rights(uintptr_t h, uintptr_t he) {    /* g_vm_lock held */
     int r = 0;
     for (int k = seg_find(h); k < g_nseg && g_seg[k].lo < he; k++) if (g_seg[k].state == MEM_COMMIT) r |= prot_posix(g_seg[k].prot);
+#ifdef __aarch64__
     if ((r & PROT_WRITE) && (r & PROT_EXEC)) r &= ~PROT_EXEC;
+#endif
     return r;
 }
 static int ww_arm(uintptr_t h, int r);
@@ -1720,11 +1722,16 @@ static const char *exe_dir(void) {
     return dir;
 }
 static void *sys_dlopen(const char *name) {        /* a system library by its plain name */
-    void *h = dlopen(name, RTLD_NOW | RTLD_LOCAL);
-#ifdef __APPLE__                                  /* dyld does not search Homebrew's folders by itself */
-    static const char *const dirs[] = {"/opt/homebrew/lib/", "/usr/local/lib/"};
+#ifdef __APPLE__                                  /* ours first (the program's rpath, mac/install.sh); dyld does not search the folders of Homebrew and MacPorts by itself */
+    char own[PATH_MAX];
+    snprintf(own, sizeof own, "@rpath/%s", name);
+    void *h = name[0] == '/' ? NULL : dlopen(own, RTLD_NOW | RTLD_LOCAL);
+    if (!h) h = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+    static const char *const dirs[] = {"/opt/homebrew/lib/", "/usr/local/lib/", "/opt/local/lib/"};
     char p[PATH_MAX];
-    for (int i = 0; !h && name[0] != '/' && i < 2; i++) { snprintf(p, sizeof p, "%s%s", dirs[i], name); h = dlopen(p, RTLD_NOW | RTLD_LOCAL); }
+    for (int i = 0; !h && name[0] != '/' && i < 3; i++) { snprintf(p, sizeof p, "%s%s", dirs[i], name); h = dlopen(p, RTLD_NOW | RTLD_LOCAL); }
+#else
+    void *h = dlopen(name, RTLD_NOW | RTLD_LOCAL);
 #endif
     return h;
 }

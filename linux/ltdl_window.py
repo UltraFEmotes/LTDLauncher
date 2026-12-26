@@ -1,6 +1,7 @@
-"""The launcher's window for Linux: the same pages, wobbly buttons, looks and moving background as the Windows launcher
+"""The launcher's window for Linux and macOS: the same pages, wobbly buttons, looks and moving background as the Windows launcher
 (launcher/MainWindow.xaml), drawn with GTK 4. ltdlauncher.py opens it, or a plain window where GTK 4 is missing."""
 import ctypes
+import ctypes.util
 import datetime
 import math
 import os
@@ -16,6 +17,8 @@ import time
 
 import cairo
 import gi
+if sys.platform == "darwin":
+    os.environ["PANGOCAIRO_BACKEND"] = "fc"                     # fonts through fontconfig, as on Linux: the Mac's own way cannot take the game's font
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, Pango  # noqa: E402
@@ -31,7 +34,7 @@ TILE, LOOP = 390, 1000 / 60                                     # the pattern's 
 START, CENTER, END, FILL = Gtk.Align.START, Gtk.Align.CENTER, Gtk.Align.END, Gtk.Align.FILL
 
 CSS = string.Template("""
-* { outline: none; }
+* { outline: none; } expander-widget:focus-visible > box > title, label:focus-visible, scale:focus-visible, switch:focus-visible, textview:focus-visible { outline: 3px solid $Ink; outline-offset: 3px; border-radius: 10px; }
 window.ltdl { background-color: $Backdrop; background-image: $Behind; background-size: cover; background-position: center;
   color: $Ink; font-family: $Font; font-size: 16px; }
 window.dialog { background: $Cream; }
@@ -44,6 +47,7 @@ button.puff.small { font-size: 13px; } button.puff.visit { font-size: 24px; min-
 button.puff.gold { color: $GoldInk; } button.puff:disabled { opacity: 0.7; } button.puff:disabled label { color: #6E675C; }
 button.caption { background: $Cream; color: $Ink; border: 1.5px solid $ButtonEdge; border-radius: 14px; box-shadow: 0 2px 0 $ButtonSide; padding: 0;
   min-width: 41px; min-height: 27px; -gtk-icon-size: 13px; }
+button.light { background: none; border: none; box-shadow: none; padding: 0; min-width: 0; min-height: 0; }
 button.caption:hover { background: $Gold; color: $GoldInk; } button.caption.close:hover { background: #E8551A; color: white; border-color: #B23A08; }
 .bar { background: $Bar; border: 1.5px solid $EdgeStrong; border-radius: 18px; padding: 5px 7px; }
 .panel { background-color: $Paper; background-image: $MarksUrl; border: 2px solid $Edge; border-radius: 37px; padding: 21px 25px 25px 25px; box-shadow: 1px 5px 0 $Shade; }
@@ -211,6 +215,28 @@ class Paint(Gtk.Widget):
             snapshot.append_texture(texture(s), rect(0, 0, w, h))
 
 
+class Light(Gtk.Button):
+    """macOS: one of the three buttons on the left. All three show their signs while the mouse is over one of them."""
+    __gtype_name__ = "LtdlLight"
+    SIZE = 25
+
+    def __init__(self, face, sign, name, run):
+        super().__init__(tooltip_text=name, valign=CENTER, focusable=False)
+        self.face, self.sign, self.near = face, sign, False
+        self.add_css_class("light")
+        self.set_size_request(self.SIZE, self.SIZE)
+        self.connect("state-flags-changed", lambda *_: self.queue_draw())
+        self.connect("clicked", lambda _: run())
+
+    def do_snapshot(self, snapshot):
+        f, zoom = self.get_state_flags(), self.get_scale_factor()
+        face = "#D3CEC4" if f & Gtk.StateFlags.BACKDROP and not self.near else self.face       # grey while another window is in front
+        key = ("light", zoom, face, self.sign, self.near, bool(f & Gtk.StateFlags.ACTIVE))
+        if key not in Look.buttons:
+            Look.buttons[key] = texture(L.draw_light(self.SIZE, zoom, Look.colours, *key[2:]))
+        snapshot.append_texture(Look.buttons[key], rect(0, 0, self.SIZE, self.SIZE))
+
+
 class Clamp(Gtk.Widget):
     """Its child in the middle, never wider than so much."""
     __gtype_name__ = "LtdlClamp"
@@ -325,6 +351,7 @@ class Launcher:
         over.add_overlay(self.page)
         over.set_measure_overlay(self.page, True)
         self.win.set_child(over)
+        self.walk = ltdl_pads.Walk(self)                        # a controller works in the whole launcher
         self.stack = Gtk.Stack(vexpand=True)
         self.page.append(self.stack)
         for name, make in (("play", self.play_page), ("versions", self.versions_page), ("mods", self.mods_page), ("miis", self.miis_page), ("saves", self.saves_page), ("controls", self.controls_page), ("settings", self.settings_page)):
@@ -349,11 +376,33 @@ class Launcher:
             GLib.timeout_add(400, lambda: self.take_file(self.first_file) and False)
         self.loop.run()
         self.pads.close()
+        self.walk.close()
         self.write_look()
         return 0
 
     # ---- the frame
+    def mac_title_bar(self):
+        """The three buttons where every Mac window has them."""
+        full = lambda: self.win.unfullscreen() if self.win.is_fullscreen() else self.win.fullscreen()
+        lights = [Light("#F2583E", "close", "Close", self.win.close), Light("#FFC62E", "minimise", "Minimise", self.win.minimize), Light("#6CC24A", "full", "Full screen", full)]
+        group = box(*lights, across=True, gap=6, valign=CENTER, margin_end=9)
+
+        def near(on):
+            for b in lights:
+                b.near = on
+                b.queue_draw()
+        mouse = Gtk.EventControllerMotion()
+        mouse.connect("enter", lambda *_: near(True))
+        mouse.connect("leave", lambda *_: near(False))
+        group.add_controller(mouse)
+        bar = box(group, label("LTDLauncher", "back", "name", wrap=False, hexpand=True), label("Unofficial / v" + core.VERSION, "back", "version", wrap=False, valign=CENTER), across=True, gap=7)
+        bar.set_size_request(-1, 46)
+        return Gtk.WindowHandle(child=bar)
+
     def title_bar(self):
+        if core.MAC:
+            return self.mac_title_bar()
+
         def caption(icon, name, run, *classes):
             b = Gtk.Button(icon_name=icon, tooltip_text=name, valign=CENTER, focusable=False)
             for c in ("caption", *classes):
@@ -527,7 +576,7 @@ class Launcher:
                 return
             path.mkdir(parents=True)
         try:
-            subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            core.open_with_system(path)
         except OSError:
             self.tell("It is here", str(path))
 
@@ -569,7 +618,7 @@ class Launcher:
         folder = core.THEME / "fonts"
         if (folder / core.FONT).is_file():
             try:
-                fc = ctypes.CDLL("libfontconfig.so.1")
+                fc = ctypes.CDLL(core.mac_library("fontconfig", 1) if core.MAC else "libfontconfig.so.1")
                 fc.FcConfigAppFontAddDir.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
                 if fc.FcConfigAppFontAddDir(None, os.fsencode(folder)):
                     self.game_font = Path(core.FONT).stem        # (fontconfig calls the family what the file is called)
@@ -612,7 +661,7 @@ class Launcher:
             L.draw_marks(Look.colours).write_to_png(str(marks))
         c["MarksUrl"] = 'url("%s")' % Gio.File.new_for_path(str(marks)).get_uri()
         have = {f.get_name() for f in self.win.get_pango_context().list_families()}
-        own = next((f for f in ("Nunito", "Quicksand", "Varela Round", "Cantarell", "Ubuntu", "Noto Sans") if f in have), "sans-serif")
+        own = next((f for f in ("Nunito", "Quicksand", "Varela Round", "Cantarell", "Ubuntu", "Noto Sans", "Avenir Next") if f in have), "sans-serif")
         font = self.game_font if look["Font"] == "game" else None if look["Font"] == "launcher" else look["Font"]
         c["Font"] = ", ".join('"%s"' % re.sub(r'["\\\n;{}]', "", f) for f in (font, own) if f) + ", sans-serif"
         css = CSS.substitute(c)
@@ -942,7 +991,7 @@ class Launcher:
 
     def start_visit(self):
         if core.missing_parts():
-            self.tell("The game is not built yet", "Open a terminal in the LTDLauncher folder and run:\n\nlinux/install.sh <your game file> <your prod.keys>\n\nIt goes on where it stopped if it ran before.")
+            self.tell("The game is not built yet", "Open a terminal in the LTDLauncher folder and run:\n\n%s <your game file> <your prod.keys>\n\nIt goes on where it stopped if it ran before." % core.INSTALL)
             return
         name = core.active_profile()
         missing = core.missing_all(name, self.picked(), self.mods) if name and not core.no_mods(name) else []
@@ -971,7 +1020,7 @@ class Launcher:
     def check_code(self):
         code = [m.name for m in self.picked() if m.has_code]
         if code:
-            self.ask("Mods with code", "These mods run code on your PC, with the same rights as the game:\n\n%s\n\nVisit with them?" % "\n".join(code), "Visit", self.go)
+            self.ask("Mods with code", "These mods run code on your %s, with the same rights as the game:\n\n%s\n\nVisit with them?" % (core.MACHINE, "\n".join(code)), "Visit", self.go)
         else:
             self.go()
 
@@ -980,6 +1029,8 @@ class Launcher:
             core.new_profile("Island")
             self.refresh()
         name, mods = core.active_profile(), self.picked()
+        if self.pads.link is None:
+            self.walk.close()                                    # the controller belongs to the game now
 
         def play():
             v = core.Visit(name, mods, say=lambda t: GLib.idle_add(lambda: self.note(t) and False))
@@ -1015,10 +1066,10 @@ class Launcher:
     # ---- Versions
     def versions_page(self):
         self.version_info = label("", "hint")
-        return page(box(label("Versions", "title", align=CENTER, hexpand=True), label("The native build on this PC.", "note", align=CENTER, hexpand=True, margin_bottom=13),
+        return page(box(label("Versions", "title", align=CENTER, hexpand=True), label("The native build on this %s." % core.MACHINE, "note", align=CENTER, hexpand=True, margin_bottom=13),
                         box(label("Project build", "cardtitle"), self.version_info, classes=["card"]),
-                        box(label("Build again", "cardtitle"), label("After an update of the launcher or your graphics driver nothing has to be built again. If parts are missing, run this in a terminal; it goes on where it stopped:\n"
-                                                                     "linux/install.sh <your game file> <your prod.keys>", "hint", selectable=True), classes=["card"], margin_top=8),
+                        box(label("Build again", "cardtitle"), label("After an update of the launcher or " + ("macOS" if core.MAC else "your graphics driver") + " nothing has to be built again. If parts are missing, run this in a terminal; it goes on where it stopped:\n" +
+                                                                     core.INSTALL + " <your game file> <your prod.keys>", "hint", selectable=True), classes=["card"], margin_top=8),
                         label("Game files and updates are not included.", "hint", margin_top=9), classes=["panel"], margin_top=10, margin_bottom=14, margin_start=12, margin_end=12), 730, middle=True)
 
     # ---- Controls
@@ -1028,7 +1079,7 @@ class Launcher:
 
     # ---- Mods
     def mods_page(self):
-        self.install_button = Puff("Install", lambda: self.pick("Choose a mod", [("LTDLauncher mods", ["*.ltdlmod"])], self.install_mod), tip="Install a .ltdlmod file (you can also drop one on this window)")
+        self.install_button = Puff("Install", lambda: self.pick("Choose a mod", [("LTDLauncher mods", ["*.ltdlmod", "*.zip"])], self.install_mod), tip="Install a .ltdlmod file (you can also drop one on this window)")
         head = Gtk.CenterBox(start_widget=self.install_button, center_widget=label("Mods", "title", align=CENTER, wrap=False), end_widget=Puff("Refresh", lambda: (self.load_mods(), self.note("Looked for mods again."))))
         self.clear_button = Puff("Clear all", lambda: (core.set_ticked([]), self.load_mods()))
         self.pick_summary = label("No mods enabled", "label")
@@ -1072,7 +1123,7 @@ class Launcher:
             self.tell("Not a mod", str(e))
             return
         parts = ["Version %s, for game %s" % (info["version"], info["gameVersion"]) + (", by " + info["author"] if info["author"] else ""), info["description"], "What it does: " + ", ".join(info["steps"]),
-                 "THIS MOD CONTAINS CODE. Code runs on your PC with the same rights as the game. Install it only if you trust the person who made it." if info["code"] else "",
+                 "THIS MOD CONTAINS CODE. Code runs on your %s with the same rights as the game. Install it only if you trust the person who made it." % core.MACHINE if info["code"] else "",
                  "Installing builds it from your own game files."]
 
         def done(_):
@@ -1178,7 +1229,8 @@ class Launcher:
                                        flow(small("Edit save\u2026", lambda n=n: self.edit(n), "Money, island name, your name, hemisphere", bool(when)),
                                             small("Import\u2026", lambda n=n, w=when: self.import_into(n, w), "Put another save into this profile"),
                                             small("Export\u2026", lambda n=n: self.export_save(n), "This save as a .zip", bool(when)),
-                                            small("Open folder", lambda n=n: self.open_path(core.PROFILES / n)), small("Backups\u2026", lambda n=n: self.backups(n), "Restore a backup, or refuse mods on this profile")),
+                                            small("Open folder", lambda n=n: self.open_path(core.PROFILES / n)), small("Backups\u2026", lambda n=n: self.backups(n), "Restore a backup, or refuse mods on this profile"),
+                                            small("Shortcut", lambda n=n: self.shortcut(n), "Opens this island without the launcher")),
                                        gap=8, classes=["card"]))
         if core.game_running():
             self.save_status.set_label("The game is open: close it to import, edit or restore a save.")
@@ -1189,6 +1241,15 @@ class Launcher:
         b = Puff(text)
         b.set_sensitive(False)
         return b
+
+    def shortcut(self, name):
+        try:
+            where = core.make_shortcut(name)
+        except (core.Problem, OSError) as e:
+            self.note("No shortcut made: %s" % e)
+            return
+        self.tell("Shortcut made", "%s opens %s without the launcher, with the mods that are ticked then.\n\n%s" % (where, name,
+                  "Drag it to the Dock if you like." if core.MAC else "For the Steam Deck: in Steam, choose \"Add a Non-Steam Game\" and tick it. Then it starts in Game Mode too."))
 
     def saves_changed(self, say):
         self.refresh()
@@ -1302,7 +1363,7 @@ class Launcher:
         look = self.look_card()
         self.file_button = Puff("Open file", lambda: self.open_path(core.INI), "small", side=13)
         self.defaults_button = Puff("Restore defaults", lambda: self.ask("Restore defaults", "Put every game setting back to its default?", "Restore", lambda: (core.restore_defaults(), self.load_settings(), self.note("The game settings are back to their defaults."))), "small", side=13)
-        game = box(box(label("Game settings", "cardtitle"), label("The game's PC settings. They are saved at once and apply the next time the game starts.", "hint"), hexpand=True), self.file_button, self.defaults_button, across=True, gap=6, classes=["card"])
+        game = box(box(label("Game settings", "cardtitle"), label("The game's %s settings. They are saved at once and apply the next time the game starts." % core.MACHINE, "hint"), hexpand=True), self.file_button, self.defaults_button, across=True, gap=6, classes=["card"])
         jumps, cards = [("Look", look)], {}
         for key, section, name, hint, default, choices in core.SETTINGS:
             if section not in cards:
@@ -1312,7 +1373,7 @@ class Launcher:
             cards[section].append(row(name, hint, self.setting(key, default, choices)))
         fixes = Gtk.CheckButton(label="Use LTDLauncher's renderer fixes", active=core.options().get("renderer_fixes", True), margin_top=8)
         fixes.connect("toggled", lambda _: core.set_option("renderer_fixes", fixes.get_active()))
-        fix_card = box(label("Renderer fixes", "cardtitle"), label("Empty Mii portraits, freezes and black flashes, mostly on AMD graphics. Leave them on, unless the picture is wrong.", "hint"), fixes, classes=["card"])
+        fix_card = box(label("Renderer fixes", "cardtitle"), label("Empty Mii portraits, freezes and black flashes%s. Leave them on, unless the picture is wrong." % ("" if core.MAC else ", mostly on AMD graphics"), "hint"), fixes, classes=["card"])
         jumps.append(("Renderer fixes", fix_card))
         controls = box(box(label("Controls", "cardtitle"), label("Buttons, keys and controllers have their own page now. Stick dead zones and other fine tuning are in controllers.ini.", "hint"), hexpand=True),
                        Puff("Open Controls", lambda: self.show_page("controls"), "small", side=13), Puff("Open controllers.ini", lambda: self.open_path(core.CONTROLS), "small", side=13), across=True, gap=10, classes=["card"])
@@ -1384,7 +1445,7 @@ class Launcher:
         elif kind == ".ltdllook":
             self.load_look_file(file)
         elif kind == ".zip":
-            self.import_save(file)
+            self.install_mod(file) if core.holds_mod(file) else self.import_save(file)
         elif kind in (".ltdmii", ".ltd"):
             self.show_page("miis")
             GLib.timeout_add(300, self.when_idle, lambda: self.import_mii(file))

@@ -33,7 +33,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdarg.h>
-#ifndef _WIN32                 /* Linux (plugin.so): the C library's own headers */
+#ifndef _WIN32                 /* Linux and macOS (plugin.so): the C library's own headers */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,6 +66,7 @@ typedef struct {
     LtdV128 v[32];           /* v[0]..v[7] float arguments, v[0] float result */
     uint32_t N, Z, C, V;
     uint64_t tpidr;
+    uint64_t port[7];        /* the port's own, leave them alone: they are here so that a copy (LtdCtx mine = *c;) has room for them */
 } LtdCtx;
 
 typedef void (*LtdOrig)(LtdCtx *c);                  /* the original of a hooked game function: call it as orig(c) */
@@ -171,7 +172,14 @@ static inline unsigned long GetTickCount(void) { struct timespec t; clock_gettim
 /* The game runs on several threads. For a value with one copy per thread write __thread in front of it; around data that
  * two threads may change at once: static LtdLock lock; ltd_lock(&lock); ... ltd_unlock(&lock); */
 typedef volatile int LtdLock;
-static inline void ltd_lock(LtdLock *l) { while (__sync_lock_test_and_set(l, 1)) while (*l) __builtin_ia32_pause(); }
+static inline void ltd_pause(void) {
+#ifdef __aarch64__            /* a Mac with Apple silicon */
+    __asm__ volatile("yield");
+#else
+    __builtin_ia32_pause();
+#endif
+}
+static inline void ltd_lock(LtdLock *l) { while (__sync_lock_test_and_set(l, 1)) while (*l) ltd_pause(); }
 static inline void ltd_unlock(LtdLock *l) { __sync_lock_release(l); }
 /* The number the game makes out of a name (murmur3). */
 static inline uint32_t ltd_hash(const char *s) {

@@ -44,6 +44,13 @@ static char g_hk_error[200];
 
 static HkLayer *hk_layer(int id) { return id > 0 && id <= g_hk_layers ? &g_hk_layer[(id - 1) >> 10][(id - 1) & 1023] : NULL; }
 
+static HkSite **hk_site_slot(uint64_t addr);
+#if defined(__APPLE__) && defined(__aarch64__)
+#include "hook_arm64.h"                              /* the same table with arm64 code */
+#else
+#ifdef __APPLE__
+#include "hook_macpage.h"
+#endif
 /* ---------------------------------------------------------------- x86-64 instruction lengths (entry code only)
  * Returns the length of the instruction at p, 0 if it is not one this file moves. *fix = offset of a 32-bit field that
  * is relative to the end of the instruction (rip-relative operand, rel32 branch), 0 if none. *kind: 0 plain,
@@ -206,15 +213,9 @@ static uint8_t *hk_alloc(const uint8_t *near, size_t bytes, size_t data, uint8_t
     return NULL;
 }
 
-static HkSite **hk_site_slot(uint64_t addr) {
-    unsigned h = (unsigned)((addr * 0x9E3779B97F4A7C15ull) >> 46) & (HK_HASH - 1);
-    while (g_hk_site[h] && g_hk_site[h]->addr != addr) h = (h + 1) & (HK_HASH - 1);
-    return &g_hk_site[h];
-}
-
 /* first hook on this function: trampoline, site, and the 5-byte entry jump */
 static HkSite *hk_site_make(uint64_t addr, uint8_t *target) {
-#if defined(__aarch64__)                               /* macOS on Apple Silicon: the entry jump and the moved bytes are x86-64; an arm64 form and the code-signing question are plan MAC5 */
+#if defined(__aarch64__)                               /* the entry jump and the moved bytes are x86-64 (macOS on Apple silicon: hook_arm64.h) */
     snprintf(g_hk_error, sizeof g_hk_error, "function at %llx: the hook table patches x86-64 code only (arm64: not yet)", (unsigned long long)addr);
     (void)target;
     return NULL;
@@ -241,13 +242,25 @@ static HkSite *hk_site_make(uint64_t addr, uint8_t *target) {
     uint8_t patch[5] = {0xE9};
     int32_t rel = (int32_t)(mem - (target + 5));
     memcpy(patch + 1, &rel, 4);
+#ifdef __APPLE__
+    if (!hk_patch(target, patch, 5)) { snprintf(g_hk_error, sizeof g_hk_error, "cannot write the code page of %llx", (unsigned long long)addr); free(s); return NULL; }
+#else
     DWORD old;
     if (!VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &old)) { snprintf(g_hk_error, sizeof g_hk_error, "cannot write the code page of %llx", (unsigned long long)addr); free(s); return NULL; }
     memcpy(target, patch, 5);
     VirtualProtect(target, 5, old, &old);
     FlushInstructionCache(GetCurrentProcess(), target, 5);
+#endif
     *hk_site_slot(addr) = s;
     return s;
+}
+
+#endif
+
+static HkSite **hk_site_slot(uint64_t addr) {
+    unsigned h = (unsigned)((addr * 0x9E3779B97F4A7C15ull) >> 46) & (HK_HASH - 1);
+    while (g_hk_site[h] && g_hk_site[h]->addr != addr) h = (h + 1) & (HK_HASH - 1);
+    return &g_hk_site[h];
 }
 
 static int hk_layer_new(void) {
@@ -267,6 +280,9 @@ static int hk_attach(int id, uint64_t addr) {
     if (!m) { snprintf(g_hk_error, sizeof g_hk_error, "no executable memory near the function at %llx", (unsigned long long)addr); return 0; }
     uint64_t head; memcpy(&head, s->head, 8);
     l->site = s; l->mem = m; l->data = d; l->addr = addr; l->orig = (ImportFn)(void *)(uintptr_t)head;
+#if defined(__APPLE__) && defined(__aarch64__)
+    hk_layer_code(m, d);
+#else
     /* data: fn +0, user +8, calls +16.  code: +0 inc qword [calls]; +7 mov rdx,[user]; +14 jmp [fn] */
 #ifdef _WIN32
     static const uint8_t code[24] = {0x48, 0xFF, 0x05, 0, 0, 0, 0,  0x48, 0x8B, 0x15, 0, 0, 0, 0,  0xFF, 0x25, 0, 0, 0, 0,  0xCC, 0xCC, 0xCC, 0xCC};
@@ -276,6 +292,7 @@ static int hk_attach(int id, uint64_t addr) {
     memcpy(m, code, 24);
     int32_t r1 = (int32_t)(d + 16 - (m + 7)), r2 = (int32_t)(d + 8 - (m + 14)), r3 = (int32_t)(d - (m + 20));
     memcpy(m + 3, &r1, 4); memcpy(m + 10, &r2, 4); memcpy(m + 16, &r3, 4);
+#endif
     uint64_t f = (uint64_t)(uintptr_t)(void *)l->repl, u = (uint64_t)(uintptr_t)l->user, z = 0;
     memcpy(d, &f, 8); memcpy(d + 8, &u, 8); memcpy(d + 16, &z, 8);
     if (l->orig_out) *l->orig_out = l->orig;

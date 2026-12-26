@@ -68,7 +68,7 @@ def main():
     env = dict(os.environ)
     keys = a.keys.expanduser().absolute() if a.keys else Path.home() / ".switch" / "prod.keys"
     if not keys.is_file():
-        stop("your prod.keys is needed too: linux/install.sh %s <your prod.keys>" % game.name)
+        stop("your prod.keys is needed too: %s %s <your prod.keys>" % ("bash mac/install.sh" if sys.platform == "darwin" else "linux/install.sh", game.name))
     env["SSBU_PROD_KEYS"] = str(keys)
     out.mkdir(parents=True, exist_ok=True)
     env["SSBU_TMP"] = str(out / "tmp")

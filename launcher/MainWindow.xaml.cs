@@ -99,8 +99,12 @@ public partial class MainWindow : Window
             readinessWatch.Start();
             // v0.11: opened with .ltdlmod files (double-click, or dropped on the exe): offer to install them
             var modFiles = Environment.GetCommandLineArgs().Skip(1)
-                .Where(a => a.EndsWith(ModFileInstall.Extension, StringComparison.OrdinalIgnoreCase) && File.Exists(a)).ToArray();
+                .Where(a => File.Exists(a) && ModFileInstall.IsMod(a)).ToArray();
             if (modFiles.Length > 0) await InstallModFiles(modFiles);
+            StartWalking();
+            var given = Environment.GetCommandLineArgs();                 // v0.3.2: an island's own shortcut
+            int island = Array.IndexOf(given, "--island");
+            if (island > 0 && island + 1 < given.Length) OpenIsland(given[island + 1]);
         };
         if (!previewOnly)
         {
@@ -826,6 +830,7 @@ public partial class MainWindow : Window
             ("mods", TabMods, ModsView), ("miis", TabMiis, MiisView), ("saves", TabSaves, SavesView), ("controls", TabControls, ControlsView), ("settings", TabSettings, SettingsView)
         };
         if (page != "controls") StopPads();
+        shownPage = page;
         foreach (var (id, tab, view) in items)
         {
             bool active = id == page;
@@ -848,7 +853,7 @@ public partial class MainWindow : Window
     protected override void OnPreviewKeyDown(System.Windows.Input.KeyEventArgs e)
     {
         if (PadKey(e)) return;
-        if (e.Key == System.Windows.Input.Key.Escape && HomeView.Visibility != Visibility.Visible)
+        if (e.Key == System.Windows.Input.Key.Escape && HomeView.Visibility != Visibility.Visible && !ListOpen)      // (an open list closes first)
         {
             ShowPage("play");
             e.Handled = true;
@@ -916,7 +921,7 @@ public partial class MainWindow : Window
 
     private async void InstallModFile_Click(object sender, RoutedEventArgs e)
     {
-        var pick = new OpenFileDialog { Filter = "LTDLauncher mods (*.ltdlmod)|*.ltdlmod", Multiselect = true, Title = "Install mod files" };
+        var pick = new OpenFileDialog { Filter = "LTDLauncher mods (*.ltdlmod, *.zip)|*.ltdlmod;*.zip", Multiselect = true, Title = "Install mod files" };
         if (pick.ShowDialog(this) == true) await InstallModFiles(pick.FileNames);
     }
 
@@ -932,7 +937,7 @@ public partial class MainWindow : Window
     {
         if (e.Data.GetData(DataFormats.FileDrop) is string[] files)
         {
-            var mods = files.Where(f => f.EndsWith(ModFileInstall.Extension, StringComparison.OrdinalIgnoreCase)).ToArray();
+            var mods = files.Where(ModFileInstall.IsMod).ToArray();
             if (mods.Length > 0) await InstallModFiles(mods);
             else if (files.FirstOrDefault(Droppable) is { } other) await TakeDropped(other);
         }
@@ -1036,6 +1041,7 @@ public partial class MainWindow : Window
 
     private async void Visit_Click(object sender, RoutedEventArgs e)
     {
+        var after = visitEnded; visitEnded = null;                          // a shortcut's wish counts for this visit only
         if (previewOnly || runningGame is not null) return;
         if (projectSelected && project is null) { SetStatus("Project build is not available."); return; }
         if (NeedsSetup) { RunSetup(); return; }
@@ -1058,6 +1064,7 @@ public partial class MainWindow : Window
                 catch (AbandonedMutexException) { ownsLock = true; }
                 if (!ownsLock) { SetStatus("A project launch is already open."); return; }
                 if (!GameFilesReady(native)) return;
+                if (pads is null) StopWalk();          // the controller belongs to the game now
                 await PadLink.WaitUntilFree(native);   // (the Controls page may have just let a controller go)
             }
             ProcessStartInfo start;
@@ -1218,6 +1225,7 @@ public partial class MainWindow : Window
             launchLock?.Dispose();
             runningGame = null;
             Refresh();
+            after?.Invoke(exitCode);
         }
     }
 }

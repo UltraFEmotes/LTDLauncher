@@ -271,7 +271,8 @@
            <Button Content="Import…" Click="SaveImportInto_Click" Tag="{Binding}" Width="108" Margin="0,0,6,4" ToolTip="Put another save into this profile"/>
            <Button Content="Export…" Click="SaveExport_Click" Tag="{Binding}" IsEnabled="{Binding HasIsland}" Width="108" Margin="0,0,6,4" ToolTip="This save as a .zip"/>
            <Button Content="Open folder" Click="SaveFolder_Click" Tag="{Binding}" Width="132" Margin="0,0,6,4" AutomationProperties.Name="{Binding FolderName}"/>
-           <Button Content="Backups…" Click="SaveBackups_Click" Tag="{Binding}" Width="116" Margin="0,0,0,4" ToolTip="Restore a backup, or refuse mods on this profile"/>
+           <Button Content="Backups…" Click="SaveBackups_Click" Tag="{Binding}" Width="116" Margin="0,0,6,4" ToolTip="Restore a backup, or refuse mods on this profile"/>
+          <Button Content="Shortcut" Click="SaveShortcut_Click" Tag="{Binding}" Width="108" Margin="0,0,0,4" ToolTip="Puts a shortcut on your desktop that opens this island right away"/>
           </WrapPanel>
          </StackPanel>
         </Border>

@@ -40,3 +40,9 @@ native-test/upstream/build-linux/
 native-test/game-files/
 linux/local-data/
 *.so
+# macOS
+native-test/upstream/build-macos/
+mac/local-data/
+*.dylib
+*.app/
+.DS_Store

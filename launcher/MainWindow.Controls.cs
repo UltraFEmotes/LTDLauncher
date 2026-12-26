@@ -49,7 +49,13 @@ public partial class MainWindow
         try
         {
             if (PadStart is null && (project is null || !projectSelected || lastBuildCheck?.Version is null)) throw new InvalidOperationException("Finish the setup on Play first, then your controls show up here.");
-            pads = new PadLink(PadStart?.Invoke() ?? PadLink.Prepare(project!, new FixesHost(project!), running), PadSaid);
+            if (walk is not null && PadStart is null)              // the launcher's own line goes on here
+            {
+                (pads, walk) = (walk, null);
+                WalkTurn(null);
+                _ = Dispatcher.BeginInvoke(() => { if (pads is not null) PadSaid("pads", Array.Empty<string>()); });
+            }
+            else pads = new PadLink(PadStart?.Invoke() ?? PadLink.Prepare(project!, new FixesHost(project!), running), WalkSaid);
             PadStatus.Text = running ? "Changes work in the running game right away. To connect a new controller, close the game first." : "Plugged in controllers show up by themselves.";
         }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or Win32Exception)
@@ -59,7 +65,9 @@ public partial class MainWindow
 
     private void StopPads()
     {
-        pads?.Dispose(); pads = null; padWaiting = -1;
+        if (pads is { Pads.Count: > 0 } && walk is null && PadStart is null && WalkFree && IsLoaded) walk = pads;       // it goes on in the other pages
+        else pads?.Dispose();
+        pads = null; padWaiting = -1;
         ConnectHelp.Visibility = Visibility.Collapsed;
     }
 
@@ -75,7 +83,10 @@ public partial class MainWindow
                 if (padWaiting < 0) PadPrompt.Text = Idle();
                 ShowPads(); break;
             case "map" or "keys": ShowPads(); break;
-            case "state": ShowPressed(); break;
+            case "state":
+                ShowPressed();
+                if (int.TryParse(At(0), out var pressed) && pads.States.TryGetValue(pressed, out var now)) WalkButtons(pressed, now.Pressed, quiet: padWaiting >= 0);
+                break;
             case "bind":
                 if (At(2) == "done") ToldChange(); else if (At(2) == "cancel" && padWaiting >= 0) { EndAsking(); PadPrompt.Text = "Nothing changed. " + Idle(); }
                 break;

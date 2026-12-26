@@ -342,6 +342,51 @@ def draw_button(w, h, scale, c, face="Cream", wave=False, hover=False, focus=Fal
     return out
 
 
+def draw_light(size, scale, c, face, sign, hover=False, pressed=False):
+    """macOS: one of the window's three buttons, as a wobbly drop. sign: "close", "minimise", "full" (shown while the mouse is there)."""
+    out = cairo.ImageSurface(cairo.FORMAT_ARGB32, math.ceil(size * scale), math.ceil(size * scale))
+    cr = cairo.Context(out)
+    cr.scale(scale, scale)
+    side = tuple(x * 0.62 for x in colour(face))
+    top, wide = 1.5 if pressed else 0, size - 1
+
+    def drop(x, y, w, h):                                       # round, with the wobble of the puffy buttons
+        points = []
+        for i in range(48):
+            a = i * math.tau / 48
+            r = 1 + 0.035 * math.sin(3 * a + 0.7) + 0.02 * math.sin(2 * a)
+            points.append((x + w / 2 * (1 + 0.95 * r * math.cos(a)), y + h / 2 * (1 + 0.95 * r * math.sin(a))))
+        cr.move_to(*points[0])
+        for p in points[1:]:
+            cr.line_to(*p)
+        cr.close_path()
+    drop(0.5, 2.5, wide, size - 3)
+    cr.set_source_rgba(*c["ButtonSide"])
+    cr.fill()
+    drop(0.5, top, wide, size - 3)
+    cr.set_source_rgba(*c["Cream"])
+    cr.fill()
+    drop(2.5, top + 2, wide - 4, size - 7)
+    cr.set_source_rgba(*colour(face), 1)
+    cr.fill_preserve()
+    cr.set_source_rgba(*side, 1)
+    cr.set_line_width(1.2)
+    cr.stroke()
+    x, y, r = 0.5 + wide / 2, top + (size - 3) / 2, size * 0.15
+    cr.set_line_width(2.1)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_source_rgba(*(v * 0.35 for v in colour(face)), 1)
+    if hover and sign == "close":
+        cr.move_to(x - r, y - r), cr.line_to(x + r, y + r), cr.move_to(x + r, y - r), cr.line_to(x - r, y + r), cr.stroke()
+    elif hover and sign == "minimise":
+        cr.move_to(x - r * 1.25, y), cr.line_to(x + r * 1.25, y), cr.stroke()
+    elif hover:
+        for d in (-1, 1):                                       # two small corners, as on every Mac
+            cr.move_to(x + d * r * 1.25, y + d * r * 1.25), cr.line_to(x + d * r * 1.25, y - d * r * 0.55), cr.line_to(x - d * r * 0.55, y + d * r * 1.25), cr.close_path(), cr.fill()
+    out.flush()
+    return out
+
+
 def draw_marks(c):
     """The faint squiggles on the big panels, as one tile."""
     out = cairo.ImageSurface(cairo.FORMAT_ARGB32, 235, 180)

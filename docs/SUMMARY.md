@@ -7,6 +7,7 @@
 
 * [Set up](getting-started/setup.md)
 * [Linux](getting-started/linux.md)
+* [macOS](getting-started/macos.md)
 * [Your first mod](getting-started/first-mod.md)
 * [Test a mod](getting-started/testing.md)
 

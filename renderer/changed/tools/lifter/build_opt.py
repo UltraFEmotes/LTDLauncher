@@ -56,17 +56,17 @@ EXTRA = ['-ffp-contract=off'] + os.environ.get('RECOMP_CFLAGS', '').split()
 INLINE_FLAG = '-Dinline=__inline__ __attribute__((always_inline))'
 INLINE = os.environ.get('RECOMP_INLINE', '0') not in ('', '0')      # the game code only (cmd_main); the script modules keep EXTRA
 INLINE_LIMIT = float(os.environ.get('RECOMP_INLINE_LIMIT', '20'))   # seconds an inlined compile may take; longer: the file is compiled without
-# LTDLauncher, Linux only: 5000 from the start. With clang 21, 75 of the 120 largest files ran into TIME_LIMIT at 20000 and were
+# LTDLauncher, Linux and macOS: 5000 from the start. With clang 21, 75 of the 120 largest files ran into TIME_LIMIT at 20000 and were
 # compiled again at 5000 or less anyway (measured 2026-12-23, Ryzen 5 3550H)
-OPTNONE_LINES = int(os.environ.get('RECOMP_OPTNONE_LINES', '5000' if os.environ.get('RECOMP_TARGET') == 'linux' else '20000'))
+OPTNONE_LINES = int(os.environ.get('RECOMP_OPTNONE_LINES', '5000' if os.environ.get('RECOMP_TARGET') in ('linux', 'macos') else '20000'))
 TIME_LIMIT = float(os.environ.get('RECOMP_TIME_LIMIT', '180'))
-# Linux build: address-space limit per compiler, bytes (0: none). Set by limit_memory(): the most one compiler may get.
+# Linux and macOS builds: memory limit per compiler, bytes (0: none). Set by limit_memory(): the most one compiler may get.
 MEM_LIMIT = 0
 # Linux and macOS builds (RECOMP_TARGET linux / macos): the RAM all compilers share, bytes (0: no sharing, as on Windows).
 # Each compile reserves an estimate of what it needs before it starts (mem_estimate) and gives it back when it ends, so
 # the job count can follow the CPU threads while the few files that need many GB run with fewer beside them. On Linux the
 # reservation is also the compiler's address-space limit: a file that passes it is compiled again with twice as much (up
-# to MEM_BUDGET) before it takes the next step of the fallback ladder. macOS enforces no limit: there it only paces.
+# to MEM_BUDGET) before it takes the next step of the fallback ladder. macOS enforces no such limit: watch_memory() does.
 MEM_BUDGET = 0
 POSIX_TARGET = os.environ.get('RECOMP_TARGET') in ('linux', 'macos')
 DEF = re.compile(r'^(?:static )?void (\w+)\((Ctx \*c(?:, uint64_t rp)?)\) \{$')
@@ -132,14 +132,13 @@ def limit_memory(jobs):
     if not ram:
         return
     MEM_BUDGET = max(2 << 30, ram - (4 << 30))
-    if os.environ.get('RECOMP_TARGET') == 'linux':        # macOS: no limit (no prlimit; RLIMIT_AS is not enforced there)
-        MEM_LIMIT = MEM_BUDGET
+    MEM_LIMIT = MEM_BUDGET                       # Linux: prlimit; macOS: watch_memory()
     print('compilers share %.1f GB of RAM (%s); at most %d at once' % (MEM_BUDGET / 2.0 ** 30, 'each held to its reservation'
           if MEM_LIMIT else 'reservations pace them', jobs), flush=True)
 
 
-# LTDLauncher, Linux only: 1 GB, so 8 GB of RAM run 4 compilers instead of 2 (clang 21, files of 1 MB: at most 0.4 GB of address space)
-MEM_FLOOR = [(1024 if os.environ.get('RECOMP_TARGET') == 'linux' else 1536) << 20]      # the smallest reservation; raised when a file reserved at the floor ran out
+# LTDLauncher, Linux and macOS: 1 GB, so 8 GB of RAM run 4 compilers instead of 2 (clang 21, files of 1 MB: at most 0.4 GB of address space)
+MEM_FLOOR = [(1024 if os.environ.get('RECOMP_TARGET') in ('linux', 'macos') else 1536) << 20]      # the smallest reservation; raised when a file reserved at the floor ran out
 
 
 def mem_estimate(src, sizes):
@@ -192,13 +191,28 @@ def out_of_memory(code, out):
 OOM = 'out of memory'                    # run_limited's output when the memory limit stopped the compiler
 
 
+def watch_memory(p, mem, done):
+    """macOS: ends the compiler p when its memory (the footprint Activity Monitor shows, compressed pages included) passes mem
+    bytes. RLIMIT_AS is not enforced there, and one file can take more than 20 GB: that fills the swap and the disk."""
+    import ctypes
+    libproc = ctypes.CDLL('/usr/lib/libproc.dylib')
+    usage = (ctypes.c_uint64 * 12)()             # rusage_info_v0: a 16-byte uuid, then 64-bit counters; [9] = ri_phys_footprint
+    while not done.wait(0.1):
+        if libproc.proc_pid_rusage(p.pid, 0, ctypes.byref(usage)) == 0 and usage[9] > mem:
+            os.killpg(p.pid, signal.SIGKILL)     # communicate() then sees a signal: out_of_memory()
+            return
+
+
 def run_limited(cmd, limit, mem=0):
-    """Run a compiler with a time limit (and on Linux an address-space limit: mem, else MEM_LIMIT). Returns (exit code,
+    """Run a compiler with a time limit (and on Linux and macOS a memory limit: mem, else MEM_LIMIT). Returns (exit code,
     output, seconds); the exit code is None when a limit stopped it, the output then OOM for memory and '' for time."""
     t = time.time()
-    if MEM_LIMIT:
+    if MEM_LIMIT and sys.platform != 'darwin':
         cmd = ['prlimit', '--as=%d' % (mem or MEM_LIMIT), '--'] + cmd      # util-linux; inherited by clang's -cc1 child
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=(os.name != 'nt'))
+    done = threading.Event()
+    if MEM_LIMIT and sys.platform == 'darwin':
+        threading.Thread(target=watch_memory, args=(p, mem or MEM_LIMIT, done), daemon=True).start()
     try:
         out, _ = p.communicate(timeout=limit)
         out = out.decode('latin-1')
@@ -212,6 +226,8 @@ def run_limited(cmd, limit, mem=0):
             os.killpg(p.pid, signal.SIGKILL)                     # the clang wrapper's process group
         p.communicate()
         return None, '', time.time() - t
+    finally:
+        done.set()
 
 
 _ladder_lock = threading.Lock()

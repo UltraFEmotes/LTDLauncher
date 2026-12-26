@@ -28,6 +28,7 @@ Sounds (streams in Sound/Resource/Stream: music, ambience; and the 1057 short on
     sound list --match "BGM_*"                         length, channels, rate, loop
     sound export "BGM_FirstBoot_02a*" --out DIR        WAV files
     sound build DIR --mod MODDIR [--loop S E]          your replacement WAVs -> MODDIR/romfs/Sound/Resource/...
+    sound pack DIR --out DIR2 [--kbps 128]             music as .opus, about a tenth of the size, for a mod you share
 
 Places (island buildings and objects: actor packs + RSDB rows):
     place list [--match "*Fountain*"]                  key, category, price, shop listing, name label
@@ -82,6 +83,7 @@ Reads the game files you dumped from your own copy (native-test/build/state.json
 """
 import argparse
 import array
+import concurrent.futures
 import copy
 import fnmatch
 import io
@@ -99,9 +101,9 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from ltdformats import bflyt, bfres, gltf, rig, walls, zs, sarc, msbt, msbp, msbpcolor, byml, bymljson, restbl, bntx, bwav, bars, bfont, gamedata, miifile, miilook, ainb, ainbtree, treeedit, talktree  # noqa: E402
+from ltdformats import bflyt, bfres, gltf, rig, walls, zs, sarc, msbt, msbp, msbpcolor, byml, bymljson, restbl, bntx, bwav, opus, bars, bfont, gamedata, miifile, miilook, ainb, ainbtree, treeedit, talktree  # noqa: E402
 
-VERSION = "0.3.0"
+VERSION = "0.3.2"
 WINDOWS = os.name == "nt"
 PLUGIN = "plugin.dll" if WINDOWS else "plugin.so"      # the built file of a code mod; mod.json says plugin.dll on both
 LANGS = ["USen", "USes", "USfr", "EUen", "EUde", "EUes", "EUfr", "EUit", "EUnl", "JPja", "KRko", "CNzh", "TWzh"]
@@ -115,7 +117,7 @@ def find_romfs(arg):
     else:
         state = HERE.parent / "native-test" / "build" / "state.json"
         if not WINDOWS:
-            state = HERE.parent / "native-test" / "upstream" / "build-linux" / "state.json"
+            state = HERE.parent / "native-test" / "upstream" / ("build-macos" if sys.platform == "darwin" else "build-linux") / "state.json"
         if not state.is_file():
             raise SystemExit("No game files found: pass --romfs <your dumped romfs folder>.")
         p = Path(json.loads(state.read_text(encoding="utf-8"))["dump"]["romfs"])
@@ -1386,6 +1388,44 @@ def cmd_sound_export(a):
     return 0
 
 
+SOUND_TYPES = (".wav", ".opus")
+
+
+def sound_files(folder):
+    """[(file, the game's sound it replaces)] of a mod's sound folder: X.bwav.wav, or X.bwav.opus (packed)."""
+    found = {}
+    for p in sorted(Path(folder).rglob("*.bwav.*")):
+        rel = p.relative_to(folder).as_posix()
+        if p.suffix in SOUND_TYPES and rel[:-len(p.suffix)].endswith(".bwav"):
+            other = found.setdefault(rel[:-len(p.suffix)], p)
+            if other != p:
+                raise SystemExit("%s and %s replace the same sound: keep one of them." % (other, p))
+    return [(p, rel) for rel, p in sorted(found.items())]
+
+
+def read_sound(path, b):
+    """(channels, own rate, loop) of a WAV or Opus file, the channels and the loop as the game's sound b needs them."""
+    if Path(path).suffix != ".opus":
+        return (*read_wav(path, b), None)
+    try:
+        chans, loop = opus.read(Path(path).read_bytes())
+    except ValueError as e:
+        raise SystemExit("%s: %s." % (path, e))
+    chans = fit_channels(chans, len(b.channels))
+    if b.rate != opus.RATE:
+        chans = [bwav.resample(c, opus.RATE, b.rate) for c in chans]
+        loop = loop and (loop[0] * b.rate // opus.RATE, min(loop[1] * b.rate // opus.RATE, len(chans[0])))
+    return chans, opus.RATE, loop
+
+
+def fit_channels(chans, want):
+    """Mono -> both sides, stereo -> mixed down."""
+    nch = len(chans)
+    if nch == want:
+        return chans
+    return [chans[0]] * want if nch == 1 else [array.array("h", (sum(s) // nch for s in zip(*chans)))] * want if want == 1 else chans[:want]
+
+
 def read_wav(path, b):
     """A WAV's channels at the rate and with the number of channels of the game's sound b, and the WAV's own rate."""
     import wave
@@ -1397,9 +1437,7 @@ def read_wav(path, b):
         pcm.frombytes(w.readframes(w.getnframes()))
     if not len(pcm):
         raise SystemExit("%s: there is no sound in it." % path)
-    chans, want = [pcm[i::nch] for i in range(nch)], len(b.channels)
-    if nch != want:              # mono -> both sides, stereo -> mixed down
-        chans = [chans[0]] * want if nch == 1 else [array.array("h", (sum(s) // nch for s in zip(*chans)))] * want if want == 1 else chans[:want]
+    chans = fit_channels([pcm[i::nch] for i in range(nch)], len(b.channels))
     return [bwav.resample(c, rate, b.rate) for c in chans], rate
 
 
@@ -1420,12 +1458,25 @@ def game_sound(romfs, rel, archives):
     return None if bars.is_head(wave) else wave
 
 
+def side_by_side(items, work, most=4):
+    """work(item) of each item, in their order, several at once (the C helpers leave the other processors to the others)."""
+    n = max(1, min(most, os.cpu_count() or 1))
+    with concurrent.futures.ThreadPoolExecutor(n) as pool:
+        waiting = []
+        for item in items:
+            waiting.append(pool.submit(work, item))
+            if len(waiting) > n:
+                yield waiting.pop(0).result()
+        while waiting:
+            yield waiting.pop(0).result()
+
+
 def cmd_sound_build(a):
     romfs = find_romfs(a.romfs)
     src = Path(a.dir)
-    wavs = sorted(src.rglob("*.bwav.wav"))
-    if not wavs:
-        raise SystemExit("No *.bwav.wav files in %s (keep the names sound export made)." % src)
+    sounds = sound_files(src)
+    if not sounds:
+        raise SystemExit("No *.bwav.wav or *.bwav.opus files in %s (keep the names sound export made)." % src)
     written, game, ours = [], {}, {}
 
     def archive(rel):                                         # this mod's version, when it has one already
@@ -1434,21 +1485,27 @@ def cmd_sound_build(a):
             ours[rel] = bars.Bars.parse(zs.read(path if path.is_file() else Path(romfs) / rel))
         return ours[rel]
     changed = set()
-    for path in wavs:
-        rel = path.relative_to(src).as_posix()[:-len(".wav")]
-        stock = game_sound(romfs, rel, game)
-        if stock is None:
-            raise SystemExit("%s: the game has no %s." % (path, rel))
-        b = bwav.Bwav.parse(stock)
-        chans, rate = read_wav(path, b)
+
+    def stocks():
+        for path, rel in sounds:
+            stock = game_sound(romfs, rel, game)
+            if stock is None:
+                raise SystemExit("%s: the game has no %s." % (path, rel))
+            yield path, rel, bwav.Bwav.parse(stock)
+
+    def convert(job):
+        path, rel, b = job
+        chans, rate, loop = read_sound(path, b)
         before = b.decode()
-        if [list(c) for c in chans] == [list(c) for c in before]:
-            continue
-        loop = None
+        if list(chans) == before:
+            return rel, b, chans, rate, before, None
         if a.loop:
             start, end = (int(float(x) * b.rate) for x in a.loop)
             loop = (start, min(end, len(chans[0])))
-        data = bwav.with_adpcm(b, chans, b.rate, loop)
+        return rel, b, chans, rate, before, bwav.with_adpcm(b, chans, b.rate, loop)
+    for rel, b, chans, rate, before, data in side_by_side(stocks(), convert):
+        if data is None:
+            continue
         folder, _, name = rel.rpartition("/")
         name = name[:-len(".bwav")]
         if folder.endswith(".bars.zs"):
@@ -1475,6 +1532,42 @@ def cmd_sound_build(a):
         return 1
     finish_mod(a.mod, romfs, a, written, "your WAV files (if they are yours to share)")
     return 0
+
+
+def cmd_sound_pack(a):
+    romfs, src, out, game = find_romfs(a.romfs), Path(a.dir), Path(a.out), {}
+    sounds = sound_files(src)
+    if not sounds:
+        raise SystemExit("No *.bwav.wav files in %s (keep the names sound export made)." % src)
+    if out.resolve() == src.resolve():
+        raise SystemExit("--out must be another folder: your WAVs stay as they are.")
+    before = after = 0
+    for path, rel in sounds:
+        stock = game_sound(romfs, rel, game)
+        if stock is None:
+            raise SystemExit("%s: the game has no %s." % (path, rel))
+        b, data, kind = bwav.Bwav.parse(stock), path.read_bytes(), path.suffix
+        if kind == ".wav" and "/Stream/" in "/" + rel:         # the short sounds are small anyway and stay exact
+            chans, rate = read_wav(path, b)
+            if [list(c) for c in chans] == [list(c) for c in b.decode()]:
+                print("%s: not changed, left out" % rel)
+                continue
+            loop = tuple(int(float(x) * b.rate) for x in a.loop) if a.loop else None
+            if b.rate != opus.RATE:
+                chans, loop = [bwav.resample(c, b.rate, opus.RATE) for c in chans], loop and tuple(x * opus.RATE // b.rate for x in loop)
+            if loop:
+                loop = loop[0], min(loop[1], len(chans[0]))
+                if not 0 <= loop[0] < loop[1]:
+                    raise SystemExit("%s: the loop is not inside the sound." % path)
+            data, kind = opus.write(chans, loop, a.kbps), ".opus"
+        target = out / (rel + kind)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        before, after = before + path.stat().st_size, after + len(data)
+        print("%s: %.1f -> %.1f MB" % (target.relative_to(out).as_posix(), path.stat().st_size / 1e6, len(data) / 1e6))
+    print("Together %.1f -> %.1f MB. Put them into your mod's sound folder in place of the WAVs. They need LTDLauncher 0.3.2 or newer." % (before / 1e6, after / 1e6))
+    return 0
+
 
 # ---------------------------------------------------------------- Miis (Mii.sav)
 APPEARANCE = 0x881CA27A        # 70 x 152 bytes: create id (16), the Mii's own name (UTF-16), its face and body
@@ -4270,12 +4363,12 @@ LTD_EXPORT int tomo_mod_init(const LtdApi *a) {
 def linux_clang():
     clang = os.environ.get("RECOMP_CLANG") or shutil.which("clang")
     if not clang:
-        raise SystemExit("clang is missing: install it with your package manager (LTDLauncher's linux/install.sh does).")
+        raise SystemExit("clang is missing: " + ("run  xcode-select --install  in the Terminal." if sys.platform == "darwin" else "install it with your package manager (LTDLauncher's linux/install.sh does)."))
     return clang
 
 
 def build_plugin_linux(mod, srcs):
-    """plugin.so from the same sources: the port loads it on Linux as it loads plugin.dll on Windows."""
+    """plugin.so from the same sources: the port loads it on Linux and macOS as it loads plugin.dll on Windows."""
     clang = linux_clang()
     obj_dir = mod / "code" / "obj"
     obj_dir.mkdir(parents=True, exist_ok=True)
@@ -4292,7 +4385,8 @@ def build_plugin_linux(mod, srcs):
             raise SystemExit("%s did not compile." % s.name)
         objs.append(o)
     so = mod / PLUGIN
-    r = subprocess.run([clang, "-shared", "-Wl,-z,defs", "-o", str(so)] + [str(o) for o in objs] + ["-lm", "-lc"], capture_output=True, text=True)
+    whole = [] if sys.platform == "darwin" else ["-Wl,-z,defs"]     # a missing function is an error (on macOS it always is)
+    r = subprocess.run([clang, "-shared"] + whole + ["-o", str(so)] + [str(o) for o in objs] + ["-lm", "-lc"], capture_output=True, text=True)
     out = (r.stdout + r.stderr).strip()
     if out:
         print(out)
@@ -4429,6 +4523,8 @@ def see_through(png):
 def needs_newer(recipe, files):
     """The LTDSDK a package needs when 0.2.0 cannot build it; None when it can."""
     numbers = lambda v: isinstance(v, list) and any(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v)
+    if any(n.endswith(".bwav.opus") for n in files):
+        return "0.3.2"
     if any(n.startswith("code/src/") and b"ltdvoice.h" in raw for n, raw in files.items()):
         return "0.3.0"
     if any(re.search(r"Cloth\w+_Alb[^/]*\.png$", n) and see_through(raw) for n, raw in files.items()):
@@ -4469,7 +4565,7 @@ RECIPE_STEPS = {                                  # do -> (ltdkit words, positio
     "code build": (None, None, None),
     "files": (None, "dir", "dir"),
 }
-PACK_TYPES = {"text build": (".txt",), "data build": (".json",), "tex build": (".png",), "model build": (".obj", ".glb"), "sound build": (".wav",), "font build": (".ttf", ".otf"), "cloth sign": (".png",), "ai build": (".json",),
+PACK_TYPES = {"text build": (".txt",), "data build": (".json",), "tex build": (".png",), "model build": (".obj", ".glb"), "sound build": SOUND_TYPES, "font build": (".ttf", ".otf"), "cloth sign": (".png",), "ai build": (".json",),
               "files": None}          # files: any type, but never a copy of a game file
 CODE_TYPES = (".c", ".cpp", ".h", ".hpp")
 PACK_EXTRA = ("README.md", "README.txt", "LICENSE", "LICENSE.txt", "icon.png", "clock.txt", "settings.txt", "probe.txt")
@@ -4834,17 +4930,16 @@ def pack_mod(a, base):
             report.append("fonts: %d" % sum(1 for k in files if k.startswith(d + "/")))
         elif do == "sound build":
             archives, left = {}, 0
-            for p in sorted(folder.rglob("*.bwav.wav")):
-                rel = p.relative_to(folder).as_posix()
-                stock = game_sound(romfs, rel[:-len(".wav")], archives)
+            for p, rel in sound_files(folder):
+                stock = game_sound(romfs, rel, archives)
                 if stock is None:
-                    raise SystemExit("%s: the game has no %s." % (p, rel[:-len(".wav")]))
+                    raise SystemExit("%s: the game has no %s." % (p, rel))
                 b = bwav.Bwav.parse(stock)
-                if [list(c) for c in read_wav(p, b)[0]] == [list(c) for c in b.decode()]:
+                if [list(c) for c in read_sound(p, b)[0]] == [list(c) for c in b.decode()]:
                     left += 1                                  # exported and not changed: the game's own sound
                     continue
-                files[d + "/" + rel] = p.read_bytes()
-            report.append("sounds: %d WAV(s)%s" % (sum(1 for k in files if k.startswith(d + "/")), ", %d unchanged left out" % left if left else ""))
+                files[d + "/" + rel + p.suffix] = p.read_bytes()
+            report.append("sounds: %d file(s)%s" % (sum(1 for k in files if k.startswith(d + "/")), ", %d unchanged left out" % left if left else ""))
         elif do == "ai build":
             for p, _ in tree_specs(folder):
                 files[d + "/" + p.relative_to(folder).as_posix()] = p.read_bytes()
@@ -4923,9 +5018,16 @@ def unpack_ltdlmod(path, into):
 
 
 def cmd_compile(a):
-    import hashlib
     global COMPILING
     COMPILING = True
+    try:
+        return compile_package(a)
+    finally:
+        COMPILING = False
+
+
+def compile_package(a):
+    import hashlib
     pkg = Path(a.file)
     digest = hashlib.sha256(pkg.read_bytes()).hexdigest()
     work = Path(tempfile.mkdtemp(prefix="ltdlmod-"))
@@ -5499,6 +5601,10 @@ def main(argv=None):
     sb.add_argument("--loop", nargs=2, metavar=("START", "END"), help="loop points in seconds (default: the whole track, when the game's file loops)")
     sb.add_argument("--id"); sb.add_argument("--name"); sb.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"])
     sb.set_defaults(fn=cmd_sound_build)
+    sp = snd.add_parser("pack", help="music as .opus files, about a tenth of the size (needs LTDLauncher 0.3.2)")
+    sp.add_argument("dir"); sp.add_argument("--out", required=True); sp.add_argument("--kbps", type=int, default=128, choices=[64, 96, 128, 160, 192, 256])
+    sp.add_argument("--loop", nargs=2, metavar=("START", "END"), help="loop points in seconds, written into the files")
+    sp.set_defaults(fn=cmd_sound_pack)
 
     co = top.add_parser("code", help="code mods: a DLL that hooks and changes the game's own code").add_subparsers(dest="cmd", required=True)
     cn = co.add_parser("new", help="start a code mod (or add a source file to a mod): code/src/<name>.c from a template")

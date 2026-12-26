@@ -1,5 +1,29 @@
 # What's new
 
+## LTDLauncher 0.3.2
+
+The macOS version is here, and the launcher works with a controller.
+
+**New**
+
+* **macOS,** for Apple chips and Intel processors. See [macOS](getting-started/macos.md).
+* **Use the launcher with a controller.** Move with the stick, press A, and press + to visit your island. See [Controls](launcher/controls.md#use-the-launcher-with-a-controller).
+* **Shortcuts to your islands.** An icon that opens one island right away, without the launcher's window. See [Saves](launcher/saves.md#a-shortcut-to-an-island).
+* **Drop a mod's .zip on the launcher.** You no longer have to unpack the download first.
+* **Mods with a lot of music are much smaller.** The launcher can unpack packed songs now. Mod makers: see [Sounds](guides/sounds.md#smaller-music).
+
+**Fixed**
+
+* **A very long first start on PCs with 8 GB of memory.** The setup skipped getting the shaders ready when memory was short, so the game had to make them while you waited.
+* **Crackling sound.** When the game fell behind for a moment, the sound could start to crackle and keep doing it. Now it fades out for that moment and goes on.
+* Mods with code should no longer crash the game on Steam Deck the way the first Christmas mod did.
+
+**Not tried yet:** a real Intel Mac, a real Steam Deck, and walking through the launcher with a real controller (we used a pretend one). Tell us how it goes.
+
+**Update:** close the launcher. Unpack the download over your LTDLauncher folder. Your game, islands and mods stay. On Linux, run `linux/install.sh` again with the same files as before. Only the changed parts are built, which takes a few minutes.
+
+LTDSDK 0.3.2 is part of it. New is `sound pack`, everything else stays the same.
+
 ## LTDLauncher 0.3.1
 
 A speed update for Windows and Linux, made for slower PCs.

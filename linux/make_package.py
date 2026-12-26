@@ -1,4 +1,5 @@
-"""Makes the Linux download: make_package.py <version> <output folder>  ->  LTDLauncher-linux-v<version>.tar.gz
+"""Makes the Linux and the macOS download: make_package.py <version> <output folder>  ->  LTDLauncher-linux-v<version>.tar.gz
+and LTDLauncher-macos-v<version>.tar.gz (the same for Apple and Intel chips; the Mac's launcher is the one in linux/)
 
 Only this repository's own files go in. It stops if it meets anything that could be the game, keys, a save or a built program."""
 import gzip
@@ -10,16 +11,20 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parent.parent
 TOP = ["LICENSE", "README.md", "assets", "docs", "linux", "native-test/upstream", "renderer", "sdk-tools"]
-SKIP_DIRS = {"deps", "build", "build-linux", "obj", "bin", ".build", "__pycache__", "local-data", ".git"}
-NEVER = {".nsp", ".nsz", ".xci", ".nca", ".keys", ".sav", ".bntx", ".zs", ".elf", ".nso", ".ltdlmod", ".exe", ".dll", ".so", ".pdb", ".log", ".o", ".ltd", ".ltdmii"}
+SKIP_DIRS = {"deps", "build", "build-linux", "build-macos", "obj", "bin", ".build", "__pycache__", "local-data", ".git"}
+NEVER = {".nsp", ".nsz", ".xci", ".nca", ".keys", ".sav", ".bntx", ".zs", ".elf", ".nso", ".ltdlmod", ".exe", ".dll", ".so", ".dylib", ".pdb", ".log", ".o", ".ltd", ".ltdmii"}
 MIIS = "sdk-tools/examples/starter-miis/miis/"          # the only Miis that go in: made up for the example
 
 
 def main():
     version, out = sys.argv[1], Path(sys.argv[2])
-    name = "LTDLauncher-linux-v" + version
+    make("LTDLauncher-linux-v" + version, TOP, out)
+    make("LTDLauncher-macos-v" + version, TOP + ["mac"], out)
+
+
+def make(name, tops, out):
     files = []
-    for top in TOP:
+    for top in tops:
         base = ROOT / top
         found = [base] if base.is_file() else sorted(p for p in base.rglob("*") if p.is_file())
         if not found:

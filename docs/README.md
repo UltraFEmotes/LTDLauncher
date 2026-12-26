@@ -28,7 +28,7 @@ This is unofficial fan tooling, not connected to Nintendo. It contains no game f
 
 New here? Start with [Your first mod](getting-started/first-mod.md). Been here before? See [What's new](whats-new.md).
 
-Only here for the launcher? See [Saves](launcher/saves.md), [Miis](launcher/miis.md), [Look](launcher/look.md), [Controls](launcher/controls.md) and [Linux](getting-started/linux.md).
+Only here for the launcher? See [Saves](launcher/saves.md), [Miis](launcher/miis.md), [Look](launcher/look.md), [Controls](launcher/controls.md), [Linux](getting-started/linux.md) and [macOS](getting-started/macos.md).
 
 ## The one rule
 

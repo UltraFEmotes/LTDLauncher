@@ -1,15 +1,18 @@
-"""LTDLauncher for Linux: the part without a window (mods, profiles, settings, starting the game).
+"""LTDLauncher for Linux and macOS: the part without a window (mods, profiles, settings, starting the game).
 
 The same rules as the Windows launcher (launcher/ProjectMods.cs, Profiles.cs, GameSettings.cs, SizeTable.cs): the mods live in
 mod-kit/<folder>/ with a mod.json, the islands in native-test/profiles/<name>/save, and a visit with mods plays a combined
 copy of the ticked mods, after a backup of the island. Needs the project's Python (native-test/upstream/deps/venv).
 """
 import contextlib
+import ctypes.util
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import signal
@@ -25,15 +28,20 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 UPSTREAM = ROOT / "native-test" / "upstream"
-BUILD = UPSTREAM / "build-linux"
+MAC = sys.platform == "darwin"
+SYSTEM = "macOS" if MAC else "Linux"
+MACHINE = "Mac" if MAC else "PC"              # the word in texts
+INSTALL = "bash mac/install.sh" if MAC else "linux/install.sh"
+LIBRARY = ".dylib" if MAC else ".so"
+BUILD = UPSTREAM / ("build-macos" if MAC else "build-linux")
 WORK = BUILD / "work"
 VENV_PYTHON = UPSTREAM / "deps" / "venv" / "bin" / "python"
 LTDKIT = ROOT / "sdk-tools" / "ltdkit.py"
 MODS = ROOT / "mod-kit"
 PROFILES = ROOT / "native-test" / "profiles"
-DATA = ROOT / "linux" / "local-data"
+DATA = ROOT / ("mac" if MAC else "linux") / "local-data"
 GAME_VERSION = "1.0.0"
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 SAVE_FILES = ("Map.sav", "Mii.sav", "Player.sav")
 KEEP_BACKUPS = 5
 KEEP_LOGS = 20
@@ -62,10 +70,16 @@ def state():
         return {}
 
 
+def mac_library(name, version):
+    """macOS: one of the libraries mac/install.sh put beside Python, or Homebrew's."""
+    own = Path(sys.prefix) / "lib" / ("lib%s.%d.dylib" % (name, version))
+    return str(own) if own.is_file() else ctypes.util.find_library(name)
+
+
 def missing_parts():
     """What of the built game is not there (empty: ready to play)."""
     s = state()
-    gone = [n for n in ("tomodachi_native", "tomodachi_game.so", "ssbu_glslang.so") if not (WORK / n).is_file()]
+    gone = [n for n in ("tomodachi_native", "tomodachi_game" + LIBRARY, "ssbu_glslang" + LIBRARY) if not (WORK / n).is_file()]
     if not (BUILD / "binaries" / s.get("game_version", GAME_VERSION) / "main.elf").is_file():
         gone.append("main.elf")
     romfs = s.get("dump", {}).get("romfs")
@@ -77,8 +91,18 @@ def missing_parts():
 def romfs():
     r = state().get("dump", {}).get("romfs")
     if not r or not Path(r).is_dir():
-        raise Problem("The unpacked game files are missing. Run linux/install.sh again.")
+        raise Problem("The unpacked game files are missing. Run %s again." % INSTALL)
     return Path(r)
+
+
+def open_with_system(path):
+    """A folder or file in the system's own program for it."""
+    subprocess.Popen(["open" if MAC else "xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def memory_limit():
+    """macOS: how much the game may take, in MB. Graphics memory cannot be swapped out: a game that takes all of it freezes the whole Mac."""
+    return (os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") >> 20) - 3072
 
 
 # ---------------------------------------------------------------- mods
@@ -307,8 +331,48 @@ def ltdkit(*args, romfs_arg=True, timeout=900):
     return r.stdout
 
 
+def packed_mods(z):
+    """Mod pages pack the .ltdlmod into a .zip, often with a readme beside it: the mod files in there."""
+    names = z.namelist()
+    return [] if "mod.json" in names else [n for n in names if n.lower().endswith(".ltdlmod") and not n.rsplit("/", 1)[-1].startswith("._")]
+
+
+def holds_mod(path):
+    """Is this .zip a mod (and not an island's save)?"""
+    try:
+        with zipfile.ZipFile(path) as z:
+            return "recipe.json" in z.namelist() or bool(packed_mods(z))
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return False
+
+
+@contextlib.contextmanager
+def the_mod_file(path):
+    """The .ltdlmod itself, taken out of the .zip it was downloaded in if need be (gone again afterwards)."""
+    with tempfile.TemporaryDirectory(prefix="ltdl-mod-") as tmp:
+        try:
+            with zipfile.ZipFile(path) as z:
+                mods = packed_mods(z)
+                if len(mods) > 1:
+                    raise Problem("This zip holds several mods. Unpack it and install the one you want.")
+                if mods:
+                    if z.getinfo(mods[0]).file_size > 512 << 20:
+                        raise Problem("The mod in this zip is too large.")
+                    path = Path(tmp) / "mod.ltdlmod"
+                    with z.open(mods[0]) as f, open(path, "wb") as out:
+                        shutil.copyfileobj(f, out, 1 << 20)
+        except (zipfile.BadZipFile, OSError, ValueError, RuntimeError):
+            raise Problem("This is not a mod file, or it is damaged.")
+        yield path
+
+
 def mod_file_info(path):
-    """What a .ltdlmod says about itself, without unpacking it."""
+    """What a .ltdlmod (or the .zip it was downloaded in) says about itself."""
+    with the_mod_file(path) as mod:
+        return read_mod_file(mod)
+
+
+def read_mod_file(path):
     try:
         with zipfile.ZipFile(path) as z:
             names = z.namelist()
@@ -332,7 +396,8 @@ def mod_file_info(path):
 
 def install_mod_file(path):
     MODS.mkdir(parents=True, exist_ok=True)
-    return ltdkit("compile", path, "--into", MODS)
+    with the_mod_file(path) as mod:
+        return ltdkit("compile", mod, "--into", MODS)
 
 
 def build_code(mod):
@@ -402,6 +467,8 @@ def stage_mods(mods):
                         if not valid_part(n) or os.path.islink(os.path.join(here, n)):
                             raise Problem("%s: a linked or badly named file (%s)." % (mod.name, n[:60]))
                     for n in files:
+                        if n == ".DS_Store":            # the Finder's own notes
+                            continue
                         src = Path(here) / n
                         rel = cases.real(src.relative_to(base).as_posix())
                         assets += 1
@@ -454,6 +521,39 @@ def active_profile():
     except OSError:
         saved = ""
     return saved if saved in names else names[0] if names else None
+
+
+def make_shortcut(name):
+    """A menu entry (Linux) or a small app (macOS) that opens one island without the launcher's window. Returns what it is called."""
+    if not PROFILE.match(name) or name not in profiles():
+        raise Problem("There is no island \"%s\"." % name)
+    file = "ltdlauncher-%s-%s" % (re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-").lower(), hashlib.sha256(name.encode()).hexdigest()[:4])
+    title = "%s (LTDLauncher)" % name
+    if MAC:
+        app, start = Path.home() / "Applications" / (title + ".app"), Path.home() / "Applications" / "LTDLauncher.app"
+        if not (start / "Contents" / "MacOS" / "LTDLauncher").is_file():
+            raise Problem("LTDLauncher.app is missing. Run %s first." % INSTALL)
+        (app / "Contents" / "MacOS").mkdir(parents=True, exist_ok=True)
+        (app / "Contents" / "Resources").mkdir(exist_ok=True)
+        shutil.copyfile(start / "Contents" / "Resources" / "icon.icns", app / "Contents" / "Resources" / "icon.icns")
+        run = app / "Contents" / "MacOS" / "run"
+        run.write_text("#!/bin/sh\nexec \"$HOME/Applications/LTDLauncher.app/Contents/MacOS/LTDLauncher\" --play --tell --island \"%s\"\n" % name, encoding="utf-8")
+        run.chmod(0o755)
+        with open(app / "Contents" / "Info.plist", "wb") as f:
+            plistlib.dump({"CFBundleName": title, "CFBundleIdentifier": "io.github.ultrafemotes." + file, "CFBundleExecutable": "run", "CFBundleIconFile": "icon", "CFBundlePackageType": "APPL",
+                           "CFBundleShortVersionString": VERSION, "LSMinimumSystemVersion": "14.4"}, f)
+        return title + " in your Applications folder"
+    share = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    start = share / "ltdlauncher" / "start.sh"
+    if not start.is_file():
+        start = ROOT / "linux" / "ltdlauncher.sh"
+    entry = share / "applications" / (file + ".desktop")
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    command = re.sub(r"([\"`$\\])", r"\\\1", str(start)).replace("%", "%%").replace("\\", "\\\\")      # quoted for the command, then for the file
+    entry.write_text("[Desktop Entry]\nType=Application\nName=%s\nComment=Opens this island without the launcher\nExec=\"%s\" --play --tell --island \"%s\"\nIcon=%s\nTerminal=false\nCategories=Game;\n"
+                     % (title, command, name, ROOT / "assets" / "logo.png"), encoding="utf-8")
+    entry.chmod(0o755)
+    return "\"%s\" in your application menu" % title
 
 
 def set_active(name):
@@ -689,6 +789,17 @@ SETTINGS = [       # key, section, label, hint, default, [(value, words)] (None:
     ("discord_status", "Gameplay", "Discord status", "Friends see that you play, on which island and how many mods are on.", "name", [("name", "With the island's name"), ("plain", "Without the name"), ("off", "Off")]),
 ]
 
+if MAC:            # the same page with what a Mac has: one graphics chip, two ways to show a frame, and a resolution that fits its memory
+    SMALL = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") <= 8 << 30
+    FOR_MAC = {        # key: (hint, default, choices); None keeps what is there
+        "resolution_scale": ("720p is the best choice on a Mac with 8 GB of memory." if SMALL else "Lower is lighter for the graphics chip.", "0.6667" if SMALL else None, None),
+        "vsync": (None, None, [("auto", "Automatic"), ("clock", "Steady clock"), ("on", "On"), ("off", "Off (may tear)")]),
+        "profile": ("Low sets 540p. Try 720p above first: it looks better.", None, [("custom", "Custom"), ("low", "Low")]),
+        "runahead": ("Less input delay for more processor work. Leave it off on a MacBook.", None, None),
+    }
+    SETTINGS = [s[:3] + tuple(new if new is not None else old for old, new in zip(s[3:], FOR_MAC.get(s[0], (None,) * 3))) for s in SETTINGS
+                if s[0] != "gpu" or os.uname().machine != "arm64"]
+
 
 def _ini_lines():
     try:
@@ -820,6 +931,8 @@ def session_report(log, code, seconds):
         details.append("%s frames shown" % format(frames, ","))
     if stall >= 1:
         details.append("No new frame for the last %d s or more before it ended" % stall if stuck else "Longest pause %.1f s, then it carried on" % max(stall, recovered))
+    if MAC and code == -9:
+        return "bad", "The game was stopped", ["Most likely it needed more than %.0f GB of memory, the limit on this Mac" % (memory_limit() / 1024)] + details
     if code in (4, -4, -6, -7, -8, -11):
         return "bad", "The game crashed", details
     if stuck and stall >= 5:
@@ -923,7 +1036,7 @@ class Visit:
     def __init__(self, profile, mods, seconds=0, extra_env=None, say=lambda text: None, game_menu=False):
         gone = missing_parts()
         if gone:
-            raise Problem("The game is not built yet (missing: %s). Run linux/install.sh first." % ", ".join(gone))
+            raise Problem("The game is not built yet (missing: %s). Run %s first." % (", ".join(gone), INSTALL))
         if mods and no_mods(profile):
             raise Problem("The island \"%s\" is set to be visited without mods." % profile)
         check_clashes(mods or [])
@@ -942,7 +1055,7 @@ class Visit:
             if mods:
                 for m in mods:
                     if m.needs_build:
-                        say("Building %s for Linux" % m.name)
+                        say("Building %s for %s" % (m.name, SYSTEM))
                         build_code(m)
                 say("Combining %d mod%s" % (len(mods), "" if len(mods) == 1 else "s"))
                 self.stage = stage_mods(mods)
@@ -970,7 +1083,8 @@ class Visit:
             elf = BUILD / "binaries" / state().get("game_version", GAME_VERSION) / "main.elf"
             self.started = time.monotonic()
             with open(self.log, "wb") as out:
-                self.process = subprocess.Popen([str(WORK / "tomodachi_native"), str(elf), str(int(seconds))], cwd=WORK, env=self.env,
+                limit = ["/usr/sbin/taskpolicy", "-m", str(memory_limit())] if MAC else []
+                self.process = subprocess.Popen(limit + [str(WORK / "tomodachi_native"), str(elf), str(int(seconds))], cwd=WORK, env=self.env,
                                                 stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
             if get_setting("discord_status") != "off":
                 name = lambda: next(v["value"] for v in ltdkit_json("save", "show", "--profile", self.profile)["values"] if v["key"] == "island")
@@ -988,8 +1102,13 @@ class Visit:
             env["SSBU_FONTS"] = str(BUILD / "sysdata" / "fonts")
         if options().get("renderer_fixes", True):
             env.update(FIXES)
+        elif MAC:            # never without this one: Apple's compiler runs out of memory on the game's portrait encoder and no island loads
+            env["LTD_VK_BC3_SUBST"] = "1"
         if get_setting("fast_forward_button") == "toggle":
             env["LTD_FF_TOGGLE"] = "1"
+        driver = UPSTREAM / "deps" / "venv" / "share" / "vulkan" / "icd.d" / "MoltenVK_icd.json"      # by its place now: the folder may have moved
+        if MAC and driver.is_file():
+            env["VK_DRIVER_FILES"] = str(driver)
         none = DATA / "no-mods"                        # without mods: an empty folder, or the port looks in a default one
         none.mkdir(exist_ok=True)
         env["TOMO_MODS"] = str(self.stage or none)

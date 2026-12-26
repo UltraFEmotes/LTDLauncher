@@ -21,7 +21,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from ltdformats import ainbtree, talktree, bflyt, bfont, bfres, gltf, rig, walls, zs, sarc, msbt, msbp, byml, bymljson, restbl, bntx, texenc, ltdtex, bwav, bars, ainb, gamedata, miifile, miilook  # noqa: E402
+from ltdformats import ainbtree, talktree, bflyt, bfont, bfres, gltf, rig, walls, zs, sarc, msbt, msbp, byml, bymljson, restbl, bntx, texenc, ltdtex, bwav, opus, bars, ainb, gamedata, miifile, miilook  # noqa: E402
 import ltdkit  # noqa: E402
 
 PASSED = 0
@@ -214,6 +214,29 @@ def synthetic_sound():
     check(c.loops and c.loop_start == 14003 and c.loop_end == n and c.ps == out[c.offset + 1000 * 8]
           and (c.hist1, c.hist2) == (back[0][14002], back[0][14001]) and b.crc == 0x1234 and [x.pan for x in b.channels] == [0, 1],
           "BWAV loop context, pans and CRC field written as the game's files hold them")
+
+
+def synthetic_opus():
+    """Packed music: what comes back is as long, as loud and loops where the original did; damaged files are refused."""
+    import array
+    n = 48000 * 2 + 777
+    left, right = (array.array("h", (int(9000 * math.sin(2 * math.pi * hz * i / 48000)) for i in range(n))) for hz in (440, 660))
+    for chans in ([left], [left, right]):
+        for loop in (None, (14003, n), (100, 48000)):
+            data = opus.write(chans, loop)
+            back, where = opus.read(data)
+            err = [sum((x - y) ** 2 for x, y in zip(a, b)) for a, b in zip(chans, back)]
+            snr = min(10 * math.log10(sum(v * v for v in a) / max(e, 1)) for a, e in zip(chans, err))
+            check(len(back) == len(chans) and all(len(c) == n for c in back) and where == loop and snr > 15 and len(data) < n * 2 * len(chans) / 5,
+                  "packed music: %d channel(s), loop %s, comes back at %.0f dB from %d of %d KB" % (len(chans), loop, snr, len(data) >> 10, n * 2 * len(chans) >> 10))
+    refused = 0
+    bad = (b"", b"RIFF" + bytes(60), data[:40], data[:len(data) // 2], data.replace(b"OpusHead", b"OpusXead"), data.replace(b"LOOPEND=48000", b"LOOPEND=98000"), data.replace(b"LOOPSTART=100", b"LOOPSTART=abc"))
+    for one in bad:
+        try:
+            opus.read(one)
+        except ValueError:
+            refused += 1
+    check(refused == len(bad), "packed music: %d damaged files are refused with a reason" % refused)
 
 
 def ltdlmod_patches():
@@ -889,6 +912,19 @@ def sounds(romfs, tmp):
         check(False, "two mods with the same short sound clash")
     except ltdkit.MergeClash as e:
         check("SE_UI_Undo" in str(e) and two_waves, "two mods with the same short sound clash")
+    small = tmp / "small"
+    run("sound", "pack", two / "wav", "--out", small, "--loop", 0.5, 1.5)
+    packed = small / "Sound/Resource/Stream" / (stream + ".bwav.opus")
+    check(packed.stat().st_size < 60000 and (small / system / "SE_UI_Redo.bwav.wav").read_bytes() == (two / "wav" / system / "SE_UI_Redo.bwav.wav").read_bytes(), "sound pack makes music small and leaves the short sounds as they are")
+    run("sound", "build", small, "--mod", tmp / "smallmod", "--id", "TestSoundsSmall")
+    p = bwav.Bwav.parse((tmp / "smallmod" / "romfs" / "Sound/Resource/Stream" / (stream + ".bwav")).read_bytes())
+    check(p.samples == f.samples and p.rate == f.rate and p.channels[0].loops and (p.channels[0].loop_start, p.channels[0].loop_end) == (24000, 72000), "a song built from its packed copy has the length and the loop of the WAV")
+    shutil.copy(two / "wav" / "Sound/Resource/Stream" / (stream + ".bwav.wav"), packed.parent)
+    try:
+        run("sound", "build", small, "--mod", tmp / "smallmod2", "--id", "TestSoundsBoth")
+        check(False, "a WAV and a packed copy of one song are refused")
+    except SystemExit as e:
+        check("same sound" in str(e), "a WAV and a packed copy of one song are refused")
     pkg = tmp / "spkg"
     shutil.copytree(one / "wav", pkg / "sound")
     run("sound", "export", "SE_UI_Redo", "--out", pkg / "sound")
@@ -896,6 +932,12 @@ def sounds(romfs, tmp):
     run("pack", pkg, "--out", tmp / "s.ltdlmod")
     names = zipfile.ZipFile(tmp / "s.ltdlmod").namelist()
     check(any("SE_UI_Undo" in n for n in names) and not any("SE_UI_Redo" in n for n in names), "a pack leaves out a sound that was exported and not changed (it is the game's)")
+    (packed.parent / (stream + ".bwav.wav")).unlink()
+    (pkg / "sound" / "Sound/Resource/Stream").mkdir(parents=True, exist_ok=True)
+    shutil.copy(packed, pkg / "sound" / "Sound/Resource/Stream")
+    run("pack", pkg, "--out", tmp / "o.ltdlmod")
+    z = zipfile.ZipFile(tmp / "o.ltdlmod")
+    check(any(n.endswith(".bwav.opus") for n in z.namelist()) and "Needs LTDSDK 0.3.2" in json.loads(z.read("mod.json"))["description"], "a mod with packed music says that it needs LTDSDK 0.3.2")
 
 
 def layouts(romfs, tmp):
@@ -1553,6 +1595,7 @@ def main():
     synthetic_data()
     synthetic_textures()
     synthetic_sound()
+    synthetic_opus()
     synthetic_layout()
     synthetic_walls()
     synthetic_fonts()

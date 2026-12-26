@@ -7,7 +7,7 @@
 | `text find / tags / export / build` | [Text and dialogue](../guides/text.md) |
 | `data list / find / export / build` | [Game data](../guides/data.md) |
 | `tex find / info / export / build` | [Textures](../guides/textures.md) |
-| `sound list / export / build` | [Sounds](../guides/sounds.md) |
+| `sound list / export / build / pack` | [Sounds](../guides/sounds.md) |
 | `place list / clone / look / play / walls / unlock` | [Places and objects](../guides/places.md) |
 | `cloth list / clone / sign / unlock` | [Clothing](../guides/clothing.md) |
 | `part list / clone` | [Mii parts](../guides/mii-parts.md) |

@@ -16,7 +16,7 @@ import math
 import struct
 import zlib
 
-from . import bwav
+from . import bwav, dspadpcm
 
 NONE = 0xFFFFFFFF
 
@@ -95,7 +95,7 @@ ew."""
         change = after / before if before else 1.0
         average, loud, loudest = struct.unpack_from("<3f", meta, at + 8)
         db = 10 * math.log10(change) if change > 0 else -90.0
-        struct.pack_into("<4f", meta, at + 4, min(1.0, max(max(abs(v) for v in c) for c in new) / 32768), average * math.sqrt(change), loud + db, loudest + db)
+        struct.pack_into("<4f", meta, at + 4, min(1.0, max(dspadpcm.peak(c) for c in new) / 32768), average * math.sqrt(change), loud + db, loudest + db)
         last, value = struct.unpack_from("<If", meta, at + 0x1C + 8 * (count - 1))
         ends = count > 1 and last == len(old[0]) and value == 0      # a sound that loops has no such last point
         parts = count - 1 if ends else count
@@ -126,7 +126,7 @@ ew."""
 def power(channels, start, end):
     """The mean square of the samples, full scale being 1."""
     n = (end - start) * len(channels)
-    return sum(sum(v * v for v in c[start:end]) for c in channels) / n / 32768 ** 2 if n > 0 else 0.0
+    return sum(dspadpcm.squares(c, start, end) for c in channels) / n / 32768 ** 2 if n > 0 else 0.0
 
 
 def is_head(wave):

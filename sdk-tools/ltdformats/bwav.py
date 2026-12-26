@@ -64,6 +64,11 @@ class Bwav:
         if c.codec != DSPADPCM:
             raise ValueError("unsupported BWAV codec %d" % c.codec)
         coefs = c.coefs
+        try:
+            from . import dspadpcm
+            return dspadpcm.decode(bytes(d[c.offset:c.offset + (c.samples + 13) // 14 * 8]), c.samples, coefs, c.hist1, c.hist2)
+        except SystemExit:
+            pass                                             # no compiler here: the same in Python, slowly
         out = array.array("h", bytes(2 * c.samples))
         h1, h2 = c.hist1, c.hist2
         pos, n, frame = c.offset, 0, 0

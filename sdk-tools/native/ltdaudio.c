@@ -116,3 +116,32 @@ EXPORT int dsp_encode(const int16_t *x, int n, int16_t *coefs_out, uint8_t *out,
     free(st); free(grp);
     return pos;
 }
+
+/* n samples out of the frames at `in` (`size` bytes); coefs: 8 pairs; h1, h2: the two samples before. Returns the samples made. */
+EXPORT int dsp_decode(const uint8_t *in, int size, int n, const int16_t *coefs, int h1, int h2, int16_t *out) {
+    int done = 0;
+    for (int pos = 0; done < n && pos < size; pos += 8) {
+        int64_t scale = (int64_t)2048 << (in[pos] & 15), c1 = coefs[(in[pos] >> 4 & 7) * 2], c2 = coefs[(in[pos] >> 4 & 7) * 2 + 1];
+        for (int k = 0; k < 14 && done < n && pos + 1 + k / 2 < size; k++) {
+            int nib = k & 1 ? in[pos + 1 + k / 2] & 15 : in[pos + 1 + k / 2] >> 4;
+            int64_t v = ((nib > 7 ? nib - 16 : nib) * scale + 1024 + c1 * h1 + c2 * h2) >> 11;
+            h2 = h1;
+            h1 = v > 32767 ? 32767 : v < -32768 ? -32768 : (int)v;
+            out[done++] = (int16_t)h1;
+        }
+    }
+    return done;
+}
+
+/* the sum of the samples' squares */
+EXPORT int64_t pcm_squares(const int16_t *x, int n) {
+    int64_t sum = 0;
+    for (int i = 0; i < n; i++) sum += (int64_t)x[i] * x[i];
+    return sum;
+}
+
+EXPORT int pcm_peak(const int16_t *x, int n) {
+    int most = 0;
+    for (int i = 0; i < n; i++) { int v = x[i] < 0 ? -(int)x[i] : x[i]; if (v > most) most = v; }
+    return most;
+}

@@ -428,6 +428,12 @@ void call_guest(Ctx *c, uint64_t addr) {
     call_indirect(c, addr);
     set_cur_ctx(saved);
 }
+void call_host_fn(Ctx *c, void (*fn)(Ctx *)) {
+    Ctx *saved = t_cur_ctx;
+    set_cur_ctx(c);
+    fn(c);
+    set_cur_ctx(saved);
+}
 
 static void dump_guest_registers(void) {
     Ctx *c = t_cur_ctx;
@@ -1186,6 +1192,17 @@ static void uc_print_registers(FILE *f, const ucontext_t *u) {
     for (int i = 0; i < 29; i++) fprintf(f, "%s x%-2d %016llx", i % 4 ? "" : "\n ", i, (unsigned long long)x[i]);
     fprintf(f, "\n  fp  %016llx lr  %016llx sp  %016llx pc  %016llx\n", (unsigned long long)u->uc_mcontext->__ss.__fp,
             (unsigned long long)u->uc_mcontext->__ss.__lr, (unsigned long long)UC_SP(u), (unsigned long long)UC_PC(u));
+}
+#elif defined(__APPLE__)                               /* Intel Macs */
+#define UC_PC(u) ((uintptr_t)(u)->uc_mcontext->__ss.__rip)
+#define UC_SP(u) ((uintptr_t)(u)->uc_mcontext->__ss.__rsp)
+#define UC_WRITE(u) (((u)->uc_mcontext->__es.__err & 2) != 0)
+static void uc_print_registers(FILE *f, const ucontext_t *u) {
+    const uint64_t *g = (const uint64_t *)&u->uc_mcontext->__ss;
+    static const char *const name[] = {"rax", "rbx", "rcx", "rdx", "rdi", "rsi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+    fprintf(f, "host registers:");
+    for (int i = 0; i < 16; i++) fprintf(f, "%s %-3s %016llx", i % 4 ? "" : "\n ", name[i], (unsigned long long)g[i]);
+    fprintf(f, "\n");
 }
 #elif defined(__aarch64__)
 /* Linux / Android on arm64: x0-x30, sp, pc in mcontext_t (the write bit of a fault's ESR sits in an extension record that
