@@ -1,0 +1,10 @@
+{
+  "id": "MorningHelper",
+  "name": "Morning helper",
+  "version": "1.0.0",
+  "gameVersion": "1.0.0",
+  "author": "WeirdMM",
+  "description": "Hold L and R on the island: a page of its own, where you choose how your island greets you every morning.",
+  "kind": "native",
+  "entryPoint": "plugin.dll"
+}

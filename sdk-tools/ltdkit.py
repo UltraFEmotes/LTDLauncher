@@ -101,9 +101,9 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from ltdformats import bflyt, bfres, gltf, rig, walls, zs, sarc, msbt, msbp, msbpcolor, byml, bymljson, restbl, bntx, bwav, opus, bars, bfont, gamedata, miifile, miilook, ainb, ainbtree, treeedit, talktree  # noqa: E402
+from ltdformats import dreams, pages, bflyt, bfres, gltf, rig, walls, zs, sarc, msbt, msbp, msbpcolor, byml, bymljson, restbl, bntx, bwav, opus, bars, bfont, gamedata, miifile, miilook, modsettings, ainb, ainbtree, treeedit, talktree  # noqa: E402
 
-VERSION = "0.3.2"
+VERSION = "0.4.0"
 WINDOWS = os.name == "nt"
 PLUGIN = "plugin.dll" if WINDOWS else "plugin.so"      # the built file of a code mod; mod.json says plugin.dll on both
 LANGS = ["USen", "USes", "USfr", "EUen", "EUde", "EUes", "EUfr", "EUit", "EUnl", "JPja", "KRko", "CNzh", "TWzh"]
@@ -416,6 +416,16 @@ def sync_restbl(mod, romfs):
         if grow > 0:
             table.set(rel, entry + grow)
             raised.append((rel, entry, entry + grow))
+    if (root / AI_PACK).is_file():
+        # each script in the AI pack has an entry of its own: without one a new script does not start (1 Jan 2027: a dream stayed white)
+        old = {name: len(data) for name, data, _ in sarc.Sarc.parse(zs.read(Path(romfs) / AI_PACK)).files}
+        spare = max((table.get(name) or 0) - size for name, size in old.items())
+        for name, data, _ in sarc.Sarc.parse(zs.read(root / AI_PACK)).files:
+            entry = table.get(name)
+            if entry is None or name in old and len(data) > old[name]:
+                need = len(data) + spare if entry is None else entry + len(data) - old[name]
+                table.set(name, need)
+                raised.append((name, entry or 0, need))
     if raised:
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(target.name + ".tmp")
@@ -958,6 +968,29 @@ def cmd_tex_clone(a):
     record_copies(a.mod, {out: rel})
     print("%s is a copy of %s. Paint it: ltdkit tex export %s --mod %s --out <folder>" % (out, rel, out, a.mod))
     finish_mod(a.mod, romfs, a, [out], "the command you ran")
+    return 0
+
+
+# ---------------------------------------------------------------- pages of a mod's own (a new screen, filled by codemod/include/ltdpage.h)
+def cmd_page_add(a):
+    romfs = find_romfs(a.romfs)
+    if not pages.NAME.match(a.page):
+        raise SystemExit("A page's name has 3 to 24 letters and numbers and starts with a capital, e.g. WeatherPage.")
+    source = layout_file(romfs, pages.OPTIONS)
+    rel = source.replace(pages.OPTIONS, a.page)
+    tables = {"RSDB/UIScreen.Product.100.rstbl.byml.zs": pages.screen_row, "UI/LayoutArchiveCategory.Product.100.byml.zs": pages.menu_files}
+    if (romfs / rel).is_file():
+        raise SystemExit("The game has a menu %s itself: give the page another name." % a.page)
+    archive, inner, options = open_layout(romfs, None, source)
+    page = pages.layout(options, open_layout(romfs, None, layout_file(romfs, pages.VOICE))[2], a.page)
+    archive.files = sorted(([n.replace(pages.OPTIONS, a.page), page.build() if n == inner else bytes(raw), align] for n, raw, align in archive.files), key=lambda f: sarc.name_hash(f[0], archive.key))
+    write_mod_file(a.mod, rel, archive.build())
+    for table, add in tables.items():
+        doc = byml.Document.parse(table_current(romfs, a.mod, table))
+        add(doc.root, a.page)
+        write_mod_file(a.mod, table, doc.build())
+    print("%s: a page of your own. ltdpage.h shows it: ltd_page_init(\"%s\")" % (rel, a.page))
+    finish_mod(a.mod, romfs, a, [rel, *tables], "your recipe.json")
     return 0
 
 
@@ -3497,7 +3530,8 @@ def quirk_talk(romfs, mod, quirk, says, every):
 
 # The countries whose voices the game has (ltdvoice.h). Each reads any text by the rules of its own language: that is the accent.
 ACCENTS = {"american": "LTD_AMERICAN", "british": "LTD_BRITISH", "french": "LTD_FRENCH", "canadian-french": "LTD_CANADIAN_FRENCH", "german": "LTD_GERMAN", "italian": "LTD_ITALIAN",
-           "spanish": "LTD_SPANISH", "latin-american": "LTD_LATIN_AMERICAN", "dutch": "LTD_DUTCH"}
+           "spanish": "LTD_SPANISH", "latin-american": "LTD_LATIN_AMERICAN", "dutch": "LTD_DUTCH", "japanese": "LTD_JAPANESE", "korean": "LTD_KOREAN",
+           "chinese": "LTD_CHINESE", "taiwanese": "LTD_TAIWANESE"}
 ACCENT_LINE = '    if (ltd_has_quirk(mii, "%s")) return %s;\n'
 ACCENTS_C = '''/* Which little quirk gives a Mii which accent. Written by ltdkit quirk clone --accent, which writes it anew each time. */
 #include "ltdvoice.h"
@@ -4089,6 +4123,246 @@ def cmd_ai_build(a):
     return 0
 
 
+# ---------------------------------------------------------------- dreams
+# RSDB/DreamParam lists what a sleeping Mii can dream (with the prize), and each row names a RSDB/DemoParam row: the place, light, music,
+# number of Miis and the script (an AI tree) of its scenes. A place of its own is a RSDB/MapFileParam row with two files in MapFile.
+DREAM_ROW, DEMO_ROW, MAP_ROW = "Work/Dream/%s.game__DreamParam.gyml", "Work/DemoParam/%s.game__DemoParam.gyml", "Work/MapFileParam/%s.map__MapFileParam.gyml"
+DREAM_TEXTS = "ProgramMsg/Demo/DemoDM.msbt"
+NO_RULE, PRIZE_NONE, PRIZE_GOODS, PRIZE_CLOTH, PRIZE_FOOD, PRIZE_OUTFIT = 3069107721, 3069107721, 3620393536, 3030449660, 3056215344, 1796325783      # None, None, GoodsFixed, ClothFixed, FoodFixed, CoordinateFixed
+
+
+def dream_rows(romfs):
+    """{a dream's name: (its row, the row of its scenes)} of the game."""
+    demos = {r["__RowId"]: r for r in table_look(rsdb_path(romfs, "DemoParam")).root}
+    return {path_stem(r["__RowId"]).split(".")[0]: (r, demos[r["DemoParam"]]) for r in table_look(rsdb_path(romfs, "DreamParam")).root}
+
+
+def tree_words(pack, name, seen=None):
+    """{what: names} that a script and its pieces use: poses, outfits, effects."""
+    seen = set() if seen is None else seen
+    out = {"ASName": set(), "AutoChangeClothKey": set(), "XLinkKey": set()}
+    if name in seen or "AI/%s.ainb" % name not in pack.names():
+        return out
+    seen.add(name)
+    raw = pack.get("AI/%s.ainb" % name)
+    text = ainbtree.AinbTree(raw).describe()
+    for k in out:
+        out[k].update(v for v in re.findall(r"%s = '([^']+)'" % k, text))
+    for k, v in re.findall(r"in  string (\w*(?:Anime?Name|WearID)) = '([^']+)'", text):
+        out["ASName" if "Anim" in k else "AutoChangeClothKey"].add(v)
+    for sub in re.findall(r"^\[\d+\] (_LocalModule_\w+\.module)", text, re.M):
+        for k, v in tree_words(pack, sub, seen).items():
+            out[k] |= v
+    return out
+
+
+SOFT_GROUND = {0xff4ae68a, 0xa27341ed, 0xb6d76a62, 0x47f627bd, 0x9999d173}      # the kinds the game's own maps have plants on
+
+
+def map_ground(romfs, place):
+    """The squares of a small map: ~ water, . grass or sand, = paved."""
+    grid = byml.Document.parse((romfs / "MapFile" / place["MapGridFileName"]).read_bytes()).root["root"]["Grid"]
+    water = murmur3_32(b"Water")
+    return ["".join("~" if c == water else "." if c in SOFT_GROUND else "=" for c in row) for row in grid]
+
+
+MIDDLES = {"NoDir1Grid_Sprinkler": "ObjSprinkler", "Facility_Restaurant": "FacilityFamilyRestaurant", "Dir1Grid_TrafficLight": "ObjTrafficLight_01", "Dir2Grid_Bench": "ObjBenchPark_02"}
+
+
+def map_middle(romfs, place, stage):
+    """(object, x, y) the places of a dream are measured from, if its stage is built around one (category OriginalMap_MapObject).
+    Without that object on its map a dream stays white and ends (1 Jan 2027)."""
+    if stage["DemoStageCategory"] != murmur3_32(b"OriginalMap_MapObject"):
+        return None
+    kind = next((o for t, o in MIDDLES.items() if murmur3_32(t.encode()) == stage["DemoStageMapObjectType"]), None)
+    for o in byml.Document.parse((romfs / "MapFile" / place["MapObjectFileName"]).read_bytes()).root["root"].values():
+        if kind and o["Hash"] == murmur3_32(kind.encode()):
+            return kind, int(o["Location"]["GridPos"]["GridPosX"]), int(o["Location"]["GridPos"]["GridPosY"])
+    return None
+
+
+def cmd_dream_list(a):
+    romfs = Path(find_romfs(a.romfs))
+    pack = sarc.Sarc.parse(zs.read(romfs / AI_PACK))
+    rows = dream_rows(romfs)
+    if a.dream and a.dream not in rows:
+        raise SystemExit("No dream %s. The game has: %s" % (a.dream, ", ".join(rows)))
+    for name, (row, demo) in rows.items():
+        if a.dream and name != a.dream:
+            continue
+        own_place = demo["DemoStageParam"]["DemoStageMapFileParamId"]
+        print("%-16s %d Mii(s)  %-9s %s" % (name, demo["ParticipantsNumMax"], demo["StartBgmName"], "a small map of its own" if own_place else "a room"))
+        if a.dream:
+            words = tree_words(pack, demo["DemoParamName"] + ".root")
+            for k, what in (("ASName", "poses"), ("AutoChangeClothKey", "outfits (wear)")):
+                print("  %s: %s" % (what, ", ".join(sorted(words[k])) or "none"))
+            place = next((r for r in table_look(rsdb_path(romfs, "MapFileParam")).root if own_place and murmur3_32(r["Name"].encode()) == own_place), None)
+            if place is not None:
+                things = byml.Document.parse((romfs / "MapFile" / place["MapObjectFileName"]).read_bytes()).root["root"].values()
+                called = {murmur3_32(r["Key"].encode()): r["Key"] for r in table_look(rsdb_path(romfs, "Actor")).root}
+                at = {(o["Location"]["GridPos"]["GridPosX"], o["Location"]["GridPos"]["GridPosY"]): called.get(o["Hash"], "?") for o in things}
+                ground = map_ground(romfs, place)
+                print("  its map (~ water, . grass or sand, = paved, o has an object), x goes right, y goes down:")
+                print("     " + "".join(str(x % 10) for x in range(len(ground[0]))))
+                for y, row in enumerate(ground):
+                    print("  %2d " % y + "".join("o" if (x, y) in at else c for x, c in enumerate(row)))
+                middle = map_middle(romfs, place, demo["DemoStageParam"])
+                if middle:
+                    print("  places are measured from its %s at x %d, y %d (it stays when you give objects of your own)" % middle)
+                print("  its objects: %s" % (", ".join("%s (%d, %d)" % (v, x, y) for (x, y), v in sorted(at.items())) or "none"))
+    if not a.dream:
+        print("Effects on Miis, in every dream: %s" % ", ".join(sorted(dreams.EFFECTS, key=str.lower)))
+        print("ltdkit dream list NAME shows its poses, outfits and map.")
+    return 0
+
+
+def dream_specs(folder):
+    """[(path, dream)] of the dream files in a folder, checked."""
+    folder, out = Path(folder), []
+    for p in [folder] if folder.is_file() else sorted(folder.rglob("*.json")):
+        try:
+            spec = json.loads(p.read_text(encoding="utf-8"))
+            dreams.check(spec)
+        except ValueError as e:
+            raise SystemExit("%s: %s" % (p, e))
+        odd = sorted({d["effect"] for s in spec["scenes"] for d in s.get("do", []) if "effect" in d} - set(dreams.EFFECTS))
+        if odd:
+            print("%s: the game plays no effect %s on Miis, so maybe you will not see it (ltdkit dream list)." % (p.name, ", ".join(odd)))
+        out.append((p, spec))
+    if not out:
+        raise SystemExit("No .json files in %s." % folder)
+    return out
+
+
+def put_rows(romfs, mod, table, rows):
+    """Rows for a table of the mod; one that is there already (built before) is replaced."""
+    rel = "RSDB/%s.Product.100.rstbl.byml.zs" % table
+    doc = byml.Document.parse(table_current(romfs, mod, rel))
+    ids = {r["__RowId"] for r in rows}
+    doc.root[:] = sorted([r for r in doc.root if r["__RowId"] not in ids] + rows, key=row_order)
+    write_mod_file(mod, rel, doc.build())
+    return rel
+
+
+def hashed(like, text):
+    """A name as the tables hold it: its hash, as the same kind of number as the one before."""
+    return type(like)(murmur3_32(text.encode()) if text else 0)
+
+
+def dream_prize(romfs, mod, row, prize):
+    """What the dreamer brings back: a good, a food, a piece of clothing (yours or the game's), a whole outfit of the game, or nothing."""
+    for k in list(row):
+        if k.startswith("Treasure"):
+            row[k] = type(row[k])() if isinstance(row[k], dict) else type(row[k])(NO_RULE if k.endswith("Rule") else 0)
+    row["TreasureType"] = type(row["TreasureType"])(PRIZE_NONE)
+    if not prize:
+        return "no prize"
+    if any(r["__RowId"] == prize for r in table_now(romfs, mod, "RSDB/Cloth.Product.100.rstbl.byml.zs").root):
+        row["TreasureType"], row["TreasureClothKey"] = type(row["TreasureType"])(PRIZE_CLOTH), hashed(row["TreasureClothKey"], prize)
+        return "prize: the clothing " + prize
+    if any(r["Name"] == prize for r in table_now(romfs, mod, "RSDB/GoodsParam.Product.100.rstbl.byml.zs").root):
+        row["TreasureType"], row["TreasureGoodsKey"] = type(row["TreasureType"])(PRIZE_GOODS), hashed(row["TreasureGoodsKey"], prize)
+        return "prize: " + prize
+    if any(r["Name"] == prize for r in table_now(romfs, mod, "RSDB/FoodParam.Product.100.rstbl.byml.zs").root):
+        row["TreasureType"], row["TreasureFoodKey"] = type(row["TreasureType"])(PRIZE_FOOD), hashed(row["TreasureFoodKey"], prize)
+        return "prize: the food " + prize
+    if any(r["__RowId"].split("/")[-1].split(".")[0] == prize for r in table_now(romfs, mod, "RSDB/Coordinate.Product.100.rstbl.byml.zs").root):
+        row["TreasureType"], row["TreasureCoordinateKey"] = type(row["TreasureType"])(PRIZE_OUTFIT), hashed(row["TreasureCoordinateKey"], prize)
+        return "prize: the outfit " + prize
+    raise SystemExit("The prize %s is no good, food, piece of clothing or outfit (ltdkit goods list, food list, cloth list; for one of your own, do its clone first)." % prize)
+
+
+def cmd_dream_build(a):
+    romfs = Path(find_romfs(a.romfs))
+    stock, specs = dream_rows(romfs), dream_specs(a.dir)
+    pack = sarc.Sarc.parse(table_current(romfs, a.mod, AI_PACK))
+    read_tree = lambda n: pack.get("AI/%s.ainb" % n)
+    actors = {r["Key"] for r in table_now(romfs, a.mod, "RSDB/Actor.Product.100.rstbl.byml.zs").root}
+    demo_rows, rows, maps, written = [], [], [], [AI_PACK]
+    for p, spec in specs:
+        name, like = spec["dream"], spec.get("like", "Watering")
+        if name in stock:
+            raise SystemExit("%s: the game has a dream %s: take another name." % (p, name))
+        if like not in stock:
+            raise SystemExit("%s: the game has no dream %s. It has: %s" % (p, like, ", ".join(stock)))
+        full, tree = "Dream" + name, "Dream%s.root" % name
+        row, demo = copy.deepcopy(stock[like][0]), copy.deepcopy(stock[like][1])
+        try:
+            pack.set("AI/%s.ainb" % tree, dreams.build(spec, read_tree, tree))
+        except ValueError as e:
+            raise SystemExit("%s: %s" % (p, e))
+        # its scenes: the place, light and music of the one it is like
+        extra = sorted({m.group(1) for m in (re.match(r"(?:Mii)?(Demo[A-Z]{2}\d{6})", x) for x in dreams.poses(spec)) if m} - {demo["DemoParamName"]})
+        if len(extra) > 1:
+            raise SystemExit("%s: its poses come from %d other dreams (%s). A dream can take poses from the one it is like and from one more." % (p, len(extra), ", ".join(extra)))
+        demo.update(__RowId=DEMO_ROW % full, DemoParamName=full, AinName="Work/AI/Root/Demo/DemoSB/%s.ain" % tree, AinParamName="", ParticipantsNumMin=type(demo["ParticipantsNumMin"])(spec.get("miis", 1)),
+                    ParticipantsNumMax=type(demo["ParticipantsNumMax"])(spec.get("miis", 1)), ParticipantsNumOverwrite=[], DemoForkStrMainAry=[], DemoForkStrSub1Ary=[], DemoForkStrSub2Ary=[],
+                    DemoFaderTypeOverwrite=[], StartBgmNameOverwrite=[], DemoGadgetListParamAry=[])
+        if extra:
+            demo["CustomAnimationArchiveName"] = "Animation" + extra[0]
+        if spec.get("music"):
+            demo["StartBgmName"] = spec["music"]
+        if spec.get("objects"):
+            stage = demo["DemoStageParam"]
+            place = next((r for r in table_look(rsdb_path(romfs, "MapFileParam")).root if murmur3_32(r["Name"].encode()) == stage["DemoStageMapFileParamId"]), None)
+            if place is None:
+                raise SystemExit("%s: %s is in a room, so it has no ground for \"objects\". Take one with a small map (ltdkit dream list)." % (p, like))
+            unknown = sorted({o["object"] for o in spec["objects"]} - actors)
+            if unknown:
+                raise SystemExit("%s: no object %s (ltdkit place list)." % (p, ", ".join(unknown)))
+            ground = map_ground(romfs, place)
+            for o in spec["objects"]:
+                if not (0 <= o["y"] < len(ground) and 0 <= o["x"] < len(ground[0])):
+                    raise SystemExit("%s: %s at x %d, y %d is outside the map (ltdkit dream list %s shows it)." % (p, o["object"], o["x"], o["y"], like))
+            objects = byml.Document.parse((romfs / "MapFile/DemoPR000046_MapObject.byml").read_bytes())
+            one = objects.root["root"]["Object_0"]
+            middle = map_middle(romfs, place, stage)
+            if middle and not any(o["object"] == middle[0] for o in spec["objects"]):
+                spec = dict(spec, objects=spec["objects"] + [{"object": middle[0], "x": middle[1], "y": middle[2]}])
+                print("%s: %s stays at x %d, y %d: this dream's places are measured from it." % (name, *middle))
+            objects.root["root"] = {}
+            for i, o in enumerate(spec["objects"]):
+                x = copy.deepcopy(one)
+                x["Hash"], x["MapObjectMisc"]["RotY"] = hashed(x["Hash"], o["object"]), float(o.get("turn", 0))
+                x["Location"]["GridPos"].update(GridPosX=type(one["Location"]["GridPos"]["GridPosX"])(o["x"]), GridPosY=type(one["Location"]["GridPos"]["GridPosY"])(o["y"]))
+                objects.root["root"]["Object_%d" % i] = x
+            objects.root["root"] = dict(sorted(objects.root["root"].items()))
+            grid, things = "MapFile/%s_MapGrid.byml" % full, "MapFile/%s_MapObject.byml" % full
+            write_mod_file(a.mod, grid, (romfs / "MapFile" / place["MapGridFileName"]).read_bytes())
+            write_mod_file(a.mod, things, objects.build())
+            written += [grid, things]
+            place = dict(copy.deepcopy(place), __RowId=MAP_ROW % full, Name=full, MapGridFileName=grid[8:], MapObjectFileName=things[8:])
+            maps.append(place)
+            stage["DemoStageMapFileParamId"] = hashed(stage["DemoStageMapFileParamId"], full)
+        demo_rows.append(demo)
+        # the dream itself
+        row.update(__RowId=DREAM_ROW % name, DemoParam=demo["__RowId"], Probability=type(row["Probability"])(spec.get("chance", 1.0)))
+        row["AdditionalCondition"] = type(row["AdditionalCondition"])(NO_RULE)
+        row["DemoForkSelectType"] = copy.copy(stock["Sheep"][0]["DemoForkSelectType"])
+        won = dream_prize(romfs, a.mod, row, spec.get("prize"))
+        rows.append(row)
+        print("Dream %s: %d scene(s), %d Mii(s), %d line(s), %s; like %s." % (name, len(spec["scenes"]), spec.get("miis", 1), len(dreams.lines(spec)), won, like))
+    write_mod_file(a.mod, AI_PACK, pack.build())
+    written += [put_rows(romfs, a.mod, "DemoParam", demo_rows), put_rows(romfs, a.mod, "DreamParam", rows)]
+    if maps:
+        written.append(put_rows(romfs, a.mod, "MapFileParam", maps))
+    said = [x for _, spec in specs for x in dreams.lines(spec)]
+    for lang in LANGS if said else ():
+        try:
+            rel = "Mals/" + mals_path(romfs, lang).name
+        except SystemExit:
+            continue                               # (a dump without this language)
+        s = sarc.Sarc.parse(table_current(romfs, a.mod, rel))
+        m = msbt.Msbt.parse(s.get(DREAM_TEXTS), tag_names(s))
+        for label, text in said:
+            put_text(m, label, text if isinstance(text, str) else text.get(lang) or text.get(lang[2:]) or text["en"])
+        s.set(DREAM_TEXTS, m.build())
+        write_mod_file(a.mod, rel, s.build())
+        written.append(rel)
+    finish_mod(a.mod, romfs, a, written, "your .json files")
+    return 0
+
+
 # ---------------------------------------------------------------- a Mii's look (field 0x881CA27A, 152 bytes: ltdformats/miilook.py)
 def mii_look_get(rec):
     return miilook.get(rec)
@@ -4463,6 +4737,7 @@ def cmd_code_build(a):
     srcs = sorted((mod / "code" / "src").glob("*.c")) + sorted((mod / "code" / "src").glob("*.cpp"))
     if not srcs:
         raise SystemExit("No sources in %s (ltdkit code new --mod %s makes one)." % (mod / "code" / "src", mod))
+    mod_settings(mod)                                          # (a mistake in settings.json is told here)
     if not WINDOWS:
         so = build_plugin_linux(mod, srcs)
         if b"tomo_mod_init" not in so.read_bytes():
@@ -4520,9 +4795,16 @@ def see_through(png):
         return im.convert("RGBA").getextrema()[3][0] < 128
 
 
+CODE_040 = re.compile(rb"ltdevents\.h|ltdpage\.h|ltdanswers\.h|\bltd_(?:type|remember|remembered|today|setting\w*)\(|\bLTD_(?:JAPANESE|KOREAN|CHINESE|TAIWANESE)\b")
+
+
 def needs_newer(recipe, files):
     """The LTDSDK a package needs when 0.2.0 cannot build it; None when it can."""
     numbers = lambda v: isinstance(v, list) and any(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v)
+    if any(n.startswith("code/src/") and CODE_040.search(raw) for n, raw in files.items()):
+        return "0.4.0"
+    if any(s["do"] in ("dream build", "page add") for s in recipe["steps"]) or any(s.get("accent") in ("japanese", "korean", "chinese", "taiwanese") for s in recipe["steps"]):
+        return "0.4.0"
     if any(n.endswith(".bwav.opus") for n in files):
         return "0.3.2"
     if any(n.startswith("code/src/") and b"ltdvoice.h" in raw for n, raw in files.items()):
@@ -4555,6 +4837,8 @@ RECIPE_STEPS = {                                  # do -> (ltdkit words, positio
     "layout clone": (["layout", "clone"], "source", None),
     "ai clone": (["ai", "clone"], "behaviour", None),
     "ai build": (["ai", "build"], "dir", "dir"),
+    "dream build": (["dream", "build"], "dir", "dir"),
+    "page add": (["page", "add"], "page", None),
     "tex clone": (["tex", "clone"], "source", None),
     "text build": (["text", "build"], "dir", "dir"),
     "data build": (["data", "build"], "dir", "dir"),
@@ -4565,10 +4849,10 @@ RECIPE_STEPS = {                                  # do -> (ltdkit words, positio
     "code build": (None, None, None),
     "files": (None, "dir", "dir"),
 }
-PACK_TYPES = {"text build": (".txt",), "data build": (".json",), "tex build": (".png",), "model build": (".obj", ".glb"), "sound build": SOUND_TYPES, "font build": (".ttf", ".otf"), "cloth sign": (".png",), "ai build": (".json",),
+PACK_TYPES = {"text build": (".txt",), "data build": (".json",), "tex build": (".png",), "model build": (".obj", ".glb"), "sound build": SOUND_TYPES, "font build": (".ttf", ".otf"), "cloth sign": (".png",), "ai build": (".json",), "dream build": (".json",),
               "files": None}          # files: any type, but never a copy of a game file
 CODE_TYPES = (".c", ".cpp", ".h", ".hpp")
-PACK_EXTRA = ("README.md", "README.txt", "LICENSE", "LICENSE.txt", "icon.png", "clock.txt", "settings.txt", "probe.txt")
+PACK_EXTRA = ("README.md", "README.txt", "LICENSE", "LICENSE.txt", "icon.png", "clock.txt", "settings.txt", "settings.json", "probe.txt")
 PACK_MIIS, MII_TYPES = "miis", (".ltd", ".ltdmii")     # Mii files a code mod reads
 PACK_LIMITS = (4000, 64 << 20, 256 << 20)         # files, one file, all files (uncompressed)
 
@@ -4630,7 +4914,7 @@ def default_recipe(src):
     if text.is_dir():
         for lang in sorted(p.name for p in text.iterdir() if p.is_dir() and p.name in LANGS):
             steps.append({"do": "text build", "dir": "text/" + lang, "lang": lang})
-    for do, folder in (("data build", "data"), ("tex build", "tex"), ("model build", "model"), ("sound build", "sound"), ("font build", "font"), ("ai build", "ai"), ("files", "files")):
+    for do, folder in (("data build", "data"), ("tex build", "tex"), ("model build", "model"), ("sound build", "sound"), ("font build", "font"), ("ai build", "ai"), ("dream build", "dreams"), ("files", "files")):
         if (src / folder).is_dir():
             steps.append({"do": do, "dir": folder})
     steps += last
@@ -4850,6 +5134,33 @@ def copies_of(romfs, src, recipe, into):
     return into
 
 
+STARTER = '''import sys
+sys.path.insert(0, %(tools)s)          # where LTDSDK is on this PC
+from ltdsdk import Mod
+
+mod = Mod(%(name)s, author="", description="")
+
+# Change what you like, then run this file.
+mod.text("Hold to grab", "Yoink!")
+mod.when("marry", say="{mii} and {other} are married!")
+
+mod.install()                          # makes the .ltdlmod and puts it into LTDLauncher. Only the file: mod.save()
+'''
+
+
+def cmd_start(a):
+    short = re.sub(r"[^A-Za-z0-9_-]+", "-", a.name).strip("-") or "my-mod"
+    folder = Path(a.into) / short
+    f = folder / (short + ".py")
+    if f.exists():
+        raise SystemExit("%s already exists." % f)
+    (folder / ".vscode").mkdir(parents=True, exist_ok=True)
+    f.write_text(STARTER % {"tools": json.dumps(str(HERE), ensure_ascii=False), "name": json.dumps(a.name, ensure_ascii=False)}, encoding="utf-8")
+    (folder / ".vscode" / "settings.json").write_text(json.dumps({"python.analysis.extraPaths": [str(HERE)]}, indent=2) + "\n", encoding="utf-8")
+    print("Wrote %s. Open it in your editor and run it." % f)
+    return 0
+
+
 def cmd_pack(a):
     recipe = read_recipe(Path(a.source)) if (Path(a.source) / "mod.json").is_file() else {"steps": []}
     does = [s["do"] for s in recipe["steps"]]
@@ -4944,6 +5255,10 @@ def pack_mod(a, base):
             for p, _ in tree_specs(folder):
                 files[d + "/" + p.relative_to(folder).as_posix()] = p.read_bytes()
             report.append("AI trees: %d" % sum(1 for k in files if k.startswith(d + "/")))
+        elif do == "dream build":
+            for p, _ in dream_specs(folder):
+                files[d + "/" + p.relative_to(folder).as_posix()] = p.read_bytes()
+            report.append("dreams: %d" % sum(1 for k in files if k.startswith(d + "/")))
         elif do == "files":
             n = 0
             for p in sorted(folder.rglob("*")):
@@ -4965,6 +5280,9 @@ def pack_mod(a, base):
     if (src / COPIES_FILE).is_file() and not any(s["do"].endswith(("clone", "sign")) for s in recipe["steps"]):
         report.append("NOT in the package: the copies in this mod (places, clothes, goods ...). They were made with an older LTDSDK: run those commands again, "
                       "or list them in recipe.json")
+    own = mod_settings(src)
+    if own:
+        report.append("settings: %d, shown behind the gear on the mod's card" % len(own))
     for extra in PACK_EXTRA:
         if (src / extra).is_file():
             files[extra] = (src / extra).read_bytes()
@@ -4998,6 +5316,23 @@ def pack_mod(a, base):
     print("Packed %s: %d file(s), %d KB, sha256 %s" % (out, len(files), (out.stat().st_size + 1023) // 1024, hashlib.sha256(out.read_bytes()).hexdigest()[:16]))
     print("It holds only the mod's own changes. Players install it in LTDLauncher (Mods > Install mod file), which builds it on their PC.")
     return 0
+
+
+def mod_settings(mod):
+    """The settings a mod offers in the launcher (settings.json), checked; [] without that file."""
+    f = Path(mod) / modsettings.FILE
+    if not f.is_file():
+        return []
+    if f.stat().st_size > modsettings.LIMIT:
+        raise SystemExit("%s is too large." % f)
+    try:
+        text = f.read_text(encoding="utf-8-sig")
+        if not modsettings.is_ours(text):                      # (a code mod may already have had a settings.json of its own kind)
+            print('  note: %s has no "settings" list, so the launcher shows no gear for this mod.' % modsettings.FILE)
+            return []
+        return modsettings.parse(text)
+    except ValueError as e:                                    # (a text that is not UTF-8 is one, too)
+        raise SystemExit(str(e))
 
 
 def unpack_ltdlmod(path, into):
@@ -5185,6 +5520,22 @@ def _overlay(acc, patch, path, owner, owners):
     return patch
 
 
+def merge_named_rows(base, roots, names):
+    """The same for a table whose rows go by their Name (RSDB/UIScreen): every mod's new and changed rows."""
+    rows, owners = {r["Name"]: r for r in base}, {}
+    for root, name in zip(roots, names):
+        here = {r["Name"]: r for r in root}
+        for key in {**rows, **here}:
+            new = here.get(key)
+            if new == rows.get(key):
+                continue
+            if key in owners and owners[key][0] != new:
+                raise MergeClash("row %s: changed by %s and %s" % (key, owners[key][1], name))
+            owners[key] = (new, name)
+    rows.update({key: new for key, (new, _) in owners.items()})
+    return sorted((r for r in rows.values() if r is not None), key=lambda r: r["Name"])
+
+
 def merge_byml_roots(base, roots, names):
     """Merged BYML root of several mods' versions of one file."""
     table = isinstance(base, list) and base and all(isinstance(r, dict) and "__RowId" in r for r in base)
@@ -5221,6 +5572,9 @@ def merge_byml_roots(base, roots, names):
         out += [new for new, _ in added.values()]
         out.sort(key=row_order)
         return out
+    named = lambda root: isinstance(root, list) and root and all(isinstance(r, dict) and "Name" in r for r in root) and len({r["Name"] for r in root}) == len(root)
+    if named(base) and all(named(r) for r in roots) and base == sorted(base, key=lambda r: r["Name"]):
+        return merge_named_rows(base, roots, names)
     acc, owners = {}, {}
     if not isinstance(base, dict):
         firsts = [r for r in roots if r != base]
@@ -5462,6 +5816,11 @@ def main(argv=None):
     lac.add_argument("--text", help="words of its own, for a text or a button; \"\" = no text")
     lac.add_argument("--id"); lac.add_argument("--name"); lac.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"]); lac.set_defaults(fn=cmd_layout_clone)
 
+    pag = top.add_parser("page", help="a menu page of your own: tabs, switches, drop-downs, text boxes, buttons").add_subparsers(dest="cmd", required=True)
+    paa = pag.add_parser("add", help="adds an empty page to the game; your code fills it (ltdpage.h)")
+    paa.add_argument("page", help="its name, e.g. WeatherPage"); paa.add_argument("--mod", required=True)
+    paa.add_argument("--id"); paa.add_argument("--name"); paa.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"]); paa.set_defaults(fn=cmd_page_add)
+
     tex = top.add_parser("tex", help="textures (BNTX in Tex/ and the layout archives)").add_subparsers(dest="cmd", required=True)
     tf = tex.add_parser("find", help="texture files and layout textures whose name contains a text")
     tf.add_argument("text"); tf.add_argument("--limit", type=int, default=40); tf.set_defaults(fn=cmd_tex_find)
@@ -5578,6 +5937,13 @@ def main(argv=None):
     aib.add_argument("dir"); aib.add_argument("--mod", required=True)
     aib.add_argument("--id"); aib.add_argument("--name"); aib.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"])
     aib.set_defaults(fn=cmd_ai_build)
+
+    dr = top.add_parser("dream", help="dreams: see the game's, make your own").add_subparsers(dest="cmd", required=True)
+    drl = dr.add_parser("list", help="the game's dreams; with a name: its poses, outfits and effects")
+    drl.add_argument("dream", nargs="?"); drl.set_defaults(fn=cmd_dream_list)
+    drb = dr.add_parser("build", help="new dreams from your .json files (docs/guides/dreams.md)")
+    drb.add_argument("dir", help="a folder with your dreams, or one file"); drb.add_argument("--mod", required=True)
+    drb.add_argument("--id"); drb.add_argument("--name"); drb.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"]); drb.set_defaults(fn=cmd_dream_build)
 
     fo = top.add_parser("font", help="the game's fonts").add_subparsers(dest="cmd", required=True)
     fe = fo.add_parser("export", help="the game's fonts as plain .otf / .ttf files")
@@ -5696,6 +6062,8 @@ def main(argv=None):
     mg = top.add_parser("merge-stage", help="(LTDLauncher) combine the staged mods that change the same game file")
     mg.add_argument("stage", help="the staged folder: one sub-folder per mod, each with its romfs"); mg.set_defaults(fn=cmd_merge_stage)
 
+    st = top.add_parser("start", help="a new mod as one Python file, made with the library (docs/guides/library.md)")
+    st.add_argument("name", help="the mod's name"); st.add_argument("--in", dest="into", default=".", help="where its folder goes (default: here)"); st.set_defaults(fn=cmd_start)
     pk = top.add_parser("pack", help="make a .ltdlmod (the mod's own changes + recipe.json) from a mod's source folder")
     pk.add_argument("source"); pk.add_argument("--out", help="the .ltdlmod file (default: <id>-<version>.ltdlmod beside the folder)")
     pk.add_argument("--with-dll", action="store_true", help="also carry the built plugin.dll (default: code ships as source and is compiled on install)")

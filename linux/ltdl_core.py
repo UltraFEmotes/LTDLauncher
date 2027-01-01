@@ -41,7 +41,7 @@ MODS = ROOT / "mod-kit"
 PROFILES = ROOT / "native-test" / "profiles"
 DATA = ROOT / ("mac" if MAC else "linux") / "local-data"
 GAME_VERSION = "1.0.0"
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 SAVE_FILES = ("Map.sav", "Mii.sav", "Player.sav")
 KEEP_BACKUPS = 5
 KEEP_LOGS = 20
@@ -425,11 +425,46 @@ class CaseMap:
         return "/".join(out)
 
 
-def merge_tables(paths):
-    """The mods' resource size tables, combined: each entry the largest any mod asks for, the same table in every mod."""
+def sdk(name):
+    """A module of the Mod SDK's ltdformats."""
+    import importlib
     if str(ROOT / "sdk-tools") not in sys.path:
         sys.path.insert(0, str(ROOT / "sdk-tools"))
-    from ltdformats import restbl, zs
+    return importlib.import_module("ltdformats." + name)
+
+
+def mod_settings(mod):
+    """The settings a code mod offers (settings.json), and what the player chose: they are kept outside the mod's folder, so an
+    update of the mod does not lose them. ([], {}) without any."""
+    m = sdk("modsettings")
+    f, place = mod.folder / m.FILE, DATA / "mod-settings" / (mod.id + ".json")
+    try:
+        if not mod.has_code or not f.is_file() or f.is_symlink() or f.stat().st_size > m.LIMIT:
+            return [], {}
+        rows = m.parse(f.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):                               # (ltdkit tells its author what is wrong)
+        return [], {}
+    try:
+        chosen = json.loads(place.read_text(encoding="utf-8")) if place.is_file() and place.stat().st_size <= 262144 else {}
+    except (OSError, ValueError):
+        chosen = {}
+    chosen = chosen if isinstance(chosen, dict) else {}
+    return rows, {s["id"]: m.clean(s, chosen.get(s["id"])) for s in rows}
+
+
+def save_mod_settings(mod, chosen):
+    m = sdk("modsettings")
+    rows, now = mod_settings(mod)
+    place = DATA / "mod-settings" / (mod.id + ".json")
+    place.parent.mkdir(parents=True, exist_ok=True)
+    temp = place.with_suffix(".tmp")
+    temp.write_text(json.dumps({s["id"]: m.clean(s, chosen.get(s["id"], now[s["id"]])) for s in rows}, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(temp, place)
+
+
+def merge_tables(paths):
+    """The mods' resource size tables, combined: each entry the largest any mod asks for, the same table in every mod."""
+    restbl, zs = sdk("restbl"), sdk("zs")
     table = None
     for p in paths:
         t = restbl.Restbl.parse(zs.read(p))
@@ -489,6 +524,11 @@ def stage_mods(mods):
                 to = stage / mod.id / rel
                 to.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, to)
+        for mod in mods:                                        # what the player chose behind the mod's gear
+            rows, chosen = mod_settings(mod)
+            if rows:
+                m = sdk("modsettings")
+                (stage / mod.id / m.VALUES).write_text(m.values_text(rows, chosen), encoding="utf-8", newline="\n")
         if len(tables) > 1:
             merge_tables(tables)
         if shared:

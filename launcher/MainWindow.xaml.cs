@@ -42,8 +42,15 @@ public partial class MainWindow : Window
             }
         }
         public Visibility ChoiceVisibility => Visibility.Visible;
-        public string Contents => (mod.HasCode ? (mod.HasAssets ? "Native code + assets" : "Native code") : "Asset files")
-            + $"  /  v{mod.Manifest.Version}" + (compatible ? "" : $"  /  Needs game {mod.Manifest.GameVersion}")
+        public IReadOnlyList<ModSetting> Settings { get; } = ModSettings.Of(mod.Folder);
+        public Visibility GearVisibility => mod.HasCode && Settings.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        public string GearName => "Settings of " + Name;
+        public string Initial => FirstLetter(Name);
+        public System.Windows.Media.Brush? Icon { get; } = ModIcon(mod.Folder);
+        public string About => mod.Manifest.DescriptionText;
+        public Visibility AboutVisibility => About.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        public string Contents => $"v{mod.Manifest.Version}" + (mod.Manifest.AuthorText is { Length: > 0 } by ? $"  by {by}" : "")
+            + "  /  " + (mod.HasCode ? (mod.HasAssets ? "Native code + assets" : "Native code") : "Asset files") + (compatible ? "" : $"  /  Needs game {mod.Manifest.GameVersion}")
             + (NativeBridgeGate.IsFraming(mod.Manifest.Id)
                 ? "  /  Makes the first-run date/time layout slightly larger. Other screens stay stock. Not a graphics fix; enable by itself."
                 : "");
@@ -54,6 +61,34 @@ public partial class MainWindow : Window
         public bool Compatible => false;
         public Visibility ChoiceVisibility => Visibility.Collapsed;
         public string ToggleName => Name;
+        public string Initial => FirstLetter(Name);
+        public System.Windows.Media.Brush? Icon => null;
+        public string About => "";
+        public Visibility AboutVisibility => Visibility.Collapsed;
+        public Visibility GearVisibility => Visibility.Collapsed;
+        public string GearName => Name;
+    }
+    private static string FirstLetter(string name) => name.Trim() is { Length: > 0 } n ? System.Globalization.StringInfo.GetNextTextElement(n).ToUpperInvariant() : "?";
+    /// <summary>v0.3.3: a mod's icon.png (up to 1 MB); null without one, or when it is not a picture.</summary>
+    private static System.Windows.Media.Brush? ModIcon(string folder)
+    {
+        try
+        {
+            var file = new FileInfo(Path.Combine(folder, "icon.png"));
+            if (!file.Exists || file.LinkTarget is not null || file.Length > 1 << 20) return null;
+            var picture = new System.Windows.Media.Imaging.BitmapImage();
+            picture.BeginInit();
+            picture.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+            picture.DecodePixelWidth = 156;
+            picture.StreamSource = new MemoryStream(File.ReadAllBytes(file.FullName));
+            picture.EndInit();
+            picture.Freeze();
+            var brush = new System.Windows.Media.ImageBrush(picture) { Stretch = System.Windows.Media.Stretch.UniformToFill };
+            brush.Freeze();
+            return brush;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or FormatException or ArgumentException
+            or InvalidOperationException or OverflowException or System.Runtime.InteropServices.ExternalException) { return null; }
     }
     private readonly string profilePath = LauncherCore.ProfilePath;
     private readonly bool previewOnly;
@@ -77,9 +112,10 @@ public partial class MainWindow : Window
         InitializeComponent();
         {   // v0.11.1: the title bar shows this build's own version (it said v0.7.0 since 0.7.0: written by hand)
             var v = typeof(MainWindow).Assembly.GetName().Version;
-            VersionLabel.Text = v is null ? "Unofficial" : $"Unofficial / v{v.Major}.{v.Minor}.{v.Build}";
+            VersionLabel.Text = v is null ? "" : $"v{v.Major}.{v.Minor}.{v.Build}";
         }
         BuildLookUi();
+        BuildSectionButtons();
         BuildControlsUi();
         LoadLocalTheme();
         ApplyGameFont();
@@ -360,6 +396,8 @@ public partial class MainWindow : Window
         PlayGate.Text = busy ? "Game running" : projectSelected
             ? version is null ? NeedsSetup ? "Not set up yet: choose your game file and keys." : "Build not ready. Check Versions." : $"Game {version} - Native Vulkan - Ready"
             : externalReady ? "Local executable - Version not checked" : "No available executable. Check Versions.";
+        // v0.3.3: a project build that is ready needs no words
+        PlayCard.Visibility = projectSelected && version is not null && !busy ? Visibility.Collapsed : Visibility.Visible;
         var mods = LauncherCore.GetModsPath(profile);
         ModIntro.Text = hasProject ? (version is null ? "Build not ready. Mods cannot run yet." : $"Compatible with game {version}. Install a .ltdlmod with Install, or drop it on this window.")
             : "External mod folder preview. This launcher does not change an external game's mods.";
@@ -380,8 +418,8 @@ public partial class MainWindow : Window
                 selectionRoot = project.Root;
                 selectionVersion = version;
                 Cards.ItemsSource = projectCards;
-                ModStatus.Text = catalog.Available.Count == 0 ? "No compatible package postcards found yet."
-                    : $"{catalog.Available.Count} package postcard{(catalog.Available.Count == 1 ? "" : "s")}.";
+                ModStatus.Text = catalog.Available.Count == 0 ? "No mods yet."
+                    : $"{catalog.Available.Count} mod{(catalog.Available.Count == 1 ? "" : "s")} installed.";
                 ModIssues.Visibility = catalog.Rejected > 0 ? Visibility.Visible : Visibility.Collapsed;
                 IssueText.Text = string.Join(Environment.NewLine,
                     catalog.Issues.Take(16).Select(issue => issue.Package + ": " + issue.Issue));
@@ -479,9 +517,6 @@ public partial class MainWindow : Window
     private void BuildSettingsUi()
     {
         settingsBuilt = true;
-        var lookJump = new Button { Content = "Look", FontSize = 13, MinHeight = 34, Padding = new Thickness(8, 4, 8, 4), Margin = new Thickness(3, 0, 3, 6) };
-        lookJump.Click += (_, _) => LookHost.BringIntoView();
-        SettingsJump.Children.Add(lookJump);
         foreach (var section in GameSettings.Sections)
         {
             var rows = new StackPanel();
@@ -492,13 +527,34 @@ public partial class MainWindow : Window
             System.Windows.Automation.AutomationProperties.SetName(card, section + " settings");
             sectionCards[section] = card;
             GameSettingsPanel.Children.Add(card);
-            var jump = new Button { Content = section, FontSize = 13, MinHeight = 34, Padding = new Thickness(8, 4, 8, 4), Margin = new Thickness(3, 0, 3, 6) };
-            jump.Click += (_, _) => card.BringIntoView();
-            SettingsJump.Children.Add(jump);
         }
-        var fixesJump = new Button { Content = "Renderer fixes", FontSize = 13, MinHeight = 34, Padding = new Thickness(8, 4, 8, 4), Margin = new Thickness(3, 0, 3, 6) };
-        fixesJump.Click += (_, _) => FixesCard.BringIntoView();
-        SettingsJump.Children.Add(fixesJump);
+        ShowSection(shownSection);
+    }
+
+    // v0.3.3: the Settings page shows one section at a time: Look, the groups of the game's settings, Renderer fixes, Launcher
+    private string shownSection = "Look";
+
+    private void BuildSectionButtons()
+    {
+        foreach (var section in new[] { "Look" }.Concat(GameSettings.Sections).Append("Renderer fixes").Append("Launcher"))
+        {
+            var button = new Button { Content = section == "Performance and shaders" ? "Performance" : section, Uid = section, FontSize = 13, MinHeight = 34, Padding = new Thickness(6, 4, 6, 4), Margin = new Thickness(3, 0, 3, 6) };
+            button.Click += (_, _) => { ShowSection(section); SettingsView.ScrollToTop(); };
+            SettingsJump.Children.Add(button);
+        }
+        ShowSection(shownSection);
+    }
+
+    private void ShowSection(string section)
+    {
+        static Visibility When(bool shown) => shown ? Visibility.Visible : Visibility.Collapsed;
+        shownSection = section;
+        foreach (Button button in SettingsJump.Children) MarkTab(button, button.Uid == section);
+        LookCard.Visibility = When(section == "Look");
+        GameSettingsCard.Visibility = When(GameSettings.Sections.Contains(section));
+        foreach (var (name, card) in sectionCards) card.Visibility = When(name == section);
+        FixesCard.Visibility = When(section == "Renderer fixes");
+        LauncherCard.Visibility = DiagnosticsCard.Visibility = When(section == "Launcher");
     }
 
     private FrameworkElement BuildRow(SettingDef def)
@@ -812,6 +868,24 @@ public partial class MainWindow : Window
         UpdateModSummary();
     }
 
+    /// <summary>v0.3.3: the gear on a mod's card: the settings its author made for it.</summary>
+    private void ModGear_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: ProjectCard card } || project is null || previewOnly) return;
+        var (data, id, settings) = (new ProjectMods(project.ProjectRoot).Data, card.Mod.Manifest.Id, card.Settings);
+        var now = ModSettings.Read(data, id, settings);
+        try
+        {
+            if (ValueEditor.Show(this, card.Name, runningGame is null ? "Settings of this mod, for all your islands." : "The game is running: changes count from the next visit.", ModSettings.Rows(settings, now), changes =>
+                {
+                    ModSettings.Write(data, id, settings, now.ToDictionary(x => x.Key, x => changes.GetValueOrDefault(x.Key) ?? x.Value));
+                    return Task.CompletedTask;
+                }, settings.ToDictionary(s => s.Id, s => s.Default)))
+                SetStatus($"Saved the settings of {card.Name}.");
+        }
+        catch (Exception x) when (x is IOException or UnauthorizedAccessException) { SetStatus("Could not save the settings: " + x.Message); }
+    }
+
     private void ClearMods_Click(object sender, RoutedEventArgs e)
     {
         if (projectUi && runningGame is null) UntickMods();
@@ -826,19 +900,24 @@ public partial class MainWindow : Window
     {
         var items = new (string Id, System.Windows.Controls.Button Tab, System.Windows.Controls.ScrollViewer View)[]
         {
-            ("play", TabPlay, HomeView), ("versions", TabVersions, VersionsView),
-            ("mods", TabMods, ModsView), ("miis", TabMiis, MiisView), ("saves", TabSaves, SavesView), ("controls", TabControls, ControlsView), ("settings", TabSettings, SettingsView)
+            ("play", TabPlay, HomeView), ("mods", TabInstalled, ModsView), ("market", TabMarket, MarketView), ("miis", TabMiis, MiisView), ("saves", TabSaves, SavesView),
+            ("settings", TabGeneral, SettingsView), ("controls", TabControls, ControlsView), ("versions", TabVersions, VersionsView)
         };
+        bool mods = page is "mods" or "market";
+        ModsSwitch.Visibility = mods ? Visibility.Visible : Visibility.Collapsed;
+        MarkTab(TabMods, mods);
+        bool island = page is "miis" or "saves", settings = page is "settings" or "controls" or "versions";
+        IslandSwitch.Visibility = island ? Visibility.Visible : Visibility.Collapsed;
+        SettingsSwitch.Visibility = settings ? Visibility.Visible : Visibility.Collapsed;
+        MarkTab(TabIsland, island);
+        MarkTab(TabSettings, settings);
         if (page != "controls") StopPads();
         shownPage = page;
         foreach (var (id, tab, view) in items)
         {
             bool active = id == page;
             view.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
-            tab.SetResourceReference(BackgroundProperty, active ? "Gold" : "Cream");
-            tab.SetResourceReference(ForegroundProperty, active ? "GoldInk" : "Ink");
-            tab.Tag = active ? "wave" : null;
-            System.Windows.Automation.AutomationProperties.SetItemStatus(tab, active ? "Selected" : "");
+            MarkTab(tab, active);
             if (active)
             {
                 if (id == "miis") LoadMiiSaves();
@@ -848,6 +927,14 @@ public partial class MainWindow : Window
                 if (moveFocus) tab.Focus();
             }
         }
+    }
+
+    private static void MarkTab(System.Windows.Controls.Button tab, bool active)
+    {
+        tab.SetResourceReference(BackgroundProperty, active ? "Gold" : "Cream");
+        tab.SetResourceReference(ForegroundProperty, active ? "GoldInk" : "Ink");
+        tab.Tag = active ? "wave" : null;
+        System.Windows.Automation.AutomationProperties.SetItemStatus(tab, active ? "Selected" : "");
     }
 
     protected override void OnPreviewKeyDown(System.Windows.Input.KeyEventArgs e)

@@ -15,7 +15,7 @@ namespace LTDLauncher;
 // turn the pages, Plus opens the island), and islands get shortcuts of their own.
 public partial class MainWindow
 {
-    private static readonly string[] Pages = { "play", "versions", "mods", "miis", "saves", "controls", "settings" };
+    private static readonly string[] Pages = { "play", "mods", "market", "miis", "saves", "settings", "controls", "versions" };
     private PadLink? walk;
     private readonly Dictionary<int, int> walkDown = new();
     private readonly DispatcherTimer walkRepeat = new();
@@ -145,7 +145,7 @@ public partial class MainWindow
 
     private void WalkBegin(Window window)
     {
-        if (window == this) (shownPage switch { "versions" => TabVersions, "mods" => TabMods, "miis" => TabMiis, "saves" => TabSaves, "controls" => TabControls, "settings" => TabSettings, _ => TabPlay }).Focus();
+        if (window == this) (shownPage switch { "versions" => TabVersions, "mods" => TabInstalled, "market" => TabMarket, "miis" => TabMiis, "saves" => TabSaves, "controls" => TabControls, "settings" => TabGeneral, _ => TabPlay }).Focus();
         else window.MoveFocus(new TraversalRequest(FocusNavigationDirection.First));
     }
 

@@ -63,7 +63,7 @@ ltdkit quirk clone VoiceLoud --as BritishAccent --mod .\mod-kit\MyQuirks `
   --title "has a British accent" --accent british
 ```
 
-`american`, `british`, `french`, `canadian-french`, `german`, `italian`, `spanish`, `latin-american`, `dutch`.
+`american`, `british`, `french`, `canadian-french`, `german`, `italian`, `spanish`, `latin-american`, `dutch`, `japanese`, `korean`, `chinese`, `taiwanese`.
 
 The game has a voice for each of these countries. With an accent, that voice reads the Mii's lines by the rules of its own language. Switch the quirk off and the Mii speaks as before.
 

@@ -58,6 +58,7 @@ struct pm_scan_arg { uint64_t size, flags, start, end, walk_end, vec, vec_len, m
 #include <unwind.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <mach/mach_vm.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -1368,6 +1369,58 @@ BOOL GlobalMemoryStatusEx(MEMORYSTATUSEX *m) {
     m->dwMemoryLoad = (DWORD)(m->ullTotalPhys ? 100 - m->ullAvailPhys * 100 / m->ullTotalPhys : 0);
     return TRUE;
 }
+#ifdef __APPLE__
+/* LTDSDK: what macOS counts against the game's memory limit (the footprint: dirty, compressed and graphics pages) and who has it, by
+ * the tags of the memory's regions. On a thread of its own: the walk goes through some thousand regions. */
+#include <mach/mach_vm.h>
+static void *mac_memory_walk(void *arg) {
+    static volatile int busy;
+    if (__sync_lock_test_and_set(&busy, 1)) return NULL;
+    task_vm_info_data_t vi;
+    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    uint64_t heap = 0, gfx = 0, stack = 0, plain = 0, file = 0, other = 0, regions = 0;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &cnt) == KERN_SUCCESS) {
+        mach_vm_address_t at = 0;
+        mach_vm_size_t size = 0;
+        natural_t depth = 0;
+        for (;;) {
+            vm_region_submap_info_data_64_t i;
+            mach_msg_type_number_t n = VM_REGION_SUBMAP_INFO_COUNT_64;
+            if (mach_vm_region_recurse(mach_task_self(), &at, &size, &depth, (vm_region_recurse_info_t)&i, &n) != KERN_SUCCESS) break;
+            if (i.is_submap) { depth++; continue; }
+            const uint64_t b = ((uint64_t)i.pages_dirtied + i.pages_swapped_out) * vm_page_size;
+            const unsigned t = i.user_tag;
+            regions++;
+            if ((t >= 1 && t <= 12) || t == 53) heap += b;                    /* malloc */
+            else if (t == VM_MEMORY_IOKIT || t == VM_MEMORY_IOACCELERATOR || t == VM_MEMORY_IOSURFACE || t == VM_MEMORY_COREGRAPHICS) gfx += b;
+            else if (t == VM_MEMORY_STACK) stack += b;
+            else if (t == 0 && i.external_pager) file += b;
+            else if (t == 0) plain += b;
+            else other += b;
+            at += size;
+        }
+        printf("ltd_mem: frame %lld: the whole game %llu MB (most so far %llu MB, compressed %llu MB, room left %lld MB); written pages: the game's own memory %llu MB, malloc %llu MB, "
+               "graphics %llu MB, stacks %llu MB, files %llu MB, other %llu MB (%llu regions)\n", (long long)(intptr_t)arg, (unsigned long long)(vi.phys_footprint >> 20),
+               (unsigned long long)(vi.ledger_phys_footprint_peak >> 20), (unsigned long long)(vi.compressed >> 20), (long long)(vi.limit_bytes_remaining >> 20),
+               (unsigned long long)(plain >> 20), (unsigned long long)(heap >> 20), (unsigned long long)(gfx >> 20), (unsigned long long)(stack >> 20), (unsigned long long)(file >> 20),
+               (unsigned long long)(other >> 20), (unsigned long long)regions);
+    }
+    __sync_lock_release(&busy);
+    return NULL;
+}
+int mac_memory_room(long long *mb) {                 /* how much more the game may take before macOS ends it; 0: it has no limit */
+    task_vm_info_data_t vi;
+    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &cnt) != KERN_SUCCESS || !vi.limit_bytes_remaining) return 0;
+    *mb = (long long)(vi.limit_bytes_remaining >> 20);
+    return 1;
+}
+void mac_memory_relief(void) { malloc_zone_pressure_relief(NULL, 0); }
+void mac_memory_report(long long frame) {
+    pthread_t t;
+    if (!pthread_create(&t, NULL, mac_memory_walk, (void *)(intptr_t)frame)) pthread_detach(t);
+}
+#endif
 BOOL GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS *pmc, DWORD cb) {
     (void)p;
     memset(pmc, 0, cb < sizeof *pmc ? cb : sizeof *pmc);

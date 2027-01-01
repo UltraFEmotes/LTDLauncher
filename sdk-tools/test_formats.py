@@ -21,7 +21,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from ltdformats import ainbtree, talktree, bflyt, bfont, bfres, gltf, rig, walls, zs, sarc, msbt, msbp, byml, bymljson, restbl, bntx, texenc, ltdtex, bwav, opus, bars, ainb, gamedata, miifile, miilook  # noqa: E402
+from ltdformats import ainbtree, talktree, bflyt, bfont, bfres, gltf, rig, walls, zs, sarc, msbt, msbp, byml, bymljson, restbl, bntx, texenc, ltdtex, bwav, opus, bars, ainb, gamedata, miifile, miilook, modsettings  # noqa: E402
 import ltdkit  # noqa: E402
 
 PASSED = 0
@@ -286,8 +286,48 @@ def merge_checks():
         check(False, "merge: one field set to two values is a clash")
     except ltdkit.MergeClash:
         check(True, "merge: one field set to two values is a clash")
+    screens, page = [{"Name": "A", "Class": "x"}, {"Name": "M", "Class": "x"}], lambda n: {"Name": n, "Class": "UICommonScreen"}
+    both = ltdkit.merge_byml_roots(screens, [[screens[0], page("B"), screens[1]], screens + [page("Z")]], ["one", "two"])
+    check([r["Name"] for r in both] == ["A", "B", "M", "Z"], "merge: two mods with a page each")
+    try:
+        ltdkit.merge_byml_roots(screens, [screens + [page("Z")], screens + [{"Name": "Z", "Class": "y"}]], ["one", "two"])
+        raise Failed("FAIL: merge: two different pages with one name")
+    except ltdkit.MergeClash:
+        check(True, "merge: two different pages with one name are refused")
     d = ltdkit.merge_byml_roots({"A": 1, "B": 2, "C": {"x": 1}}, [{"A": 7, "B": 2, "C": {"x": 1}}, {"A": 1, "B": 2, "C": {"x": 3}}], ["one", "two"])
     check(d == {"A": 7, "B": 2, "C": {"x": 3}}, "merge: settings files combine key by key")
+
+
+def mod_settings_checks():
+    """settings.json: the same cases as in the launcher's tests (launcher/tests/Program.cs)."""
+    good = '{"settings":[{"id":"weather","type":"multi","name":"Weather","options":["Rain","Snow","Fog"],"default":["Fog","Snow"]},{"id":"when","type":"choice","options":["Day","Night"]},{"id":"amount","type":"slider","min":-5,"max":10,"step":4,"default":3},{"id":"sound","type":"toggle","default":true},{"id":"sky","type":"color","default":"#8fb8d8"},{"id":"say","type":"text","max":5,"default":"Hi"}]}'
+    s = modsettings.parse(good)
+    check(modsettings.values_text(s, {}) == "weather=Snow|Fog\nwhen=Day\namount=3\nsound=on\nsky=#8FB8D8\nsay=Hi\n" and [x["name"] for x in s][:2] == ["Weather", "when"], "mod settings: the defaults, in the author's words")
+    check(modsettings.values_text(s, dict([('weather', 'Fog|Rain'), ('when', 'Never'), ('amount', '99'), ('sound', 'off'), ('sky', '#zz0000'), ('say', ' a\nb=c|d ')])) == "weather=Rain|Fog\nwhen=Day\namount=10\nsound=off\nsky=#8FB8D8\nsay=a b=c\n", "mod settings: a choice that does not fit gives the default, one text stays one line")
+    bad = ['{"settings":[]}',
+           '{"settings":[{"id":"a b","type":"toggle"}]}',
+           '{"settings":[{"id":"a","type":"toggle"},{"id":"A","type":"toggle"}]}',
+           '{"settings":[{"id":"a","type":"wheel"}]}',
+           '{"settings":[{"id":"a","type":"choice","options":["x"]}]}',
+           '{"settings":[{"id":"a","type":"choice","options":["x","y"],"default":"z"}]}',
+           '{"settings":[{"id":"a","type":"multi","options":["x|y"]}]}',
+           '{"settings":[{"id":"a","type":"slider","min":5,"max":5}]}',
+           '{"settings":[{"id":"a","type":"slider","min":0,"max":10,"step":3,"default":4}]}',
+           '{"settings":[{"id":"a","type":"slider","max":1.5}]}',
+           '{"settings":[{"id":"a","type":"text","max":3,"default":"long"}]}',
+           '{"settings":[{"id":"a","type":"color","default":"red"}]}',
+           '{"settings":[{"id":"a","type":"toggle","default":"yes"}]}',
+           '[1]',
+           'nope']
+    refused = 0
+    for text in bad:
+        try:
+            modsettings.parse(text)
+            print("  taken: " + text)
+        except ValueError:
+            refused += 1
+    check(refused == len(bad), "mod settings: %d wrong files are refused with a reason" % refused)
+    check(modsettings.is_ours(good) and not modsettings.is_ours('{"speed": 3}'), "a settings.json of a mod's own kind is left alone")
 
 
 def real(romfs):
@@ -1504,7 +1544,7 @@ def examples(romfs, tmp):
             run("compile", tmp / (src.name + ".ltdlmod"), "--into", tmp / "ex")
         built = next(p.parent for p in (tmp / "ex").glob("*/mod.json") if json.loads(p.read_text(encoding="utf-8"))["compiledFrom"]["file"] == src.name + ".ltdlmod")
         check((built / ltdkit.PLUGIN).is_file() or not (src / "code").is_dir(), "%s: builds from its package" % src.name)
-        check(("Needs LTDSDK" in json.loads(zipfile.ZipFile(tmp / (src.name + ".ltdlmod")).read("mod.json"))["description"]) == (src.name in ("free-mii-parts", "code-probe", "own-accessories", "own-gifts")), "%s: says what it needs" % src.name)
+        check(("Needs LTDSDK" in json.loads(zipfile.ZipFile(tmp / (src.name + ".ltdlmod")).read("mod.json"))["description"]) == (src.name in ("free-mii-parts", "code-probe", "own-accessories", "own-gifts", "own-dreams", "own-page", "questions-and-events")), "%s: says what it needs" % src.name)
 
 
 def refused(fn, *a):
@@ -1578,6 +1618,63 @@ def mii_look():
     check(len(miilook.COMMON) == 100 and miilook.nearest(0xFFFFFF) == 99 and miilook.nearest(0x010101) == 8, "the game's 100 colours")
 
 
+def synthetic_library():
+    """ltdsdk.py without a game: what it writes for the commands, and what it refuses."""
+    import ltdsdk
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        mod = ltdsdk.Mod("My mod", author="Me", folder=tmp)
+        mod.food("Pizza", "PizzaRoll", title="pizza roll", price=450)
+        mod.setting("loud", "toggle", "Loud", default=True)
+        mod.when("marry", say='{mii} and {other}: "love"?\nYes', money=5000)
+        mod.when("new day", ask="Motto?", examples=["a", "b"], keep="motto", once=True, say="[[motto]]")
+        src = tmp / "src"
+        src.mkdir()
+        mod._write(src)
+        steps = json.loads((src / "recipe.json").read_text(encoding="utf-8"))["steps"]
+        check(steps == [{"do": "food clone", "source": "Pizza", "as": "PizzaRoll", "title": "pizza roll", "price": 450}, {"do": "code build"}], "library: the same recipe as the commands")
+        c = (src / "code" / "src" / "ltdsdk_events.c").read_text(encoding="utf-8")
+        check(r'{mii} and {other}: \"love\"\077\nYes' in c and "ltd_on(LTD_MARRY, event0)" in c and "!*answer && ltd_type(" in c, "library: events as C code")
+        check(json.loads((src / "settings.json").read_text(encoding="utf-8"))["settings"][0]["id"] == "loud", "library: settings")
+        mod.dream("Nap", [{"seconds": 2, "do": [{"mii": "others", "say": {"en": "Shh", "de": "Pst"}, "size": 2}]}], miis=3, prize="PizzaRoll")
+        (tmp / "src2").mkdir()
+        mod._write(tmp / "src2")
+        do = [s["do"] for s in json.loads((tmp / "src2/recipe.json").read_text(encoding="utf-8"))["steps"]]
+        check(do == ["food clone", "dream build", "code build"] and json.loads((tmp / "src2/dreams/Nap.json").read_text(encoding="utf-8"))["miis"] == 3, "library: a dream, after its prize")
+        page = mod.page("Weather", keys="zl + R")
+        page.tab("Sky")
+        page.switch("Rain", keep="rain", on=True)
+        page.choice("Season", keep="season", answers=["Spring", 'The "best"'], first='The "best"')
+        page.tab("Now")
+        page.text("Name", keep="storm", first="Sunny")
+        page.button("Report", "Show", say="[[storm]]?", money=-100)
+        page.tab("Empty")
+        mod.when("new day", say="Rain!", only_if={"rain": "on"})
+        (tmp / "src3").mkdir()
+        mod._write(tmp / "src3")
+        steps = json.loads((tmp / "src3/recipe.json").read_text(encoding="utf-8"))["steps"]
+        c = (tmp / "src3/code/src/ltdsdk_events.c").read_text(encoding="utf-8")
+        check(steps[-2:] == [{"do": "page add", "page": "MymodPage"}, {"do": "code build"}] and ltdkit.pages.NAME.match("MymodPage"), "library: a page is a step of its own")
+        check('ltd_on_keys(LTD_KEY_ZL | LTD_KEY_R, page0, 0)' in c and c.count("ltd_page_tab(") == 3 and 'ltd_remembered(0, key, "The \\"best\\"")' in c
+              and "if (what == v3) { ltd_say(" in c and 'if (strcmp(kept("rain"), "on") != 0) return;' in c, "library: a page as C code")
+        faces = ltdkit.dreams.FACES
+        check(len(faces) == len(set(faces)) == 75 and faces[4] == "Smile", "dreams: the faces")
+        ltdkit.dreams.check({"dream": "Short", "chance": 100000, "scenes": [{"do": [{"mii": 0, "say": "Hi"}]}]})      # what the guide says for trying a dream
+        check(True, "dreams: a very big chance")
+        for wrong in (lambda: mod.when("mary", say="x"), lambda: mod.when("new day", say="{mii}"), lambda: mod.when("birthday", say="{other}"), lambda: mod.when("birthday", ask="x"),
+                      lambda: mod.dream("Two words", [{}]), lambda: mod.dream("Short", []), lambda: mod.dream("Short", [{"do": [{"mii": 1, "say": "no such Mii"}]}]),
+                      lambda: mod.dream("Short", [{"do": [{"face": "Happy"}]}]), lambda: mod.dream("Short", [{"do": [{"turn": 90}]}]), lambda: mod.dream("Short", [{"seconds": "two"}]),
+                      lambda: mod.step("text build", "x"), lambda: mod.code("no.c"), lambda: mod.page("X", keys="L+Q"),
+                      lambda: page.switch("Again", keep="rain"), lambda: page.switch("X", keep="two words"), lambda: page.button("X", "X"), lambda: page.choice("X", keep="x", answers=range(13)),
+                      lambda: mod.page("X").choice("X", keep="x", answers=["a"], first="b"), lambda: [page.switch("X", keep="k%d" % i) for i in range(7)], lambda: mod.sign("no.png", "ClothHeadwearNo"), lambda: ltdsdk.Mod("!")):
+            try:
+                wrong()
+            except ltdsdk.ModError:
+                continue
+            raise Failed("FAIL: library: it took something wrong")
+        check(True, "library: mistakes are refused")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--romfs")
@@ -1592,6 +1689,7 @@ def main():
     synthetic()
     ltdlmod_patches()
     merge_checks()
+    mod_settings_checks()
     synthetic_data()
     synthetic_textures()
     synthetic_sound()
@@ -1600,6 +1698,7 @@ def main():
     synthetic_walls()
     synthetic_fonts()
     synthetic_models()
+    synthetic_library()
     mii_files()
     mii_look()
     if not a.synthetic_only:

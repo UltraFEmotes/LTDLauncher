@@ -20,6 +20,11 @@ KEYBOARD = -1
 
 
 # ---------------------------------------------------------------- the line to the game's controller code
+def soon(fn, *args):
+    """Runs fn in the window's loop. Not as an idle job: on a slow computer the moving background keeps those waiting forever."""
+    GLib.idle_add(fn, *args, priority=GLib.PRIORITY_DEFAULT)
+
+
 class Link:
     """What the controller part says, taken in line by line; `said(what, parts)` after each whole message."""
     def __init__(self, said=None, command=None, env=None, cwd=None):
@@ -32,9 +37,9 @@ class Link:
     def listen(self):
         for line in self.process.stdout:
             if line.startswith("@"):
-                GLib.idle_add(self.tell, line)
+                soon(self.tell, line)
         self.process.wait()
-        GLib.idle_add(self.tell, "@gone")
+        soon(self.tell, "@gone")
 
     def tell(self, line):
         if not self.closed:
@@ -495,7 +500,8 @@ class Controls:
         self.art = PadPicture(self.ask, ui.Look, ui.texture)
         self.rumble = ui.Puff("Test rumble", lambda: self.say("rumble %d" % self.shown), width=140)
         self.first = ui.Puff("Make it player 1", lambda: self.say("player %d 0" % self.shown), width=170)
-        head = ui.box(ui.box(ui.label("Controls", "cardtitle"), self.status, hexpand=True, valign=ui.CENTER), ui.Puff("Connect a controller", lambda: self.help.set_visible(not self.help.get_visible()), width=212), across=True, gap=12)
+        head = ui.box(ui.box(ui.label("Controls", "cardtitle"), self.status, hexpand=True, valign=ui.CENTER), ui.Puff("Connect a controller", lambda: self.help.set_visible(not self.help.get_visible()), width=212),
+                      ui.Puff("Open controllers.ini", lambda: launcher.open_path(core.CONTROLS), "small", side=13, tip="Stick dead zones, trigger points and rumble strength"), across=True, gap=12)
         middle = ui.box(self.side(LEFT), self.art, self.side(RIGHT), across=True, gap=14)
         self.card = ui.box(self.chips, self.prompt, middle, ui.box(ui.Puff("Back to normal", self.reset, width=160), self.rumble, self.first, across=True, gap=8, halign=ui.CENTER, margin_top=12), classes=["card"])
         self.view = ui.page(ui.box(ui.box(head, self.help, classes=["card"]), self.card, gap=10, margin_top=6, margin_bottom=8), 960)
@@ -536,7 +542,7 @@ class Controls:
             self.link = self.launcher.walk.give()
             if self.link:
                 self.link.said = self.told
-                GLib.idle_add(lambda: self.link and self.told("pads", []) and False)
+                soon(lambda: self.link and self.told("pads", []) and False)
             else:
                 self.link = Link(self.told, *self.start())
             self.status.set_label("Changes work in the running game right away." if core.game_running() else "Plugged in controllers show up by themselves.")

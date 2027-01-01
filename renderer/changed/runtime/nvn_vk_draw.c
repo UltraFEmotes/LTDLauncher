@@ -179,7 +179,7 @@ typedef struct { int block; uint64_t off, size; void *map; VkDeviceMemory mem; }
 typedef struct { VkDeviceMemory mem; uint64_t size; void *map; uint32_t type; int cls, nfree, used; struct { uint64_t off, size; } fr[512]; } VBlock;
 static VBlock *g_blk[2048];
 static int g_nblk;
-static LONG64 g_mem_total, g_mem_leak;
+static LONG64 g_mem_total, g_mem_leak, g_blk_back;
 /* LTD 2026-12-19 (LTD_VK_MEM_SPILL=1, OFF by default; the launcher's fixed host turns it on): on an integrated GPU the
  * device-local heap is a fixed slice of system RAM (Vega 8: 2.75 GB, driver budget 2.61 GB). A big island (69 Miis) made
  * this renderer take 2.9 GB of it and the driver failed a submit with VK_ERROR_OUT_OF_DEVICE_MEMORY (owner's sessions
@@ -274,7 +274,13 @@ static void vmem_free(VMem m) {
     if (m.block < 0) return;
     VBlock *k = g_blk[m.block];
     g_mem_live -= (LONG64)m.size;
-    if (--k->used == 0 && k->cls >= 100) { vkFreeMemory(V.device, k->mem, NULL); g_mem_total -= (LONG64)k->size; g_heap_used[D.mp.memoryTypes[k->type].heapIndex] -= (LONG64)k->size; free(k); g_blk[m.block] = NULL; return; }
+    int spare = 0;                       /* LTDSDK: an empty 64 MB block goes back too, as long as another empty one of its kind waits (they were kept for good) */
+    if (--k->used == 0 && k->cls < 100) {
+        for (int b = 0; b < g_nblk && !spare; b++) spare = g_blk[b] && b != m.block && !g_blk[b]->used && g_blk[b]->type == k->type && g_blk[b]->cls == k->cls;
+        if (!spare) { k->nfree = 1; k->fr[0].off = 0; k->fr[0].size = k->size; return; }
+        g_blk_back++;
+    }
+    if (k->used == 0) { vkFreeMemory(V.device, k->mem, NULL); g_mem_total -= (LONG64)k->size; g_heap_used[D.mp.memoryTypes[k->type].heapIndex] -= (LONG64)k->size; free(k); g_blk[m.block] = NULL; return; }
     int i = 0;
     while (i < k->nfree && k->fr[i].off < m.off) i++;
     if (i > 0 && k->fr[i - 1].off + k->fr[i - 1].size == m.off) { k->fr[i - 1].size += m.size; if (i < k->nfree && k->fr[i].off == m.off + m.size) { k->fr[i - 1].size += k->fr[i].size; memmove(&k->fr[i], &k->fr[i + 1], sizeof k->fr[0] * (size_t)(k->nfree - i - 1)); k->nfree--; } return; }
@@ -857,6 +863,58 @@ static VTex *vpool_take(const VkImageCreateInfo *ci, const VTex *want, const Tex
     if (*same) g_vpool_same++; else g_vpool_other++;
     g_vpool[at] = g_vpool[--g_vpool_n];
     return o;
+}
+/* LTD 2027-01-01: nearly out of memory. The launcher starts the game on a Mac with a limit, so that a full memory ends the game and
+ * not the whole Mac; macOS ends it without a word. Looked at twice a second: with less than 500 MB left what is only kept to be
+ * quick goes back; with less than 250 MB the game's own save is asked for until one is through, and the player is told once.
+ * LTD_MEM_TEST=<frame>:<MB> (test, every system): from that frame on, so much is said to be left. */
+int tomo_save_count(void), tomo_save_running(void), tomo_save_soon(void);
+static DWORD WINAPI mem_guard_tell(LPVOID arg) {
+    (void)arg;
+    MessageBoxA(NULL, "The game has almost no memory left. Your island was just saved.\n\nPlease close the game and visit your island again to go on.", "LTDLauncher", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+    return 0;
+}
+static void mem_guard(long long frame) {
+    static long long test_at = -1, test_mb, freed_at = -100000, saved_at = -100000;
+    static int asked, count0, told;
+    if (test_at < 0) { const char *e = getenv("LTD_MEM_TEST"); test_at = 0; if (e && sscanf(e, "%lld:%lld", &test_at, &test_mb) != 2) test_at = 0; }
+    long long room = 0;
+    int known = 0;
+#ifdef __APPLE__
+    int mac_memory_room(long long *mb); void mac_memory_relief(void);
+    known = mac_memory_room(&room);
+#endif
+    if (test_at > 0 && frame >= test_at) { room = test_mb; known = 1; }
+    if (!known) return;
+    if (asked) {                                     /* a save was asked for: through when the count went up and nothing is being written */
+        if (tomo_save_count() == count0) {
+            if (frame % 600 == 0) { void tomo_save_why(char *out, size_t n); char why[120]; tomo_save_why(why, sizeof why); printf("ltd_mem: frame %lld: %lld MB left, still waiting for a moment to save (%s)\n", frame, room, why); fflush(stdout); }
+            tomo_save_soon();
+            return;
+        }
+        if (tomo_save_running()) return;
+        asked = 0; saved_at = frame;
+        printf("ltd_mem: frame %lld: %lld MB left, the island is saved\n", frame, room); fflush(stdout);
+        const char *off = getenv("SSBU_ERROR_DIALOG");
+        if (!told && ((off && off[0] == '1') || (!off && !getenv("SSBU_SEQ") && !getenv("SSBU_PLAY") && !getenv("SSBU_PRESS") && !getenv("SSBU_SCRIPT")))) {
+            HANDLE h = CreateThread(NULL, 0, mem_guard_tell, NULL, 0, NULL);
+            if (h) CloseHandle(h);
+        }
+        told = 1;
+        return;
+    }
+    if (room >= 500) return;
+    if (frame - freed_at >= 600) {
+        const int n = g_vpool_n;
+        while (g_vpool_n) garbage_add(g_vpool[--g_vpool_n].vt);
+#ifdef __APPLE__
+        mac_memory_relief();
+#endif
+        freed_at = frame;
+        printf("ltd_mem: frame %lld: only %lld MB left: %d spare pictures go back\n", frame, room, n); fflush(stdout);
+        return;                                      /* the next look says whether it helped */
+    }
+    if (room < 250 && frame - saved_at >= 7200) { count0 = tomo_save_count(); asked = 1; tomo_save_soon(); printf("ltd_mem: frame %lld: only %lld MB left: asking the game to save\n", frame, room); fflush(stdout); }
 }
 static void vpool_age(void) {                         /* after a present */
     long long now = nvn_front_frame_next();
@@ -1603,20 +1661,25 @@ static void present_progress(float frac);          /* session 11: the held loadi
 static LONG64 g_ovl_presents, g_ovl_frames;        /* extra presents of a held loading screen; normal frames drawn with the thin bar */
 static int holdlog_on(void);
 Tex *volatile g_vk_ahead_tex;
+static Tex *g_ahead_done;                          /* the newest record already looked at */
+void nvn_vk_tex_unlink(const Tex *t, Tex *older) { if (g_ahead_done == t) g_ahead_done = older; }
+int nvn_vk_tex_held(const Tex *t) {
+    for (int i = 0; i < 8; i++) if (R.col[i].tex == t) return 1;
+    return R.depth.tex == t || wintex_is(t);
+}
 static void tex_ahead(LONG64 frame) {
     static int on = -1;
-    static Tex *done_head;
     static LONG64 fq;
     if (on < 0) { const char *e = getenv("SSBU_VK_TEXAHEAD"); LARGE_INTEGER f; QueryPerformanceFrequency(&f); fq = f.QuadPart; on = !(e && !atoi(e)); }
     if (!on) return;
     Tex *head = nvn_front_tex_first();
-    if (head == done_head) return;
+    if (head == g_ahead_done) return;
     int fr = fight_recent();
     LONG64 t0 = tk(), budget = fq * (fr ? 1 : 4) / 1000;
     int pending = 0, taken = 0;
     Tex *oldest_pending = NULL;                    /* everything older than it is done: the next walk stops there */
     g_ta_inside = 1;
-    for (Tex *t = head; t && t != done_head; t = t->all_next) {
+    for (Tex *t = head; t && t != g_ahead_done; t = t->all_next) {
         Fmt f;
         if (t->ahead_seen < 0) continue;
         if (t->vk || t->dead) { t->ahead_seen = -1; continue; }
@@ -1652,7 +1715,7 @@ static void tex_ahead(LONG64 frame) {
     LONG64 d = tk() - t0;
     g_ta_tk += d; if (d > g_ta_max_tk) g_ta_max_tk = d;
     if (d * 1000 > 6 * fq && holdlog_on()) { static int nl; if (nl++ < 100) printf("nvn_vk_tex: frame %lld (%s): %d textures made ahead after the present in %.1f ms\n", (long long)frame, fr ? "in or near a fight" : "far from a fight", taken, (double)d * 1000.0 / (double)fq); }
-    done_head = !pending ? head : oldest_pending->all_next;      /* (NULL: walk to the end) */
+    g_ahead_done = !pending ? head : oldest_pending->all_next;      /* (NULL: walk to the end) */
 }
 /* tex_view_obj's rules: the effective view of `t` through `v`. */
 static void eview_of(Tex *t, VTex *vt, const View *v, EView *e) {
@@ -5721,11 +5784,18 @@ swap: ;
                (long long)R.flushes, (long long)R.ring_wraps, (long long)R.feedback, (long long)g_fb_sync_barriers, (long long)(g_mem_total >> 20));
     if (frame % 600 == 0) ltdp_report();
     if (frame % 600 == 0) {                              /* LTD 2026-12-19: where the blocks are and how full (spill switch: LTD_VK_MEM_SPILL) */
-        printf("ltd_mem: frame %lld: blocks %lld MB, in use %lld MB, lost to full free lists %lld MB, spilled blocks %lld; by heap:", (long long)frame, (long long)(g_mem_total >> 20),
-               (long long)(g_mem_live >> 20), (long long)(g_mem_leak >> 20), (long long)g_spill_blocks);
+        long long tm, tr, tz, lm;
+        nvn_front_tex_records(&tm, &tr, &tz, &lm);
+        printf("ltd_mem: frame %lld: texture records %lld (%lld resting), given out again %lld times; command lists %lld MB\n", (long long)frame, tm, tz, tr, lm);
+        printf("ltd_mem: frame %lld: blocks %lld MB, in use %lld MB, lost to full free lists %lld MB, spilled blocks %lld, empty blocks given back %lld; by heap:", (long long)frame, (long long)(g_mem_total >> 20),
+               (long long)(g_mem_live >> 20), (long long)(g_mem_leak >> 20), (long long)g_spill_blocks, (long long)g_blk_back);
         for (uint32_t h = 0; h < D.mp.memoryHeapCount; h++) printf(" %u%s %lld MB", h, D.mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT ? "(device-local)" : "", (long long)(g_heap_used[h] >> 20));
         printf("\n");
     }
+#ifdef __APPLE__
+    if (frame % 1200 == 0) { void mac_memory_report(long long frame); mac_memory_report((long long)frame); }
+#endif
+    if (frame % 30 == 0) mem_guard((long long)frame);
     if (frame % 600 == 0) printf("nvn_vk: image pool at frame %lld: %lld taken over the same memory, %lld from other memory, %d waiting\n", (long long)frame, (long long)g_vpool_same, (long long)g_vpool_other, g_vpool_n);
     if (frame % 600 == 0 && R.dispatches) {
         LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);

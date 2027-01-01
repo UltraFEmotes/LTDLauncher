@@ -1,6 +1,6 @@
 # Controls
 
-The **Controls** page in the launcher connects your controller and lets you change every button and key. No files to edit.
+The **Controls** page in the launcher (**Settings > Controls**) connects your controller and lets you change every button and key. No files to edit.
 
 ## Change a button
 
@@ -58,4 +58,4 @@ This works on the **Controls** page too. When it asks for a new button, the next
 
 ## Fine tuning
 
-Dead zones, trigger points and rumble strength are in `controllers.ini`. Open it with **Settings > Controls > Open controllers.ini**. The file explains itself, and the game reads a change within a second.
+Dead zones, trigger points and rumble strength are in `controllers.ini`. Open it with **Open controllers.ini** at the top of the page. The file explains itself, and the game reads a change within a second.

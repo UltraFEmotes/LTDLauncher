@@ -15,7 +15,8 @@ typedef struct { uint16_t internal, format, type; uint8_t bpb, bw, bh, kind; } F
 /* Small state objects and builders keep their contents in the guest's own memory (the game copies them
  * around freely); textures, programs, command buffers, pools and windows keep a pointer to a host struct
  * at +0 and a tag at +8. Host structs of textures and programs are never freed (recorded command lists
- * and pool entries may still name them); they are only marked dead. */
+ * and pool entries may still name them); they are only marked dead. A dead texture's struct is used again after a long rest
+ * (Vulkan only, nvn_gl.c tex_rest); a texture's `gen` stands at +12 of the guest object as well, so an old object never finds the new texture. */
 enum { K_TEX = 0x5854564e, K_PROG = 0x5250564e, K_CMD = 0x4443564e, K_TPOOL = 0x5054564e, K_SPOOL = 0x5053564e, K_WIN = 0x4e57564e };
 enum { K_SYNC = 0x5953564e, K_QUEUE = 0x5551564e };
 
@@ -41,7 +42,10 @@ typedef struct Tex {
     uint64_t guest;                        /* the NVNtexture */
     size_t storage, data_size;
     int glevels, dirty, uploaded, gpu_written, label_dirty;
-    struct Tex *all_next;                  /* every texture ever made (g_all_tex) */
+    struct Tex *all_next;                  /* every texture record in use or resting (g_all_tex) */
+    struct Tex *all_prev;                  /* the one made after it; NULL: the newest */
+    void *reg_tp; uint32_t reg_id[4], reg_n;      /* the texture pool that names it, and the last entries it was registered at */
+    uint32_t gen;                          /* how often this record was given out (nvn_gl.c tex_record) */
     uint64_t hash;
     uint64_t ww_seen; int ww_hashed;       /* write-watch stamp seen at the last look; hash is a full hash (see ww_newest) */
     int ww_marked;                         /* its memory is in the write-watch scan's chunks (tex_ww_newest) */
@@ -70,7 +74,11 @@ typedef struct Tex {
     uint64_t *stripes; uint8_t stripe_k;   /* tex_stripes_changed: a large linear texture, the hash of each part of its rows; the part to look at next */
     int up_y, up_h;                        /* ... the rows to upload (up_h 0: all of it) */
 } Tex;
-Tex *nvn_front_tex_first(void);            /* the newest texture record; ->all_next = the one made before it (records are never freed) */
+Tex *nvn_front_tex_first(void);            /* the newest texture record; ->all_next = the one made before it (render thread only: records are used again, nvn_gl.c tex_rest) */
+void nvn_front_tex_records(long long *made, long long *reused, long long *resting, long long *lists_mb);      /* for the ltd_mem line */
+void nvn_vk_tex_unlink(const Tex *t, Tex *older);      /* t leaves the list: nvn_vk_draw.c tex_ahead must not wait for it */
+int nvn_front_tex_is_window(const Tex *t);
+int nvn_vk_tex_held(const Tex *t);                     /* the renderer keeps this record's address (window pictures, bound targets) */
 typedef struct { Tex *tex; View view; } TexPoolEnt;
 typedef struct { int count; TexPoolEnt *e; uint64_t mempool, offset; } TexPool;
 typedef struct { int count; SamplerParams *e; uint8_t *used; uint64_t mempool, offset; } SamplerPool;

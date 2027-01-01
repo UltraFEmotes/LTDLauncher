@@ -25,6 +25,10 @@ And copies of menu pieces: `{"do": "layout clone", "source": "L_BtnGlobal_02", "
 
 Goods and quirks: `{"do": "goods clone", "source": "Guitar", "as": "CatGuitar", "say": ["Meow!", "One more!"]}` and `{"do": "quirk clone", "source": "VoiceLoud", "as": "BritishAccent", "accent": "british"}`.
 
+Dreams: `{"do": "dream build", "dir": "dreams"}`, after the steps that make their prizes.
+
+A menu page that your code fills: `{"do": "page add", "page": "WeatherPage"}`.
+
 Newer steps and options: `{"do": "place play", "key": "FacilityMyShop"}`, `"shop"` and `"code"` for `place clone`, `"resize": true` and `"format": "ASTC_4x4"` for `tex build`, and `"lang": "all"` for `text build`, which puts your text into all 13 languages.
 
 `sdk-tools/examples/own-buildings/recipe.json` uses most of them.

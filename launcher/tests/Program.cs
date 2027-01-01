@@ -122,6 +122,41 @@ var recovery = manager.RestoreSelection();
 Require(recovery.Unreadable && recovery.Ids.Length == 0 && manager.Scan().Available.Count == 3,
     "corrupt saved choices recover safely without hiding valid packages");
 manager.WriteSelection(["demo.code","demo.assets"]);
+{   // v0.3.3: a mod's settings (the same cases as in sdk-tools/test_formats.py)
+    var own = ModSettings.Parse("""{"settings":[{"id":"weather","type":"multi","name":"Weather","options":["Rain","Snow","Fog"],"default":["Fog","Snow"]},{"id":"when","type":"choice","options":["Day","Night"]},{"id":"amount","type":"slider","min":-5,"max":10,"step":4,"default":3},{"id":"sound","type":"toggle","default":true},{"id":"sky","type":"color","default":"#8fb8d8"},{"id":"say","type":"text","max":5,"default":"Hi"}]}""")!;
+    var none = new Dictionary<string, string>();
+    Require(ModSettings.ValuesText(own, none) == "weather=Snow|Fog\nwhen=Day\namount=3\nsound=on\nsky=#8FB8D8\nsay=Hi\n" && own[0].Name == "Weather" && own[1].Name == "when", "mod settings: the defaults, in the author's words");
+    Require(ModSettings.ValuesText(own, new Dictionary<string, string> { ["weather"] = "Fog|Rain", ["when"] = "Never", ["amount"] = "99", ["sound"] = "off", ["sky"] = "#zz0000", ["say"] = " a\nb=c|d " }) == "weather=Rain|Fog\nwhen=Day\namount=10\nsound=off\nsky=#8FB8D8\nsay=a b=c\n", "mod settings: a choice that does not fit gives the default, one text stays one line");
+    string[] bad = ["""{"settings":[]}""",
+        """{"settings":[{"id":"a b","type":"toggle"}]}""",
+        """{"settings":[{"id":"a","type":"toggle"},{"id":"A","type":"toggle"}]}""",
+        """{"settings":[{"id":"a","type":"wheel"}]}""",
+        """{"settings":[{"id":"a","type":"choice","options":["x"]}]}""",
+        """{"settings":[{"id":"a","type":"choice","options":["x","y"],"default":"z"}]}""",
+        """{"settings":[{"id":"a","type":"multi","options":["x|y"]}]}""",
+        """{"settings":[{"id":"a","type":"slider","min":5,"max":5}]}""",
+        """{"settings":[{"id":"a","type":"slider","min":0,"max":10,"step":3,"default":4}]}""",
+        """{"settings":[{"id":"a","type":"slider","max":1.5}]}""",
+        """{"settings":[{"id":"a","type":"text","max":3,"default":"long"}]}""",
+        """{"settings":[{"id":"a","type":"color","default":"red"}]}""",
+        """{"settings":[{"id":"a","type":"toggle","default":"yes"}]}""",
+        """[1]""",
+        """nope"""];
+    Require(bad.All(b => ModSettings.Parse(b) is null), "mod settings: wrong files are refused");
+    var code = manager.Scan().Available.Single(m => m.Manifest.Id == "demo.code");
+    File.WriteAllText(Path.Combine(code.Folder, "settings.json"), """{"settings":[{"id":"weather","type":"multi","name":"Weather","options":["Rain","Snow","Fog"],"default":["Fog","Snow"]},{"id":"when","type":"choice","options":["Day","Night"]},{"id":"amount","type":"slider","min":-5,"max":10,"step":4,"default":3},{"id":"sound","type":"toggle","default":true},{"id":"sky","type":"color","default":"#8fb8d8"},{"id":"say","type":"text","max":5,"default":"Hi"}]}""");
+    var fromFolder = ModSettings.Of(code.Folder);
+    ModSettings.Write(manager.Data, "demo.code", fromFolder, new Dictionary<string, string> { ["weather"] = "", ["amount"] = "7" });
+    Require(ModSettings.Read(manager.Data, "demo.code", fromFolder) is var kept && kept["weather"] == "" && kept["amount"] == "7" && kept["say"] == "Hi", "mod settings: the player's choices are kept outside the mod's folder");
+    using (var stage = manager.Stage(["demo.code"], "1.0.0"))
+        Require(File.ReadAllText(Path.Combine(stage.Mods, "demo.code", "ltd-settings.txt")).StartsWith("weather=\nwhen=Day\namount=7\n"), "mod settings: a visit gives them to the mod");
+    File.WriteAllText(Path.Combine(manager.Data, "mod-settings", "demo.code.json"), "[broken");
+    Require(ModSettings.Read(manager.Data, "demo.code", fromFolder)["weather"] == "Snow|Fog", "mod settings: a damaged file gives the defaults");
+    File.WriteAllText(Path.Combine(code.Folder, "settings.json"), "{\"speed\": 3}");
+    using (var stage = manager.Stage(["demo.code"], "1.0.0"))
+        Require(ModSettings.Of(code.Folder).Count == 0 && !File.Exists(Path.Combine(stage.Mods, "demo.code", "ltd-settings.txt")) && File.Exists(Path.Combine(stage.Mods, "demo.code", "settings.json")), "a settings.json of a mod's own kind is left alone");
+    File.Delete(Path.Combine(code.Folder, "settings.json"));
+}
 string fixtureStage;
 string fixtureSave;
 using (var stage = manager.Stage(["demo.code","demo.assets"],"1.0.0"))

@@ -2065,7 +2065,45 @@ void tomo_pick_stats(double *avg, double *mx, double *raw) { *avg = g_pick_n ? g
  * is what players have always had. */
 static ImportFn g_upscale_try;
 static void upscale_try_hook(Ctx *c, void *user) { (void)user; RET(1); }
+/* LTDSDK: the font engines the game measures text with [three functions: 0x71010b6cd0 which font has a character, 0x71010b736c its
+ * width, 0x71010b758c kerning]. Each first asks nn::os::GetCurrentCoreNumber which of the four engines is this thread's, picks a
+ * font on it and asks it. On the console two threads of one core take turns; here the main thread, Prepare Thread and
+ * AppJobThreadPool0 all answer core 0 and run at once, so one could change the font between another's two steps: a font without
+ * the letter answers, then none has it and none has the stand-in either, and the game reads the empty answer (rare crash on the
+ * title screen: reading 0x4c, x1 = U+E06B). They take turns here, too. The letters are drawn with an engine of their own. */
+static ImportFn g_fe_orig[3];
+static CRITICAL_SECTION g_fe_turn;
+static void fe_turn_hook(Ctx *c, void *user) {
+    const ImportFn orig = g_fe_orig[(intptr_t)user];
+    EnterCriticalSection(&g_fe_turn);
+    orig(c);
+    LeaveCriticalSection(&g_fe_turn);
+}
+/* LTDSDK: the game's own save, asked for from outside (nvn_vk_draw.c mem_guard). Its save manager [pointer at 0x710396d0f0] looks at
+ * a request once a frame: +85 = 1 asks, +88 says why (6: after an event), and it saves when it can, on a worker thread. It sets
+ * +83 itself while a save would come at a bad moment (the request is dropped then), +82 while the timed autosave runs (not on the
+ * title screen), +2380 is not 0 while it saves, +2384 counts the saves. */
+static uint64_t save_manager(void) { return g_main.text_size == 0x25ce6a0 ? rd64(0x710396d0f0ull) : 0; }
+int tomo_save_count(void) { const uint64_t m = save_manager(); return m ? (int)rd32(m + 2384) : 0; }
+int tomo_save_running(void) { const uint64_t m = save_manager(); return m && rd32(m + 2380) != 0; }
+void tomo_save_why(char *out, size_t n) {           /* for the log: what a save is waiting for */
+    const uint64_t m = save_manager();
+    if (!m) snprintf(out, n, "no save manager"); else snprintf(out, n, "timed autosave %d, not now %d, asked %d, saving %d, saves %d", rd8(m + 82), rd8(m + 83), rd8(m + 85), (int)rd32(m + 2380), (int)rd32(m + 2384));
+}
+int tomo_save_soon(void) {                          /* 0: not now, ask again later */
+    const uint64_t m = save_manager();
+    if (!m || !rd8(m + 82) || rd8(m + 83) || rd32(m + 2380)) return 0;
+    wr32(m + 88, 6);
+    MemoryBarrier();
+    wr8(m + 85, 1);
+    return 1;
+}
 static void rate_install(void) {
+    if (g_main.text_size == 0x25ce6a0) {
+        static const uint64_t at[3] = {0x71010b6cd0ull, 0x71010b736cull, 0x71010b758cull};
+        InitializeCriticalSection(&g_fe_turn);
+        for (int i = 0; i < 3; i++) if (!hook_install(at[i], fe_turn_hook, (void *)(intptr_t)i, &g_fe_orig[i])) printf("tomo: the font engines' turns: hook %d is not installed%c", i, 10);
+    }
     if (!tomo_hook(0x710028b2b8ull, rate_pick_hook, &g_rate_pick)) printf("display: the frame-rate pick hook is not installed (the game judges its frame time with the refresh wait in it)%c", 10);
     if (!tomo_hook(0x7100ab7090ull, upscale_try_hook, &g_upscale_try)) printf("tomo: the face paint upscaler hook is not installed (opening the canvas takes a long time)%c", 10);
 }

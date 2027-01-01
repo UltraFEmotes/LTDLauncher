@@ -1,0 +1,10 @@
+{
+  "id": "QuestionsAndEvents",
+  "name": "Questions and events",
+  "version": "1.0.0",
+  "gameVersion": "1.0.0",
+  "author": "WeirdMM",
+  "description": "Your island gets a motto, new Miis tell you their favorite color, and weddings pay off.",
+  "kind": "native",
+  "entryPoint": "plugin.dll"
+}

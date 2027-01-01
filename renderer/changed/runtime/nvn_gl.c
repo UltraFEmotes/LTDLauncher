@@ -549,7 +549,12 @@ static int vfmt_get(int nf, int *size, GLenum *type, int *norm, int *integer) {
  * around freely); textures, programs, command buffers, pools and windows keep a pointer to a host struct
  * at +0 and a tag at +8. Host structs of textures and programs are never freed (recorded command lists
  * and pool entries may still name them); they are only marked dead. */
-static void *hobj(uint64_t g, uint32_t kind) { return g && rd32(g + 8) == kind ? P(rd64(g)) : NULL; }
+static void *hobj(uint64_t g, uint32_t kind) {
+    if (!g || rd32(g + 8) != kind) return NULL;
+    void *p = P(rd64(g));
+    if (kind == K_TEX && rd32(g + 12) != ((const Tex *)p)->gen) return NULL;      /* a copy of an object whose texture is long gone: its record belongs to another one now */
+    return p;
+}
 static void *hnew(uint64_t g, uint32_t kind, size_t size) {
     void *p = calloc(1, size);
     wr64(g, (uint64_t)(uintptr_t)p);
@@ -561,7 +566,7 @@ static void *hnew(uint64_t g, uint32_t kind, size_t size) {
  * nvn_front.h (seam step S1) */
 
 static SRWLOCK g_pool_lock = SRWLOCK_INIT;
-static Tex *volatile g_all_tex;            /* every texture, newest first (never unlinked: host records of textures are not freed) */
+static Tex *volatile g_all_tex;            /* every texture, newest first (tex_rest_sweep takes old dead ones out) */
 /* PR #30 (v1Ta44): flush notifications query only live texture ranges. History remains intact for renderer references and
  * prewarming. Sorted starts plus prefix maxima include overlapping/aliased textures without scanning every historical record. */
 typedef struct { Tex *tex; uint64_t begin, end, prefix_end; } TexRange;
@@ -4819,7 +4824,7 @@ static void alias_pull(Tex *t) {
 }
 /* The same rules for the Vulkan back end (nvn_vk_draw.c alias_*): the scan of the textures over the same memory is here, the
  * copy of one image into another is the back end's. */
-void nvn_front_rt_note(Tex *t) { rt_alias_note(t); }
+void nvn_front_rt_note(Tex *t) { if (t->gone) t->last_bind = g_st.frames; rt_alias_note(t); }
 /* the newest render target of t's shape over its memory drawn after `after`, with an image of its own; same_rw: also t's rw */
 Tex *nvn_front_alias_newest(Tex *t, long long after, int same_rw) {
     if (!t->mem || !t->storage) return NULL;
@@ -8876,8 +8881,79 @@ static void texb_get_depth(Ctx *c) { RET(TB->depth); }
 static void texb_get_levels(Ctx *c) { RET(TB->levels); }
 static void texb_get_samples(Ctx *c) { RET(TB->samples); }
 
+/* LTD 2027-01-01: texture records are used again. Tomodachi Life makes its temporary render targets anew every frame, about 13
+ * textures, and the 456 bytes of each were kept for good: 24 MB a minute (337,000 records after 12 minutes on an island with
+ * residents), on top of what the game needs, until a Mac with 8 GB closed the game. Now a finalized texture's record rests for
+ * 1800 frames after its picture was dropped, and is given out again if nothing names it: no texture pool entry, no window,
+ * not bound, not drawn with or into since. It never goes back to the heap, so a pointer kept too long meets a texture, not
+ * freed memory. Render thread: tex_rest, tex_rest_sweep. LTD_TEX_REUSE=0: every record is kept, as before. */
+static int tex_rest_frames(void) { static int n; if (!n) { const char *e = getenv("LTD_TEX_REST"); n = e && atoi(e) > 0 ? atoi(e) : 1800; } return n; }      /* LTD_TEX_REST=<frames>: test */
+typedef struct { Tex *t; long long frame; } TexRest;
+static TexRest *g_rest;
+static size_t g_rest_at, g_rest_n, g_rest_cap;          /* a ring: the oldest at g_rest_at */
+static SRWLOCK g_spare_tex_lock = SRWLOCK_INIT;
+static Tex *g_spare_tex;                                /* ready to be given out, linked by all_next */
+static volatile LONG64 g_tex_made, g_tex_reused;
+static int tex_reuse_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("LTD_TEX_REUSE"); on = !(e && !atoi(e)); } return on && g_rb == &rb_vk && !g_tex_range_fallback; }
+static Tex *tex_record(uint64_t guest) {
+    AcquireSRWLockExclusive(&g_spare_tex_lock);
+    Tex *t = g_spare_tex;
+    if (t) g_spare_tex = t->all_next;
+    ReleaseSRWLockExclusive(&g_spare_tex_lock);
+    uint32_t gen = 1;
+    if (t) { gen = t->gen + 1; memset(t, 0, sizeof *t); InterlockedIncrement64(&g_tex_reused); }
+    else { t = calloc(1, sizeof *t); InterlockedIncrement64(&g_tex_made); }
+    t->gen = gen;
+    wr64(guest, (uint64_t)(uintptr_t)t);
+    wr32(guest + 12, gen);
+    wr32(guest + 8, K_TEX);
+    return t;
+}
+static void tex_rest(Tex *t) {
+    if (g_rest_n == g_rest_cap) {
+        size_t cap = g_rest_cap ? g_rest_cap * 2 : 4096;
+        TexRest *r = malloc(cap * sizeof *r);
+        if (!r) return;                                 /* this record is kept for good, as all were */
+        for (size_t i = 0; i < g_rest_n; i++) r[i] = g_rest[(g_rest_at + i) % g_rest_cap];
+        free(g_rest); g_rest = r; g_rest_cap = cap; g_rest_at = 0;
+    }
+    TexRest *r = &g_rest[(g_rest_at + g_rest_n++) % g_rest_cap];
+    r->t = t; r->frame = g_st.frames;
+}
+static void tex_rest_sweep(void) {
+    for (int k = 0; k < 256 && g_rest_n && g_st.frames - g_rest[g_rest_at].frame >= tex_rest_frames(); k++) {
+        TexRest r = g_rest[g_rest_at];
+        Tex *t = r.t;
+        g_rest_at = (g_rest_at + 1) % g_rest_cap; g_rest_n--;
+        if (t->scratch || t->crop || t->views || t->packaged_copy) continue;      /* (OpenGL's: not made here) kept for good */
+        if (!t->vk && t->pool_refs > 0 && t->reg_tp) {  /* the game leaves the entries of finalized textures as they are; the renderer takes them as empty ones already (nvn_front_handle) */
+            TexPool *tp = t->reg_tp;
+            AcquireSRWLockExclusive(&g_pool_lock);
+            for (int i = 0; i < 4; i++) {
+                uint32_t id = t->reg_id[i];
+                if (id < (uint32_t)tp->count && tp->e[id].tex == t) { tp->e[id].tex = NULL; InterlockedDecrement(&t->pool_refs); InterlockedIncrement(&g_pool_gen); g_tgen[id & 0xfffff]++; }
+            }
+            ReleaseSRWLockExclusive(&g_pool_lock);
+        }
+        if (t->vk || t->pool_refs > 0 || t->last_bind > r.frame || !t->all_prev || nvn_front_tex_is_window(t) || nvn_vk_tex_held(t)) { tex_rest(t); continue; }
+        if (t->mem && t->storage) {                     /* the textures over the same memory that would take their texels from it */
+            uint64_t begin = (uint64_t)(uintptr_t)t->mem;
+            AcquireSRWLockShared(&g_tex_range_lock);
+            for (size_t i = tex_range_lower(begin); i < g_tex_range_count && g_tex_ranges[i].begin == begin; i++) if (g_tex_ranges[i].tex->alias_from == t) g_tex_ranges[i].tex->alias_from = NULL;
+            ReleaseSRWLockShared(&g_tex_range_lock);
+        }
+        t->all_prev->all_next = t->all_next;            /* never the newest: the game's threads only touch that end */
+        if (t->all_next) t->all_next->all_prev = t->all_prev;
+        nvn_vk_tex_unlink(t, t->all_next);
+        free(t->stripes); t->stripes = NULL;
+        AcquireSRWLockExclusive(&g_spare_tex_lock);
+        t->all_next = g_spare_tex; g_spare_tex = t;
+        ReleaseSRWLockExclusive(&g_spare_tex_lock);
+    }
+}
+void nvn_front_tex_records(long long *made, long long *reused, long long *resting, long long *lists_mb) { *made = g_tex_made; *reused = g_tex_reused; *resting = (long long)g_rest_n; *lists_mb = g_list_bytes >> 20; }
 static void tex_initialize(Ctx *c) {                   /* (texture, builder) */
-    Tex *t = hnew(A0, K_TEX, sizeof *t);
+    Tex *t = tex_record(A0);
     uint64_t mem = 0, size = 0;
     memcpy(&t->b, P(A1), sizeof t->b);
     if (t->b.pool && nvn_pool_range(t->b.pool, &mem, &size) && mem) { t->mem = (uint8_t *)P(mem) + t->b.offset; t->limit = (uint8_t *)P(mem) + size; }
@@ -8909,6 +8985,7 @@ static void tex_initialize(Ctx *c) {                   /* (texture, builder) */
     t->born = g_st.frames;
     tex_range_add(t);
     do { t->all_next = g_all_tex; } while (InterlockedCompareExchangePointer((void *volatile *)&g_all_tex, t, t->all_next) != t->all_next);
+    if (t->all_next) InterlockedExchangePointer((void *volatile *)&t->all_next->all_prev, t);      /* last: a record without it is not taken out of the list */
     RET(1);
 }
 /* Letting go on Vulkan without waiting (LTD 2026-12-26). Finalizing a texture, a buffer or a pool, and registering a texture or
@@ -9032,7 +9109,7 @@ static void job_tpool_register(void *arg) {
     InterlockedIncrement(&g_pool_gen); g_tgen[r->id & 0xfffff]++;
     AcquireSRWLockExclusive(&g_pool_lock);
     Tex *old = r->tp->e[r->id].tex;
-    if (old != r->e.tex) { if (r->e.tex) InterlockedIncrement(&r->e.tex->pool_refs); if (old) InterlockedDecrement(&old->pool_refs); }
+    if (old != r->e.tex) { if (r->e.tex) { InterlockedIncrement(&r->e.tex->pool_refs); if (!r->e.tex->reg_tp) r->e.tex->reg_tp = r->tp; if (r->e.tex->reg_tp == r->tp) r->e.tex->reg_id[r->e.tex->reg_n++ & 3] = r->id; } if (old) InterlockedDecrement(&old->pool_refs); }
     r->tp->e[r->id] = r->e;
     ReleaseSRWLockExclusive(&g_pool_lock);
 }
@@ -10521,6 +10598,7 @@ long long nvn_front_frame_end(long long draws, long long skipped, long long clea
     return (long long)frame;
 }
 void nvn_front_take_dead(void (*drop)(int kind, void *host)) {
+    if (g_rest_n) tex_rest_sweep();
     if (!g_dead_n) return;
     EnterCriticalSection(&g_dead_lock);
     int kept = 0;
@@ -10530,7 +10608,7 @@ void nvn_front_take_dead(void (*drop)(int kind, void *host)) {
             if (dt->vk && !dt->rt_tick && dt->pool_refs > 0 && dt->last_bind >= g_st.frames - 2 && g_st.frames - dt->dead_frame < 300) { g_dead[kept++] = g_dead[i]; continue; }
         }
         drop(g_dead[i].kind, g_dead[i].p);
-        if (g_dead[i].kind == K_TEX) tex_release_packaged(g_dead[i].p);
+        if (g_dead[i].kind == K_TEX) { tex_release_packaged(g_dead[i].p); if (tex_reuse_on()) tex_rest(g_dead[i].p); }
         if (g_dead[i].kind == K_PROG) { Prog *p = g_dead[i].p; for (int s = 0; s < 6; s++) { free(p->st[s].text); memset(&p->st[s], 0, sizeof p->st[s]); } }
     }
     g_dead_n = kept;

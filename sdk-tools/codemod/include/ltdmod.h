@@ -159,12 +159,15 @@ int remove(const char *path); int rename(const char *from, const char *to); int 
 #define SEEK_END 2
 long long _time64(long long *t);
 static inline long long ltd_time(void) { return _time64(0); }        /* the real clock, seconds since 1970 */
+int *_localtime64(const long long *clock);
+static inline int ltd_today(void) { long long now = _time64(0); const int *t = _localtime64(&now); return t ? (t[5] + 1900) * 10000 + (t[4] + 1) * 100 + t[3] : 0; }      /* 20270131 = January 31, 2027 */
 __declspec(dllimport) void __stdcall Sleep(unsigned long ms);
 __declspec(dllimport) unsigned long __stdcall GetTickCount(void);
 __declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
 __declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char *name, char *out, unsigned long size);
 #else
 static inline long long ltd_time(void) { return (long long)time(0); }
+static inline int ltd_today(void) { time_t now = time(0); struct tm t; return localtime_r(&now, &t) ? (t.tm_year + 1900) * 10000 + (t.tm_mon + 1) * 100 + t.tm_mday : 0; }
 static inline void Sleep(unsigned long ms) { struct timespec t = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L}; nanosleep(&t, 0); }
 static inline unsigned long GetTickCount(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (unsigned long)(uint32_t)((uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u); }
 #endif
@@ -205,6 +208,60 @@ static inline int ltd_read_mod_file(const LtdApi *api, const char *name, char *b
     fclose(f);
     buf[n < 0 ? 0 : n] = 0;
     return n;
+}
+
+/* Your mod's settings (settings.json): what the player chose in LTDLauncher, behind the gear on your mod's card. The last
+ * argument is the answer when the mod runs without the launcher; keep it the same as the default in settings.json.
+ *   if (ltd_setting_has(api, "weather", "Snow", 1)) ...        one of several (multi)
+ *   int amount = ltd_setting_int(api, "amount", 5);            a slider
+ *   if (ltd_setting_on(api, "music", 1)) ...                   a toggle
+ *   uint32_t c = ltd_setting_color(api, "sky", 0xFF8000);      0xRRGGBB
+ *   const char *name = ltd_setting(api, "name", "Bob");        a text, or the option of a choice */
+static inline const char *ltd_setting(const LtdApi *api, const char *id, const char *otherwise) {
+    static char text[36864];
+    static volatile int ready;
+    static LtdLock lock;
+    if (!ready) {
+        ltd_lock(&lock);
+        if (!ready) {
+            int n = ltd_read_mod_file(api, "ltd-settings.txt", text, (int)sizeof text - 1);
+            if (n < 0) n = 0;
+            for (int i = 0; i < n; i++) if (text[i] == '\n' || text[i] == '\r') text[i] = 0;        /* one text after the other */
+            text[n] = text[n + 1] = 0;
+            __sync_synchronize();
+            ready = n + 1;
+        }
+        ltd_unlock(&lock);
+    }
+    size_t len = strlen(id);
+    for (const char *p = text, *end = text + ready - 1; p < end; p += strlen(p) + 1)
+        if (!strncmp(p, id, len) && p[len] == '=') return p + len + 1;
+    return otherwise;
+}
+static inline int ltd_setting_on(const LtdApi *api, const char *id, int otherwise) { return !strcmp(ltd_setting(api, id, otherwise ? "on" : "off"), "on"); }
+static inline int ltd_setting_int(const LtdApi *api, const char *id, int otherwise) {
+    const char *v = ltd_setting(api, id, 0);
+    int n = 0, minus = v && *v == '-';
+    if (!v || !(v[minus] >= '0' && v[minus] <= '9')) return otherwise;
+    for (v += minus; *v >= '0' && *v <= '9'; v++) n = n * 10 + (*v - '0');
+    return minus ? -n : n;
+}
+static inline int ltd_setting_has(const LtdApi *api, const char *id, const char *option, int otherwise) {
+    const char *v = ltd_setting(api, id, 0);
+    size_t len = strlen(option);
+    if (!v) return otherwise;
+    for (;;) {
+        if (!strncmp(v, option, len) && (v[len] == 0 || v[len] == '|')) return 1;
+        while (*v && *v != '|') v++;
+        if (!*v++) return 0;
+    }
+}
+static inline uint32_t ltd_setting_color(const LtdApi *api, const char *id, uint32_t otherwise) {
+    const char *v = ltd_setting(api, id, 0);
+    uint32_t c = 0;
+    if (!v || *v != '#' || strlen(v) != 7) return otherwise;
+    while (*++v) c = c << 4 | (uint32_t)(*v <= '9' ? *v - '0' : (*v | 32) - 'a' + 10);
+    return c;
 }
 
 /* Files your mod keeps for each island (its choices for these Miis, ...): they are in the island's own folder, so they are in its

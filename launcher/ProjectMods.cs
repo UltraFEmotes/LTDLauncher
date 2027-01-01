@@ -7,7 +7,19 @@ using System.Text.RegularExpressions;
 namespace LTDLauncher;
 
 public sealed record ModManifest(string Id, string Name, string Version,
-    string GameVersion, string Kind, string EntryPoint, ModUnlock[]? Unlocks = null, ModCloth[]? Clothes = null, ModPart[]? Parts = null);
+    string GameVersion, string Kind, string EntryPoint, ModUnlock[]? Unlocks = null, ModCloth[]? Clothes = null, ModPart[]? Parts = null,
+    JsonElement? Author = null, JsonElement? Description = null)
+{
+    /// <summary>v0.3.3: who made it and what it does, for its card; anything that is not a text counts as missing.</summary>
+    public string AuthorText => Line(Author, 60);
+    public string DescriptionText => Line(Description, 400);
+    private static string Line(JsonElement? value, int most)
+    {
+        if (value is not { ValueKind: JsonValueKind.String } v) return "";
+        var text = new string(v.GetString()!.Select(c => char.IsControl(c) ? ' ' : c).ToArray()).Trim();
+        return text.Length <= most ? text : text[..(char.IsHighSurrogate(text[most - 1]) ? most - 1 : most)].TrimEnd() + "...";
+    }
+}
 /// <summary>v0.9: a place or object the mod adds (Key, its actor key) that the island's unlock list must hold for the game's
 /// menus to offer it, in the state of an original the island has unlocked already (Like). The launcher applies these to the
 /// chosen profile before a visit with the mod (ltdkit place unlock), after backing the save up.</summary>
@@ -318,6 +330,9 @@ public sealed class ProjectMods(string projectRoot)
                 Directory.CreateDirectory(Path.GetDirectoryName(to)!);
                 File.Copy(src, to, overwrite: false);
             }
+            foreach (var mod in picked.Where(m => m.HasCode))         // v0.3.3: what the player chose behind the mod's gear
+                if (ModSettings.Of(mod.Folder) is { Count: > 0 } own)
+                    File.WriteAllText(Path.Combine(stage, mod.Manifest.Id, ModSettings.Values), ModSettings.ValuesText(own, ModSettings.Read(Data, mod.Manifest.Id, own)));
             if (tables.Count > 1)
             {
                 byte[] merged;

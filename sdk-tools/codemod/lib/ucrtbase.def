@@ -64,6 +64,7 @@ EXPORTS
     rename
     getenv
     _time64
+ _localtime64
     _mkdir
     powf
     pow

@@ -43,13 +43,15 @@ window.dialog { background: $Cream; }
 .words { line-height: 1.3; } .title { font-size: 28px; font-weight: bold; } .cardtitle { font-size: 19px; font-weight: bold; line-height: 1.3; } .label { font-size: 15px; font-weight: bold; line-height: 1.3; }
 .big { font-size: 34px; font-weight: bold; } .middle { font-size: 23px; font-weight: bold; } .build { font-size: 21px; font-weight: bold; }
 button.puff { background: none; border: none; box-shadow: none; padding: 0; min-width: 0; min-height: 42px; color: $Ink; font-size: 15px; font-weight: bold; }
-button.puff.small { font-size: 13px; } button.puff.visit { font-size: 24px; min-height: 72px; } button.puff.nav { min-height: 45px; }
+button.puff.small { font-size: 13px; } button.puff.visit { font-size: 24px; min-height: 72px; } button.puff.nav { min-height: 45px; } button.puff.sub { min-height: 36px; font-size: 14px; }
 button.puff.gold { color: $GoldInk; } button.puff:disabled { opacity: 0.7; } button.puff:disabled label { color: #6E675C; }
 button.caption { background: $Cream; color: $Ink; border: 1.5px solid $ButtonEdge; border-radius: 14px; box-shadow: 0 2px 0 $ButtonSide; padding: 0;
   min-width: 41px; min-height: 27px; -gtk-icon-size: 13px; }
 button.light { background: none; border: none; box-shadow: none; padding: 0; min-width: 0; min-height: 0; }
 button.caption:hover { background: $Gold; color: $GoldInk; } button.caption.close:hover { background: #E8551A; color: white; border-color: #B23A08; }
 .bar { background: $Bar; border: 1.5px solid $EdgeStrong; border-radius: 18px; padding: 5px 7px; }
+.modicon { background: $Gold; color: $GoldInk; border: 1.5px solid $ButtonEdge; border-radius: 14px; min-width: 49px; min-height: 49px; font-size: 23px; font-weight: bold; } .modicon.picture { background: none; border: none; min-width: 52px; min-height: 52px; }
+.soon { background: $Gold; color: $GoldInk; border: 1.5px solid $ButtonEdge; border-radius: 17px; padding: 6px 20px; font-size: 17px; font-weight: bold; }
 .panel { background-color: $Paper; background-image: $MarksUrl; border: 2px solid $Edge; border-radius: 37px; padding: 21px 25px 25px 25px; box-shadow: 1px 5px 0 $Shade; }
 .card { background: $Card; border: 1.5px solid $Edge; border-radius: 19px; padding: 11px 15px; } .card.picked { background: $Picked; border-color: $PickedEdge; }
 .card.gold { background: $GoldNote; } .playcard { background: $CardSoft; border: 1.5px solid $Edge; border-radius: 23px; padding: 9px 15px; }
@@ -215,6 +217,22 @@ class Paint(Gtk.Widget):
             snapshot.append_texture(texture(s), rect(0, 0, w, h))
 
 
+def draw_gear(cr, w, h):
+    """The gear of a mod's settings."""
+    cr.translate(w / 2, h / 2)
+    cr.scale(w / 20, h / 20)
+    cr.set_source_rgba(*Look.colours["Ink"])
+    for i in range(8):
+        cr.save()
+        cr.rotate(i * math.pi / 4)
+        cr.rectangle(-1.9, -9, 3.8, 5)
+        cr.restore()
+    cr.fill()
+    cr.set_line_width(3.6)
+    cr.arc(0, 0, 4.9, 0, 2 * math.pi)
+    cr.stroke()
+
+
 class Light(Gtk.Button):
     """macOS: one of the three buttons on the left. All three show their signs while the mouse is over one of them."""
     __gtype_name__ = "LtdlLight"
@@ -342,7 +360,7 @@ class Launcher:
         display = Gdk.Display.get_default()
         Gtk.StyleContext.add_provider_for_display(display, self.css, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
         Gtk.IconTheme.get_for_display(display).add_search_path(str(core.ROOT / "assets"))
-        self.win = Gtk.Window(title="LTDLauncher (unofficial)", default_width=1100, default_height=820, icon_name="logo")
+        self.win = Gtk.Window(title="LTDLauncher", default_width=1100, default_height=820, icon_name="logo")
         self.win.add_css_class("ltdl")
         self.win.set_titlebar(Gtk.Box(visible=False))           # the launcher draws its own; the edges still resize the window
         self.back = Backdrop()
@@ -354,7 +372,7 @@ class Launcher:
         self.walk = ltdl_pads.Walk(self)                        # a controller works in the whole launcher
         self.stack = Gtk.Stack(vexpand=True)
         self.page.append(self.stack)
-        for name, make in (("play", self.play_page), ("versions", self.versions_page), ("mods", self.mods_page), ("miis", self.miis_page), ("saves", self.saves_page), ("controls", self.controls_page), ("settings", self.settings_page)):
+        for name, make in (("play", self.play_page), ("versions", self.versions_page), ("mods", self.mods_page), ("market", self.market_page), ("miis", self.miis_page), ("saves", self.saves_page), ("controls", self.controls_page), ("settings", self.settings_page)):
             self.stack.add_named(make(), name)
         drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
         drop.connect("drop", self.dropped)
@@ -395,7 +413,7 @@ class Launcher:
         mouse.connect("enter", lambda *_: near(True))
         mouse.connect("leave", lambda *_: near(False))
         group.add_controller(mouse)
-        bar = box(group, label("LTDLauncher", "back", "name", wrap=False, hexpand=True), label("Unofficial / v" + core.VERSION, "back", "version", wrap=False, valign=CENTER), across=True, gap=7)
+        bar = box(group, label("LTDLauncher", "back", "name", wrap=False, hexpand=True), label("v" + core.VERSION, "back", "version", wrap=False, valign=CENTER), across=True, gap=7)
         bar.set_size_request(-1, 46)
         return Gtk.WindowHandle(child=bar)
 
@@ -411,19 +429,29 @@ class Launcher:
             return b
         self.max_button = caption("window-maximize-symbolic", "Maximise", lambda: self.win.unmaximize() if self.win.is_maximized() else self.win.maximize())
         self.win.connect("notify::maximized", lambda *_: self.max_button.set_icon_name("window-restore-symbolic" if self.win.is_maximized() else "window-maximize-symbolic"))
-        bar = box(label("LTDLauncher", "back", "name", wrap=False, hexpand=True), label("Unofficial / v" + core.VERSION, "back", "version", wrap=False, valign=CENTER, margin_end=6),
+        bar = box(label("LTDLauncher", "back", "name", wrap=False, hexpand=True), label("v" + core.VERSION, "back", "version", wrap=False, valign=CENTER, margin_end=6),
                   caption("window-minimize-symbolic", "Minimise", self.win.minimize), self.max_button, caption("window-close-symbolic", "Close", self.win.close, "close"), across=True, gap=7)
         bar.set_size_request(-1, 46)
         return Gtk.WindowHandle(child=bar)
 
     def nav_bar(self):
-        self.tabs = {}
+        """Four tabs; Miis and Saves share one, Controls and Versions are in Settings (the small switch below the bar)."""
+        self.tabs, self.groups = {}, []                         # page: its button, in the order of a controller's L and R
         bar = box(across=True, gap=6, homogeneous=True, classes=["bar"])
-        for name in ("Play", "Versions", "Mods", "Miis", "Saves", "Controls", "Settings"):
-            b = Puff(name, lambda n=name.lower(): self.show_page(n), "nav", side=6)
-            self.tabs[name.lower()] = b
-            bar.append(b)
-        c = Clamp(bar, 960)
+        rows = box(Clamp(bar, 700), gap=8)
+        for name, pages in (("Play", {"play": ""}), ("Mods", {"mods": "Installed", "market": "Marketplace"}), ("Island", {"miis": "Miis", "saves": "Saves"}), ("Settings", {"settings": "General", "controls": "Controls", "versions": "Versions"})):
+            main = Puff(name, lambda n=next(iter(pages)): self.show_page(n), "nav", side=6)
+            bar.append(main)
+            if len(pages) == 1:
+                self.tabs[next(iter(pages))] = main
+                continue
+            switch = box(across=True, gap=6, homogeneous=True, halign=CENTER, visible=False)
+            for page, text in pages.items():
+                self.tabs[page] = b = Puff(text, lambda n=page: self.show_page(n), "sub", width=134, side=6)
+                switch.append(b)
+            rows.append(switch)
+            self.groups.append((main, switch, tuple(pages)))
+        c = rows
         c.set_hexpand(True)
         c.set_margin_top(4)
         c.set_margin_bottom(5)
@@ -432,6 +460,9 @@ class Launcher:
     def show_page(self, name):
         for n, b in self.tabs.items():
             b.mark(n == name)
+        for main, switch, pages in self.groups:
+            main.mark(name in pages)
+            switch.set_visible(name in pages)
         self.stack.set_visible_child_name(name)
         (self.pads.open if name == "controls" else self.pads.close)()
         if name == "miis":
@@ -479,7 +510,7 @@ class Launcher:
                 problem = "That took too long and was stopped."
             except Exception as e:                              # noqa: BLE001 (shown to the player, never lost)
                 problem = "%s: %s" % (type(e).__name__, e)
-            GLib.idle_add(finish, result, problem)
+            ltdl_pads.soon(finish, result, problem)
         threading.Thread(target=run, daemon=True).start()
 
     def lock(self):
@@ -488,7 +519,7 @@ class Launcher:
         on = len(self.picked())
         self.visit_button.words.set_label("Island open..." if playing else "Set Up the Game" if core.missing_parts() else "Visit Island with Mods" if on else "Visit Island")
         self.back.resting = playing
-        for w in (self.profile_box, self.settings_cards, self.defaults_button, self.file_button, self.mod_cards, self.clear_button, self.install_button):
+        for w in (self.profile_box, *self.game_cards, self.defaults_button, self.file_button, self.mod_cards, self.clear_button, self.install_button):
             w.set_sensitive(not self.busy and not playing)
         self.clear_button.set_sensitive(on > 0 and not playing and not self.busy)
 
@@ -583,7 +614,7 @@ class Launcher:
     # ---- the game's own pictures and font (the player's files; without them the launcher's drawings stay)
     def fetch_theme(self):
         if core.take_theme():
-            GLib.idle_add(lambda: self.use_theme() and False)
+            ltdl_pads.soon(lambda: self.use_theme() and False)
 
     def use_theme(self):
         mask = L.game_pattern(core.THEME / "pattern.png")
@@ -960,7 +991,8 @@ class Launcher:
         self.last_card = box(box(self.last_dot, self.last_title, across=True, gap=8), self.last_details,
                              flow(Puff("Open log", lambda: self.last and self.open_path(self.last[3]), "small"), Puff("Logs folder", lambda: self.open_path(core.DATA / "logs"), "small")),
                              classes=["last"], visible=False, margin_start=11, margin_end=11, margin_top=8)
-        middle = box(self.logo_area, box(self.build_name, self.build_state, classes=["playcard"], margin_start=11, margin_end=11, margin_bottom=14), self.profile_row, self.visit_button,
+        self.play_card = box(self.build_name, self.build_state, classes=["playcard"], margin_start=11, margin_end=11, margin_bottom=14)
+        middle = box(self.logo_area, self.play_card, self.profile_row, self.visit_button,
                      box(self.badge, halign=CENTER, margin_top=8, margin_bottom=4), self.last_card, margin_top=5, margin_bottom=7)
         return page(middle, 420, middle=True)
 
@@ -968,6 +1000,7 @@ class Launcher:
         gone = core.missing_parts()
         playing = self.visit is not None or self.occupied()
         self.build_state.set_label("Game running" if playing else "Game %s - Native Vulkan - %s" % (core.GAME_VERSION, "Not built yet" if gone else "Ready"))
+        self.play_card.set_visible(bool(gone or playing))       # (a build that is ready needs no words)
         self.version_info.set_label("Active - Game %s, %s\n%s" % (core.GAME_VERSION, "missing: " + ", ".join(gone) if gone else "ready", core.BUILD))
         names, active = core.profiles(), core.active_profile()
         empty(self.profile_box)
@@ -1033,8 +1066,8 @@ class Launcher:
             self.walk.close()                                    # the controller belongs to the game now
 
         def play():
-            v = core.Visit(name, mods, say=lambda t: GLib.idle_add(lambda: self.note(t) and False))
-            GLib.idle_add(opened, v)
+            v = core.Visit(name, mods, say=lambda t: ltdl_pads.soon(lambda: self.note(t) and False))
+            ltdl_pads.soon(opened, v)
             v.wait()
             return v
 
@@ -1089,6 +1122,24 @@ class Launcher:
                         self.mod_status, self.mod_cards, box(Puff("Mods folder", lambda: self.open_path(core.MODS), "small"), halign=START, margin_top=10),
                         classes=["panel"], margin_top=10, margin_bottom=14, margin_start=13, margin_end=13), 730, middle=True)
 
+    def market_page(self):
+        soon = label("Coming soon", "soon", align=CENTER, wrap=False, margin_top=14, margin_bottom=14)
+        return page(box(label("Marketplace", "title", align=CENTER, wrap=False), soon, label("A place to find, install and share mods, right here in the launcher.", align=CENTER, hexpand=True),
+                        label("Until it opens: get a mod's .ltdlmod file, then use Install on the Installed page.", "note", align=CENTER, hexpand=True, margin_top=8),
+                        classes=["panel"], margin_top=10, margin_bottom=14, margin_start=13, margin_end=13), 560, middle=True)
+
+    def mod_icon(self, m):
+        """The mod's icon.png (up to 1 MB), or the first letter of its name."""
+        f = m.folder / "icon.png"
+        try:
+            if f.is_file() and not f.is_symlink() and f.stat().st_size <= 1 << 20:
+                p = Paint(52, 52)
+                p.picture = Gdk.Texture.new_from_filename(str(f))
+                return box(p, classes=["modicon", "picture"], valign=Gtk.Align.START, overflow=Gtk.Overflow.HIDDEN)
+        except (GLib.Error, OSError):
+            pass                                                # not a picture
+        return label(m.name.strip()[:1].upper(), "modicon", align=CENTER, wrap=False, valign=Gtk.Align.START)
+
     def load_mods(self):
         self.mods, bad = core.scan_mods()
         on = {m.id.lower() for m in self.picked()}
@@ -1099,8 +1150,16 @@ class Launcher:
             tick = Gtk.CheckButton(label="Enabled" if m.id.lower() in on else "Enable", active=m.id.lower() in on, valign=CENTER)
             tick.connect("toggled", self.tick_mod, m)
             what = ("Native code + assets" if m.has_assets else "Native code") if m.has_code else "Asset files"
-            line = "%s / v%s%s%s" % (what, m.version, " / " + m.author if m.author else "", "\n" + m.description if m.description else "")
-            self.mod_cards.append(box(box(label(m.name, "label"), label(line, "hint"), hexpand=True), tick, across=True, gap=10, classes=["card"] + (["picked"] if m.id.lower() in on else [])))
+            words = box(label(m.name, "label"), label("v%s%s  /  %s" % (m.version, "  by " + m.author if m.author else "", what), "hint"), hexpand=True, valign=CENTER)
+            if m.description:
+                words.append(label(m.description, "note", margin_top=3))
+            gear = []
+            if core.mod_settings(m)[0]:
+                b = Puff(None, lambda m=m: self.mod_gear(m), "small", child=Paint(20, 20, draw_gear), tip="Settings of this mod", side=13)
+                b.set_valign(CENTER)
+                b.update_property([Gtk.AccessibleProperty.LABEL], ["Settings of " + m.name])
+                gear = [b]
+            self.mod_cards.append(box(self.mod_icon(m), words, *gear, tick, across=True, gap=10, classes=["card"] + (["picked"] if m.id.lower() in on else [])))
         for name, why in bad:
             self.mod_cards.append(box(label(name, "label"), label("Skipped: " + why, "hint", "problem"), classes=["card"]))
         n, name = len(on), core.active_profile() or "Island"
@@ -1108,13 +1167,84 @@ class Launcher:
         self.badge.set_label("%d mod%s on - Profile %s" % (n, "" if n == 1 else "s", name) if n else "Mods off - Profile %s" % name)
         self.lock()
 
+    def mod_gear(self, m):
+        """The settings the mod's author made for it."""
+        rows, now = core.mod_settings(m)
+        chosen, list_ = dict(now), box(gap=2)
+        for s in rows:
+            list_.append(row(s["name"], s["hint"], self.mod_setting(s, chosen), 230))
+        inside = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, max_content_height=480, overlay_scrolling=False)
+        inside.set_child(list_)
+
+        def save(values):
+            try:
+                core.save_mod_settings(m, values)
+                self.note("Saved the settings of %s." % m.name)
+            except OSError as e:
+                self.note("Could not save the settings: %s" % e)
+        note = "The game is running: changes count from the next visit." if self.visit is not None else "Settings of this mod, for all your islands."
+        self.dialog(m.name, label(note, "hint"), inside, width=560,
+                    buttons=[("Save", lambda: save(chosen)), ("Cancel", None), ("Reset to default", lambda: save({s["id"]: s["default"] for s in rows}))])
+
+    def mod_setting(self, s, chosen):
+        """The control of one setting; it writes the player's choice into chosen."""
+        key, kind = s["id"], s["type"]
+        now = chosen[key]
+
+        def use(value):
+            chosen[key] = value
+        if kind == "toggle":
+            b = Gtk.CheckButton(label="On" if now == "on" else "Off", active=now == "on")
+            b.connect("toggled", lambda _: (b.set_label("On" if b.get_active() else "Off"), use("on" if b.get_active() else "off")))
+            return b
+        if kind == "choice":
+            d = self.drop_down(s["options"])
+            d.set_selected(s["options"].index(now))
+            d.connect("notify::selected", lambda *_: use(s["options"][d.get_selected()]) if d.get_selected() < len(s["options"]) else None)
+            return d
+        if kind == "multi":
+            ticks = [Gtk.CheckButton(label=o, active=o in now.split("|")) for o in s["options"]]
+            for t in ticks:
+                t.connect("toggled", lambda _: use("|".join(o for o, t in zip(s["options"], ticks) if t.get_active())))
+            return box(*ticks, gap=4)
+        if kind == "slider":
+            value, control, scale = self.slider(s["min"], s["max"], s["step"], lambda v: None)
+            fit = lambda v: core.sdk("modsettings").clean(s, str(int(round(v))))
+            scale.connect("value-changed", lambda _: (value.set_label(fit(scale.get_value())), use(fit(scale.get_value()))))
+            scale.set_value(int(now))
+            value.set_label(now)
+            use(now)
+            return control
+        if kind == "color":
+            entry = Gtk.Entry(text=now, max_length=7, width_chars=9, hexpand=True)
+
+            def draw(cr, w, h):
+                cr.set_source_rgb(*L.colour(chosen[key]))
+                cr.rectangle(1, 1, w - 2, h - 2)
+                cr.fill_preserve()
+                cr.set_line_width(1.5)
+                cr.set_source_rgba(*Look.colours["FieldEdge"])
+                cr.stroke()
+            chip = Paint(34, 22, draw)
+
+            def typed(_e):
+                code = "#" + entry.get_text().strip().lstrip("#").upper()
+                if core.sdk("modsettings").COLOR.fullmatch(code):
+                    use(code)
+                    chip.queue_draw()
+            entry.connect("changed", typed)
+            return box(chip, entry, across=True, gap=8)
+        entry = Gtk.Entry(text=now, max_length=s["max"], hexpand=True)
+        entry.connect("changed", lambda _: use(entry.get_text()))
+        return entry
+
     def tick_mod(self, tick, m):
         ids = {i for i in core.ticked() if i.lower() != m.id.lower()} | ({m.id} if tick.get_active() else set())
         try:
             core.set_ticked(ids)
         except core.Problem as e:
             self.note(str(e))
-        GLib.idle_add(lambda: self.load_mods() and False)       # (not while the tick itself is still being handled)
+        ltdl_pads.soon(lambda: self.load_mods() and False)       # (not while the tick itself is still being handled)
 
     def install_mod(self, file):
         try:
@@ -1155,7 +1285,7 @@ class Launcher:
 
         def chosen(*_):
             self.mii_of = names[d.get_selected()]
-            GLib.idle_add(lambda: self.load_miis() and False)
+            ltdl_pads.soon(lambda: self.load_miis() and False)
         d.connect("notify::selected", chosen)
         self.mii_choice.append(d)
         if not self.mii_of or core.missing_parts():
@@ -1207,7 +1337,7 @@ class Launcher:
                                                                          lambda: self.do_replace(name, slot, who, new, file)))
 
     def do_replace(self, name, slot, who, new, file):
-        self.work(lambda: core.replace_mii(name, slot, file), lambda _: GLib.idle_add(lambda: self.load_miis("%s is now %s. The save from before is under Open backups." % (who, new)) and False))
+        self.work(lambda: core.replace_mii(name, slot, file), lambda _: ltdl_pads.soon(lambda: self.load_miis("%s is now %s. The save from before is under Open backups." % (who, new)) and False))
 
     # ---- Saves
     def saves_page(self):
@@ -1340,9 +1470,9 @@ class Launcher:
                 def run():
                     try:
                         core.edit_values(name, changes, slot)
-                        GLib.idle_add(done)
+                        ltdl_pads.soon(done)
                     except core.Problem as e:
-                        GLib.idle_add(lambda m=str(e): wrong.set_label(m) and False)
+                        ltdl_pads.soon(lambda m=str(e): wrong.set_label(m) and False)
                 threading.Thread(target=run, daemon=True).start()
                 return "stay"
 
@@ -1359,39 +1489,42 @@ class Launcher:
 
     # ---- Settings
     def settings_page(self):
-        self.set_status, self.controls, self.settings_cards, self.jump = label("", "hint", align=CENTER, hexpand=True), {}, box(gap=10), Gtk.Grid(column_homogeneous=True, column_spacing=6, row_spacing=6)
+        self.set_status, self.controls, self.sections, self.jump = label("", "hint", align=CENTER, hexpand=True), {}, {}, Gtk.Grid(column_homogeneous=True, column_spacing=6, row_spacing=6)
         look = self.look_card()
         self.file_button = Puff("Open file", lambda: self.open_path(core.INI), "small", side=13)
         self.defaults_button = Puff("Restore defaults", lambda: self.ask("Restore defaults", "Put every game setting back to its default?", "Restore", lambda: (core.restore_defaults(), self.load_settings(), self.note("The game settings are back to their defaults."))), "small", side=13)
         game = box(box(label("Game settings", "cardtitle"), label("The game's %s settings. They are saved at once and apply the next time the game starts." % core.MACHINE, "hint"), hexpand=True), self.file_button, self.defaults_button, across=True, gap=6, classes=["card"])
-        jumps, cards = [("Look", look)], {}
+        sections, cards = {"Look": [look]}, {}                  # one section at a time: its cards
         for key, section, name, hint, default, choices in core.SETTINGS:
             if section not in cards:
                 cards[section] = box(label(section, "cardtitle"), classes=["card"])
-                self.settings_cards.append(cards[section])
-                jumps.append((section, cards[section]))
+                sections[section] = [game, cards[section]]
             cards[section].append(row(name, hint, self.setting(key, default, choices)))
         fixes = Gtk.CheckButton(label="Use LTDLauncher's renderer fixes", active=core.options().get("renderer_fixes", True), margin_top=8)
         fixes.connect("toggled", lambda _: core.set_option("renderer_fixes", fixes.get_active()))
         fix_card = box(label("Renderer fixes", "cardtitle"), label("Empty Mii portraits, freezes and black flashes%s. Leave them on, unless the picture is wrong." % ("" if core.MAC else ", mostly on AMD graphics"), "hint"), fixes, classes=["card"])
-        jumps.append(("Renderer fixes", fix_card))
-        controls = box(box(label("Controls", "cardtitle"), label("Buttons, keys and controllers have their own page now. Stick dead zones and other fine tuning are in controllers.ini.", "hint"), hexpand=True),
-                       Puff("Open Controls", lambda: self.show_page("controls"), "small", side=13), Puff("Open controllers.ini", lambda: self.open_path(core.CONTROLS), "small", side=13), across=True, gap=10, classes=["card"])
+        sections["Renderer fixes"] = [fix_card]
         self.diagnostics, self.activity = label("No session yet in this launcher window.", "hint"), label("", "hint", selectable=True)
         about = box(label("Launcher", "cardtitle"), label("Everything is in one folder:\n%s" % core.ROOT, "hint", selectable=True), classes=["card"])
         diagnose = box(box(label("Diagnostics", "cardtitle", hexpand=True, valign=CENTER), Puff("Logs folder", lambda: self.open_path(core.DATA / "logs"), "small"), across=True), self.diagnostics,
                        Gtk.Expander(label="Session activity", child=self.activity, margin_top=8), classes=["card"])
-        for i, (name, card) in enumerate(jumps):
-            self.jump.attach(Puff(name, lambda c=card: self.scroll_to(c), "small", side=6), i % 3, i // 3, 1, 1)
-        self.settings_view = page(box(label("Settings", "title", align=CENTER, hexpand=True), self.jump, self.set_status, look, game, self.settings_cards, fix_card, controls, about, diagnose,
+        self.game_cards = list(cards.values())
+        sections["Launcher"] = [about, diagnose]
+        for i, (name, shown) in enumerate(sections.items()):
+            b = Puff(name, lambda n=name: self.show_section(n), "small", side=6)
+            self.sections[name] = b, shown
+            self.jump.attach(b, i % 4, i // 4, 1, 1)
+        self.settings_view = page(box(label("Settings", "title", align=CENTER, hexpand=True), self.jump, self.set_status, look, game, *cards.values(), fix_card, about, diagnose,
                                       gap=10, classes=["panel"], margin_top=10, margin_bottom=14, margin_start=13, margin_end=13), 730)
+        self.show_section("Look")
         return self.settings_view
 
-    def scroll_to(self, card):
-        inside = self.settings_view.get_child()
-        found = card.compute_point(inside.get_child() if isinstance(inside, Gtk.Viewport) else inside, Graphene.Point().init(0, 0))
-        if found[0]:
-            self.settings_view.get_vadjustment().set_value(found[1].y - 6)
+    def show_section(self, name):
+        for n, (button, cards) in self.sections.items():
+            button.mark(n == name)
+            for c in cards:
+                c.set_visible(c in self.sections[name][1])
+        self.settings_view.get_vadjustment().set_value(0)
 
     def setting(self, key, default, choices):
         """One game setting as the Windows launcher shows it: a tick, a slider, a text or a list."""

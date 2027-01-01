@@ -1,6 +1,6 @@
 # Saves
 
-Every profile is an island of its own. The **Saves** page lists them.
+Every profile is an island of its own. The **Saves** page (**Island > Saves**) lists them.
 
 | Button | What it does |
 | --- | --- |
@@ -19,7 +19,7 @@ A save is three files (`Map.sav`, `Mii.sav`, `Player.sav`) and a few folders. It
 
 **Shortcut** puts an icon for the island on your desktop (Windows), in your application menu (Linux) or into your Applications folder (macOS). It starts the game with the mods you have ticked.
 
-On a Steam Deck, find the icon in the application menu, right-click it and choose **Add to Steam**. Then the island is in your Steam library. We could not try this on a real Steam Deck yet, so tell us how it goes.
+On a Steam Deck, find the icon in the application menu, right-click it and choose **Add to Steam**. Then the island is in your Steam library. We do not have a Steam Deck ourselves, but a player told us that LTDLauncher works well on theirs.
 
 ## Backups
 

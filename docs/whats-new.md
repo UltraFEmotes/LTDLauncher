@@ -1,5 +1,37 @@
 # What's new
 
+## LTDLauncher 0.3.3
+
+**New**
+
+* **Settings for mods.** A mod can bring its own settings now. Click the gear on its card. Mod makers: see [Mod settings](guides/mod-settings.md).
+* **Nicer mod cards,** with an icon, the author and a description.
+* **Four tabs instead of seven:** Play, Mods, Island (Miis and Saves) and Settings (General, Controls and Versions).
+* **Settings show one section at a time,** so there is less to scroll.
+* **A safety net for Macs with little memory.** When the game is about to run out, it frees what it can. If that is not enough, it saves your island and tells you to start it again.
+
+**Fixed**
+
+* **The game no longer needs more and more memory the longer you play.** It kept a small note about every temporary picture it ever made, about 24 MB a minute on a busy island.
+* **The rare crash on the title screen.** Three parts of the game used the same font at the same time.
+* **Linux and macOS: the launcher on slow computers.** A mod you ticked sometimes did not show as enabled, and the round letters never appeared.
+
+**Not tried yet:** a real Intel Mac, and real Switch and Switch 2 controllers. Tell us how it goes. A player with a Steam Deck told us that LTDLauncher works well there. We do not have one ourselves.
+
+**Update:** close the launcher. Unpack the download over your LTDLauncher folder. Your game, islands and mods stay. On Linux, run `linux/install.sh` again, and on macOS `mac/install.sh`, with the same files as before. Only the changed parts are built, which takes a few minutes.
+
+## LTDSDK 0.4.0
+
+**New**
+
+* **Make mods in Python.** Write one file, press Run, and the mod is made and installed. The commands stay. See [Make mods in Python](guides/library.md).
+* **Ask the player something.** Mods can open the game's own typing screen, keep the answer and use it in any text. See [Code mods](guides/code.md#ask-the-player-and-keep-the-answer).
+* **When something happens.** A mod can react to a new day, a birthday, a wedding, a new level, somebody waking up or moving in, and more. See [Code mods](guides/code.md#when-something-happens).
+* **Your own menu pages.** Tabs, switches, drop-downs, text boxes and buttons, in the game's own look. See [Menu pages](guides/pages.md).
+* **Your own dreams.** Choose the place, the Miis, the costumes, the lines, the camera and the prize. See [Dreams](guides/dreams.md).
+* **Four more accents:** Japanese, Korean, Chinese and Taiwanese. That makes 13. See [Goods, quirks and accents](guides/goods-and-quirks.md#accents).
+* **Settings for your mod,** shown in the launcher. See [Mod settings](guides/mod-settings.md).
+
 ## LTDLauncher 0.3.2
 
 The macOS version is here, and the launcher works with a controller.

@@ -12,8 +12,8 @@
 #define LTDVOICE_H
 #include "ltdmod.h"
 
-enum { LTD_OWN_VOICE = 0, LTD_AMERICAN = 1, LTD_LATIN_AMERICAN = 2, LTD_CANADIAN_FRENCH = 3, LTD_BRITISH = 5, LTD_SPANISH = 6, LTD_FRENCH = 7, LTD_GERMAN = 8,
-       LTD_ITALIAN = 9, LTD_DUTCH = 11, LTDV_ALL = 12 };
+enum { LTD_OWN_VOICE = 0, LTD_AMERICAN = 1, LTD_LATIN_AMERICAN = 2, LTD_CANADIAN_FRENCH = 3, LTD_JAPANESE = 4 /* the game says 0 */, LTD_BRITISH = 5, LTD_SPANISH = 6, LTD_FRENCH = 7, LTD_GERMAN = 8,
+       LTD_ITALIAN = 9, LTD_DUTCH = 11, LTD_KOREAN = 13, LTD_CHINESE = 14, LTD_TAIWANESE = 15, LTDV_ALL = 16 };
 typedef int (*LtdAccentOf)(uint64_t mii);
 
 /* ---- what the game has (1.0.0) ---- */
@@ -38,6 +38,7 @@ static struct {
     LtdOrig asked, line, speak, lips, read_data, depth;
     uint64_t memory, open_file, open, size, read, close;
     char folder[300];                        /* where the game's own voice came from, up to "VoiceText/" */
+    int own;                                 /* the engine the game itself speaks with, 0: not known yet */
     volatile int state[LTDV_ALL];            /* of each engine: 0 not asked for yet, 1 ready, 2 not to be had */
     uint32_t language[LTDV_ALL];
     uint64_t data[LTDV_ALL];
@@ -70,6 +71,8 @@ static inline int ltd_has_quirk(uint64_t mii, const char *quirk) {
     return 0;
 }
 
+static const char *const LTDV_NAMES[LTDV_ALL] = {0, "ASHLEY", "GLORIA", "CHLOE", "HIKARI", "BRIDGET", "LOLA", "ROXANE", "LENA", "ELISA", 0, "ANNE", 0, "HYERYUN", "HONG", "YAFANG"};
+
 static void ltdv_more_memory(LtdCtx *c, void *unused) {
     (void)unused;
     if (c->x[0] == LTDV_MEMORY && c->x[2] < LTDV_MORE) {
@@ -82,6 +85,7 @@ static void ltdv_open_file(LtdCtx *c, void *unused) {
     const char *path = (const char *)(uintptr_t)c->x[1], *at = path && !ltdv.folder[0] ? strstr(path, "VoiceText/tts_") : 0;
     (void)unused;
     if (at && (size_t)(at - path) < sizeof ltdv.folder - 60) { char f[300]; memcpy(f, path, (size_t)(at - path) + 10); f[at - path + 10] = 0; strcpy(ltdv.folder, f); }
+    if (at && !ltdv.own) for (int i = 1; i < LTDV_ALL; i++) if (LTDV_NAMES[i] && strstr(at, LTDV_NAMES[i])) ltdv.own = i;
     ltdv.api->call(c, ltdv.open_file);
 }
 static void ltdv_read_data(LtdCtx *c, void *unused) {
@@ -92,14 +96,13 @@ static void ltdv_read_data(LtdCtx *c, void *unused) {
     c->x[0] = 1;
 }
 static int ltdv_load(LtdCtx *c, int which) {
-    static const char *const NAMES[LTDV_ALL] = {0, "ASHLEY", "GLORIA", "CHLOE", 0, "BRIDGET", "LOLA", "ROXANE", "LENA", "ELISA", 0, "ANNE"};
     const LtdApi *api = ltdv.api;
     LtdCtx keep = *c;
     int ok = 0;
     uint64_t room = (keep.x[31] - 1024) & ~15ull, handle = room, size = room + 16;       /* below what the game's thread uses */
     char path[400];
-    if (!NAMES[which] || !ltdv.folder[0]) return 0;
-    api->format(path, sizeof path, "%stts_single_db(D32-%s).vtdb2", ltdv.folder, NAMES[which]);
+    if (!LTDV_NAMES[which] || !ltdv.folder[0]) return 0;
+    api->format(path, sizeof path, "%stts_single_db(D32-%s).vtdb2", ltdv.folder, LTDV_NAMES[which]);
     c->x[31] = room; c->x[0] = handle; c->x[1] = (uintptr_t)path; c->x[2] = 1; api->call(c, ltdv.open);
     if (!(uint32_t)c->x[0]) {
         uint64_t file = ltd_read64(handle);
@@ -110,7 +113,7 @@ static int ltdv_load(LtdCtx *c, int which) {
             *c = keep; c->x[31] = room; c->x[0] = file; c->x[1] = 0; c->x[2] = (uintptr_t)start; c->x[3] = n; api->call(c, ltdv.read);
             if (!(uint32_t)c->x[0]) {
                 uint64_t own = ltd_read64(LTDV_DATA);
-                ltdv.language[which] = (uint32_t)which; *c = keep; c->x[31] = room;
+                ltdv.language[which] = which == LTD_JAPANESE ? 0 : (uint32_t)which; *c = keep; c->x[31] = room;
                 c->x[0] = (uintptr_t)&ltdv.language[which]; c->x[1] = 0xffffffffu; c->x[2] = (uintptr_t)start; c->x[3] = n; c->x[4] = c->x[5] = 0;
                 api->call(c, LTDV_LOAD); ok = !(uint32_t)c->x[0];
                 if (ok) ltdv.data[which] = ltd_read64(LTDV_DATA);
@@ -121,7 +124,7 @@ static int ltdv_load(LtdCtx *c, int which) {
         *c = keep; c->x[31] = room; c->x[0] = file; api->call(c, ltdv.close);
     }
     *c = keep;
-    api->log("voice: the %s engine %s", NAMES[which], ok ? "is ready" : "could not be loaded, the Mii speaks as always");
+    api->log("voice: the %s engine %s", LTDV_NAMES[which], ok ? "is ready" : "could not be loaded, the Mii speaks as always");
     return ok;
 }
 /* Everything slow happens here, before the voice threads know of the line. */
@@ -133,7 +136,7 @@ static void ltdv_asked(LtdCtx *c, void *unused) {
     for (int32_t i = 0; miis && i < n && i < 16; i++) {
         uint64_t mii = ltd_read64(miis + 8 * (uint64_t)i);
         int a = ltd_mii_body(mii) ? ltdv.accent(mii) : 0;
-        if (a <= 0 || a >= LTDV_ALL) continue;
+        if (a <= 0 || a >= LTDV_ALL || a == ltdv.own) continue;
         ltd_lock(&ltdv.lock);
         if (!ltdv.state[a]) {
             __sync_fetch_and_add(&ltdv.loading, 1);
@@ -157,7 +160,7 @@ static void ltdv_asked(LtdCtx *c, void *unused) {
 /* Every language's engine has a speaker of its own, and the game makes each a little deeper or higher so that a Mii sounds alike in
  * all of them. With an accent it is the number of the accent's language that has to go in. */
 static void ltdv_depth(LtdCtx *c, void *unused) {
-    static const float RATE[LTDV_ALL] = {0, 1.2f, 1.12f, 1.1f, 0, 1.2f, 1.1f, 1.22f, 1.22f, 1.13f, 0, 1.18f};
+    static const float RATE[LTDV_ALL] = {0, 1.2f, 1.12f, 1.1f, 1.0f, 1.2f, 1.1f, 1.22f, 1.22f, 1.13f, 0, 1.18f, 0, 1.12f, 1.0f, 1.0f};
     uint64_t one = c->x[0] - 8, voice = ltd_read64(one + 32), all = voice ? ltd_read64(voice + 5152) : 0;
     uint64_t speaker = all ? ltd_read64(all + 8 * (uint64_t)ltd_read32(one + 4)) : 0;
     uint32_t number = speaker ? ltd_read32(ltd_read64(speaker) + 16) : 0;

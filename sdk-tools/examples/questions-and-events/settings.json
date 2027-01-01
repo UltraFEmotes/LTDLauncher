@@ -1,0 +1,6 @@
+{"settings": [
+  {"id": "motto", "type": "toggle", "name": "Island motto", "hint": "Asks for one on the next new day.", "default": true},
+  {"id": "hello", "type": "text", "name": "Morning words", "max": 40, "default": "Good to see you!"},
+  {"id": "money", "type": "slider", "name": "Wedding money", "hint": "In dollars.", "min": 0, "max": 100, "default": 50},
+  {"id": "birthday", "type": "choice", "name": "Birthdays", "options": ["Tell me", "Keep it quiet"], "default": "Tell me"}
+]}

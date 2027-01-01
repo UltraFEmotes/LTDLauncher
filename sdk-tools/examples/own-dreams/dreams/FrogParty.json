@@ -1,0 +1,12 @@
+{"dream": "FrogParty", "like": "Watering", "miis": 4, "prize": "Guitar", "chance": 5,
+ "objects": [{"object": "ObjTableBench", "x": 12, "y": 9}, {"object": "ObjTreePalm", "x": 6, "y": 7}, {"object": "ObjFlowerCosmos", "x": 8, "y": 7}, {"object": "ObjFlowerCosmos", "x": 10, "y": 6}, {"object": "ObjFlowerCosmos", "x": 5, "y": 8}, {"object": "ObjTreePalm", "x": 11, "y": 8}],
+ "scenes": [
+  {"seconds": 5, "camera": {"from": [0, 2.2, 7], "to": [0, 0.8, 0]}, "do": [
+    {"mii": 0, "at": [0, 0, 1.5], "turn": 0}, {"mii": 1, "at": [-2, 0, 0]}, {"mii": 2, "at": [0, 0, -0.8]}, {"mii": 3, "at": [2, 0, 0]},
+    {"mii": "others", "wear": "DemoPR000046_01", "pose": "DemoPR000046_FrogCrouchWaitLp"},
+    {"mii": 0, "say": "Is this... a frog party?", "after": 1}]},
+  {"seconds": 5, "camera": {"from": [1, 1.3, 6], "to": [0, 0.9, 0]}, "do": [
+    {"mii": "others", "pose": "DemoPR000046_FrogJump"}, {"mii": 1, "say": "Ribbit!", "after": 0.5}, {"mii": 0, "face": "SurpriseOpenMouth"}]},
+  {"seconds": 5, "camera": {"from": [0, 1.6, 7.5], "to": [0, 1, 1]}, "do": [
+    {"mii": 0, "wear": "DemoPR000046_01", "pose": "DemoPR000046_FrogJump", "face": "Smile", "say": "Ribbit, ribbit!"}, {"mii": 3, "walk": [1.5, 0, 2]}]}
+ ]}

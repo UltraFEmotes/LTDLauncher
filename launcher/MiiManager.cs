@@ -10,6 +10,7 @@ public sealed record MiiSave(string Label, string Profile);
 /// <summary>One value of a save as ltdkit describes it ("save show --json", "mii details --json").</summary>
 public sealed record SaveValue(string Key, string Label, string Kind, string Hint, string Value, int Min, int Max, IReadOnlyList<(string Key, string Label)> Choices)
 {
+    public int Step { get; init; } = 1;
     public static IReadOnlyList<SaveValue> Parse(string json)
     {
         using var doc = JsonDocument.Parse(json);

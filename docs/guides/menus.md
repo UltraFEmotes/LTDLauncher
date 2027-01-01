@@ -16,6 +16,8 @@ ltdkit layout clone L_BtnXGender_00 --layout MiiEditor_Gender_00 --as L_BtnMine 
 
 A new button does nothing by itself: a [code mod](code.md) gives it something to do.
 
+For a whole menu of your own, with tabs, switches and buttons, see [Menu pages](pages.md).
+
 {% hint style="info" %}
 Text and pictures of a menu do not need this: see [Text and dialogue](text.md) and [Textures](textures.md).
 {% endhint %}

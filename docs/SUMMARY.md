@@ -20,6 +20,7 @@
 
 ## Guides
 
+* [Make mods in Python](guides/library.md)
 * [Text and dialogue](guides/text.md)
 * [Game data](guides/data.md)
 * [Textures](guides/textures.md)
@@ -31,9 +32,12 @@
 * [3D models](guides/models.md)
 * [Goods, quirks and accents](guides/goods-and-quirks.md)
 * [Mii behaviour](guides/behaviour.md)
+* [Dreams](guides/dreams.md)
 * [Minigames](guides/minigames.md)
 * [Menus](guides/menus.md)
+* [Menu pages](guides/pages.md)
 * [Code mods](guides/code.md)
+* [Mod settings](guides/mod-settings.md)
 
 ## Packaging
 

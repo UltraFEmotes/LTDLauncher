@@ -1,0 +1,12 @@
+{"dream": "GiantFriend", "like": "Watering", "miis": 3, "prize": "ClothAllCarLongCar", "chance": 5, "music": "Dream_02",
+ "scenes": [
+  {"seconds": 4, "camera": {"from": [0, 1.5, 6], "to": [0, 1, 0]}, "do": [
+    {"mii": 0, "at": [-1, 0, 2], "turn": 30}, {"mii": 1, "at": [0, 0, -5]}, {"mii": 2, "at": [1, 0, 2], "turn": -30}, {"mii": 1, "hide": true},
+    {"mii": 0, "say": {"en": "Hello? Anybody here?", "de": "Hallo? Ist da jemand?"}, "after": 0.5}]},
+  {"seconds": 5, "zoom": 60, "camera": {"from": [1, 1, 9], "to": [0, 4, -5]}, "do": [
+    {"mii": 1, "show": true, "size": 6}, {"mii": 0, "at": [-0.6, 0, 1], "turn": 180}, {"mii": 2, "at": [0.6, 0, 1], "turn": 180},
+    {"mii": 1, "say": "HI, TINY FRIEND!", "after": 1}]},
+  {"seconds": 5, "zoom": 35, "camera": {"from": [0, 1.2, 6], "to": [0, 0.8, 0]}, "do": [
+    {"mii": 0, "at": [-0.8, 0, 1], "face": "Smile", "effect": "mc_Love"}, {"mii": 2, "at": [0.8, 0, 1], "size": 0.5, "face": "Surprise", "effect": "Notice"},
+    {"mii": 0, "say": "I love this dream."}]}
+ ]}

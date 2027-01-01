@@ -202,5 +202,4 @@ public partial class MainWindow
         catch (Exception x) when (x is Win32Exception or InvalidOperationException) { PadStatus.Text = "Windows' Bluetooth settings did not open. They are under Start > Settings > Bluetooth & devices."; }
     }
 
-    private void OpenControlsPage_Click(object sender, RoutedEventArgs e) => ShowPage("controls");
 }

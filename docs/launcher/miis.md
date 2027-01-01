@@ -1,6 +1,6 @@
 # Miis
 
-The **Miis** page lists the residents of an island.
+The **Miis** page (**Island > Miis**) lists the residents of an island.
 
 - **Export** writes a Mii to a file: `.ltdmii`, or `.ltd` for [ShareMii](https://github.com/Star-F0rce/ShareMii).
 - **Import Mii** takes either kind and asks which resident it replaces. You can also drop the file on the window.

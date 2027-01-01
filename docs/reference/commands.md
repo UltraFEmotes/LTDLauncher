@@ -16,6 +16,8 @@
 | `ai show / clone / tree / build` | [Mii behaviour](../guides/behaviour.md) |
 | `food list / clone` | [Food](../guides/food.md) |
 | `goods list / clone`, `quirk list / clone` | [Goods, quirks and accents](../guides/goods-and-quirks.md) |
+| `dream list / build` | [Dreams](../guides/dreams.md) |
+| `page add` | [Menu pages](../guides/pages.md) |
 | `font export / build` | [Your own font](../guides/text.md#your-own-font) |
 | `shop specials` | [Daily Specials](../guides/data.md#foods) |
 | `mii list / export / replace / details / edit` | [Miis](../launcher/miis.md) |
