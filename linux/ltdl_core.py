@@ -41,7 +41,7 @@ MODS = ROOT / "mod-kit"
 PROFILES = ROOT / "native-test" / "profiles"
 DATA = ROOT / ("mac" if MAC else "linux") / "local-data"
 GAME_VERSION = "1.0.0"
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 SAVE_FILES = ("Map.sav", "Mii.sav", "Player.sav")
 KEEP_BACKUPS = 5
 KEEP_LOGS = 20
@@ -1140,7 +1140,7 @@ class Visit:
                    SSBU_PREPARE="0", SSBU_SHOW="1", SSBU_MENU="1" if game_menu else "0")    # the F1 page only to remap buttons: the launcher holds the settings
         if (BUILD / "sysdata" / "fonts").is_dir():
             env["SSBU_FONTS"] = str(BUILD / "sysdata" / "fonts")
-        if options().get("renderer_fixes", True):
+        if not options().get("without_renderer_fixes"):      # always on; the option is only for finding a problem (by hand, in the options file)
             env.update(FIXES)
         elif MAC:            # never without this one: Apple's compiler runs out of memory on the game's portrait encoder and no island loads
             env["LTD_VK_BC3_SUBST"] = "1"

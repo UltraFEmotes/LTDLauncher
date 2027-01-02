@@ -21,6 +21,9 @@ Directory.CreateDirectory(Path.Combine(mods, "hello-island", "romfs"));
 Directory.CreateDirectory(Path.Combine(mods, "code-example"));
 File.WriteAllText(Path.Combine(mods, "code-example", "plugin.dll"), "not executable, fixture only");
 
+// "market" runs only the marketplace's web side
+if (args.Contains("market")) { await MarketTests.Run(Require); return; }
+
 void Require(bool condition, string label)
 {
     if (!condition) throw new InvalidOperationException("FAIL: " + label);
@@ -473,6 +476,10 @@ using (var framing = manager.Stage([NativeBridgeGate.FramingId],"1.0.0"))
     Require(stopped.Outcome == SessionOutcome.Failed && stopped.Details[0].StartsWith(GameFiles.RuntimeText), "a game without the Visual C++ Runtime is reported in plain words");
     File.WriteAllLines(fatal, new[] { "nvn_vk: FATAL: no Vulkan device" });
     Require(SessionReport.Analyze(fatal, 3, t0, DateTime.Now, null).Details[0] == "no Vulkan device", "any other fatal line of the game comes first in the report");
+    Require(!SessionReport.Analyze(fatal, 3, t0, DateTime.Now, null).LostCard, "no card was lost there");
+    File.WriteAllLines(fatal, new[] { "display: window made", "nvn_vk: vkQueueSubmit2 failed: VK_ERROR_DEVICE_LOST" });
+    Require(SessionReport.Analyze(fatal, 5, t0, DateTime.Now, null) is { LostCard: true, Outcome: SessionOutcome.Failed }, "a lost graphics card is noticed (then an NVIDIA card gets OpenGL)");
+    Require(GraphicsCards.Ids().Any(id => id.Contains("VEN_")), "the PC's graphics cards can be listed");
     Require(SessionReport.FindLog(logs, t0) is not null && SessionReport.FindLog(logs, DateTime.Now.AddMinutes(5)) is null, "the session's own log is found by its time");
 }
 {
@@ -749,3 +756,45 @@ Console.WriteLine("first-run setup: all checks above passed");
     Require(DiscordStatus.Activity(0, DateTimeOffset.UnixEpoch, 1) is var hidden && hidden.Contains("\"On the island\"") && hidden.Contains("No mods") && DiscordStatus.Activity(1, DateTimeOffset.UnixEpoch, 1).Contains("\"1 mod\""), "no mods and one mod are said right");
 }
 Console.WriteLine("Discord status: all checks above passed");
+
+// ---- the marketplace's list
+{
+    var shop = Path.Combine(Path.GetTempPath(), "ltdl-market-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(shop, "pictures"));
+    try
+    {
+        Require(Environment.GetEnvironmentVariable("LTD_MARKET") is not null || Market.FromEnvironment() is null, "without a list the marketplace is not open");
+        Require(MarketSite.Ours is { Open: true, Accounts: true } ours && MarketSite.Safe(ours.List) && MarketSite.Safe(ours.Files) && MarketSite.Safe(ours.Server) && ours.List.EndsWith('/') && ours.Files.EndsWith('/')
+            && ours.Key.StartsWith("sb_publishable_"), "the marketplace's own place, with the public key only");
+        Require(Market.Load(shop) is null, "a folder without a list is no marketplace");
+        var list = Path.Combine(shop, "catalogue.json");
+        foreach (var bad in new[] { "{", "[]", "{\"format\":2,\"mods\":[]}", "{\"format\":1}", "{\"format\":1,\"mods\":{}}" })
+        { File.WriteAllText(list, bad); Require(Market.Load(shop) is null, "a broken list is no marketplace: " + bad); }
+        File.WriteAllBytes(Path.Combine(shop, "pictures", "a.jpg"), new byte[] { 1, 2, 3 });
+        File.WriteAllText(Path.Combine(shop, "secret.txt"), "x");
+        File.WriteAllText(list, """
+            {"format":1,"preview":true,"featured":["gone","swim"],"mods":[
+             {"id":"swim","name":"Let Mii Swim","author":"WeirdMM","category":"gameplay","version":"1.0","short":"Into the sea","about":"One\n\nTwo","pictures":["pictures/a.jpg","../secret.png","C:/a.png","/a.png","pictures/../a.png","secret.txt",5],"size":210000,"downloads":10,"updated":"2027-01-02","code":true},
+             {"id":"SWIM","name":"The same again","category":"Miis"},
+             {"id":"../evil","name":"No"}, {"id":"noname","category":"Miis"}, 7,
+             {"id":"radio","name":"Island\nRadio","author":"Dune","category":"Nonsense","downloads":-4,"size":"big","updated":"soon","short":"Calm music"},
+             {"id":"cafe","name":"Corner Café","author":"Clover","category":"Island","downloads":500,"updated":"2026-12-25"}]}
+            """);
+        var m = Market.Load(shop) ?? throw new Exception("the list is read");
+        Require(m.Preview && m.Mods.Select(x => x.Id).SequenceEqual(["swim", "radio", "cafe"]), "mods without a proper id or name, and doubles, are left out");
+        var swim = m.Mods[0];
+        Require(swim.Category == "Gameplay" && swim.Code && swim.About == "One\n\nTwo" && swim.Updated == new DateOnly(2027, 1, 2), "a mod's texts, category and date are read");
+        Require(swim.Pictures.SequenceEqual(["pictures/a.jpg"]), "pictures only from inside the list's own folder");
+        Require(m.Picture("pictures/a.jpg")?.Length == 3 && m.Picture("../secret.png") is null && m.Picture("pictures/none.jpg") is null, "only those are opened, and a missing one is no error");
+        Require(m.Mods[1] is { Name: "Island Radio", Category: Market.Other, Downloads: 0, Size: 0, Updated: null }, "odd values become harmless ones");
+        Require(m.Shelves().SequenceEqual([Market.All, "Island", "Gameplay", Market.Other]), "only categories with mods are shown, in a fixed order");
+        Require(m.Window()?.Id == "swim", "the first featured mod that is there stands in the window");
+        string Found(string shelf, string words, string order) => string.Join(",", m.Find(shelf, words, order).Select(x => x.Id));
+        Require(Found(Market.All, "", "Newest") == "swim,cafe,radio" && Found(Market.All, "", "Most downloaded") == "cafe,swim,radio" && Found(Market.All, "", "Name") == "cafe,radio,swim", "the three orders");
+        Require(Found(Market.All, "sea weird", "Newest") == "swim" && Found(Market.All, "CAFÉ", "Newest") == "cafe" && Found("Island", "swim", "Newest") == "", "search looks for every word, in the chosen category");
+        Require(Market.SizeText(0) == "" && Market.SizeText(210000) == "210 KB" && Market.SizeText(4200000).EndsWith("MB") && Market.SizeText(59000000) == "59 MB", "sizes are easy to read");
+    }
+    finally { Directory.Delete(shop, true); }
+}
+Console.WriteLine("Marketplace list: all checks above passed");
+await MarketTests.Run(Require);

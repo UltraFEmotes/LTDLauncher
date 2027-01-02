@@ -26,6 +26,7 @@ from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, Pango  # noqa: E402
 import ltdl_core as core  # noqa: E402
 import ltdl_look as L  # noqa: E402
 import ltdl_pads  # noqa: E402
+import ltdl_shop  # noqa: E402
 
 LOOK_FILE = core.DATA / "look.json"
 MII_FILES = ("Mii files", ["*.ltdmii", "*.ltd"])
@@ -78,7 +79,7 @@ popover listview > row { border-radius: 7px; padding: 6px 9px; } popover listvie
 scale { padding: 0 4px; } scale trough { background: $ScrollTrack; border: 1px solid $Edge; border-radius: 4px; min-height: 6px; } scale highlight { background: $Gold; border-radius: 4px; }
 scale slider { background: $Cream; border: 1.5px solid $ButtonSide; border-radius: 9px; min-width: 15px; min-height: 15px; margin: -6px; box-shadow: none; }
 expander-widget > box > title { font-size: 15px; font-weight: bold; } list { background: $Card; color: $Ink; border-radius: 10px; } list > row { border-radius: 8px; } list > row:hover, list > row:selected { background: $Picked; color: $Ink; }
-""")
+""" + ltdl_shop.CSS)
 
 
 def paint(c):
@@ -471,6 +472,8 @@ class Launcher:
             self.load_saves()
         elif name == "settings":
             self.load_settings()
+        elif name == "market":
+            self.shop.open()
 
     # ---- small services
     def note(self, text):
@@ -580,7 +583,7 @@ class Launcher:
         self.dialog(title, label(text, max_width_chars=56), entry, wrong, buttons=[("OK", go), ("Cancel", None)])
         entry.grab_focus()
 
-    def pick(self, title, kinds, run, save=None):
+    def pick(self, title, kinds, run, save=None, many=False):
         c = Gtk.FileChooserNative.new(title, self.win, Gtk.FileChooserAction.SAVE if save else Gtk.FileChooserAction.OPEN, "Save" if save else "Open", "Cancel")
         for name, patterns in kinds:
             f = Gtk.FileFilter()
@@ -590,10 +593,14 @@ class Launcher:
             c.add_filter(f)
         if save:
             c.set_current_name(save)
+        c.set_select_multiple(many)
 
         def answer(_c, code):
             self.keep.remove(c)
-            if code == Gtk.ResponseType.ACCEPT and c.get_file() and c.get_file().get_path():
+            if many and code == Gtk.ResponseType.ACCEPT:
+                files = c.get_files()
+                run([p for p in (files.get_item(i).get_path() for i in range(files.get_n_items())) if p])
+            elif code == Gtk.ResponseType.ACCEPT and c.get_file() and c.get_file().get_path():
                 run(c.get_file().get_path())
         c.connect("response", answer)
         self.keep.append(c)                                     # (GTK does not hold on to it)
@@ -1123,10 +1130,8 @@ class Launcher:
                         classes=["panel"], margin_top=10, margin_bottom=14, margin_start=13, margin_end=13), 730, middle=True)
 
     def market_page(self):
-        soon = label("Coming soon", "soon", align=CENTER, wrap=False, margin_top=14, margin_bottom=14)
-        return page(box(label("Marketplace", "title", align=CENTER, wrap=False), soon, label("A place to find, install and share mods, right here in the launcher.", align=CENTER, hexpand=True),
-                        label("Until it opens: get a mod's .ltdlmod file, then use Install on the Installed page.", "note", align=CENTER, hexpand=True, margin_top=8),
-                        classes=["panel"], margin_top=10, margin_bottom=14, margin_start=13, margin_end=13), 560, middle=True)
+        self.shop = ltdl_shop.Shop(self, sys.modules[__name__])
+        return self.shop.view
 
     def mod_icon(self, m):
         """The mod's icon.png (up to 1 MB), or the first letter of its name."""
@@ -1246,7 +1251,8 @@ class Launcher:
             self.note(str(e))
         ltdl_pads.soon(lambda: self.load_mods() and False)       # (not while the tick itself is still being handled)
 
-    def install_mod(self, file):
+    def install_mod(self, file, ours=False):
+        """ours: the marketplace downloaded it, so it goes away afterwards."""
         try:
             info = core.mod_file_info(file)
         except core.Problem as e:
@@ -1259,8 +1265,20 @@ class Launcher:
         def done(_):
             self.load_mods()
             self.note("%s is installed. Tick it to use it." % info["name"])
-        self.show_page("mods")
-        self.ask("Install %s?" % info["name"], "\n\n".join(p for p in parts if p), "Install", lambda: self.work(lambda: core.install_mod_file(file), done, "Building %s... (this can take a minute)" % info["name"]))
+
+        def build():
+            try:
+                return core.install_mod_file(file)
+            finally:
+                if ours:
+                    Path(file).unlink(missing_ok=True)
+
+        def go():
+            self.show_page("mods")
+            self.work(build, done, "Building %s... (this can take a minute)" % info["name"])
+        if not ours:
+            self.show_page("mods")
+        self.ask("Install %s?" % info["name"], "\n\n".join(p for p in parts if p), "Install", go)
 
     # ---- Miis
     def miis_page(self):
@@ -1500,10 +1518,6 @@ class Launcher:
                 cards[section] = box(label(section, "cardtitle"), classes=["card"])
                 sections[section] = [game, cards[section]]
             cards[section].append(row(name, hint, self.setting(key, default, choices)))
-        fixes = Gtk.CheckButton(label="Use LTDLauncher's renderer fixes", active=core.options().get("renderer_fixes", True), margin_top=8)
-        fixes.connect("toggled", lambda _: core.set_option("renderer_fixes", fixes.get_active()))
-        fix_card = box(label("Renderer fixes", "cardtitle"), label("Empty Mii portraits, freezes and black flashes%s. Leave them on, unless the picture is wrong." % ("" if core.MAC else ", mostly on AMD graphics"), "hint"), fixes, classes=["card"])
-        sections["Renderer fixes"] = [fix_card]
         self.diagnostics, self.activity = label("No session yet in this launcher window.", "hint"), label("", "hint", selectable=True)
         about = box(label("Launcher", "cardtitle"), label("Everything is in one folder:\n%s" % core.ROOT, "hint", selectable=True), classes=["card"])
         diagnose = box(box(label("Diagnostics", "cardtitle", hexpand=True, valign=CENTER), Puff("Logs folder", lambda: self.open_path(core.DATA / "logs"), "small"), across=True), self.diagnostics,
@@ -1514,7 +1528,7 @@ class Launcher:
             b = Puff(name, lambda n=name: self.show_section(n), "small", side=6)
             self.sections[name] = b, shown
             self.jump.attach(b, i % 4, i // 4, 1, 1)
-        self.settings_view = page(box(label("Settings", "title", align=CENTER, hexpand=True), self.jump, self.set_status, look, game, *cards.values(), fix_card, about, diagnose,
+        self.settings_view = page(box(label("Settings", "title", align=CENTER, hexpand=True), self.jump, self.set_status, look, game, *cards.values(), about, diagnose,
                                       gap=10, classes=["panel"], margin_top=10, margin_bottom=14, margin_start=13, margin_end=13), 730)
         self.show_section("Look")
         return self.settings_view

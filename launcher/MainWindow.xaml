@@ -83,10 +83,6 @@
        <Border Background="{DynamicResource Badge}" CornerRadius="16" Padding="15,5" Margin="3,0">
         <TextBlock x:Name="ModeBadge" Text="Mods off" FontWeight="Bold" FontSize="14"/>
        </Border>
-       <Border x:Name="FixesBadge" Visibility="Collapsed" Background="#FFE6F4DC" BorderBrush="#5E9A3C" BorderThickness="1.2" CornerRadius="16" Padding="13,5" Margin="3,0"
-           ToolTip="LTDLauncher's renderer fixes are on (Settings).">
-        <TextBlock Text="Fixes on" FontWeight="Bold" FontSize="14" Foreground="#24561A"/>
-       </Border>
       </WrapPanel>
       <Border x:Name="LastSessionCard" Visibility="Collapsed" CornerRadius="19" Background="{DynamicResource CardNote}" BorderBrush="{DynamicResource Edge}" BorderThickness="1.5"
           Padding="14,9" Margin="11,8,11,2">
@@ -212,20 +208,186 @@
     </Grid>
    </ScrollViewer>
 
-   <!-- v0.3.3: the marketplace is not there yet -->
+   <!-- the marketplace (MainWindow.Market.cs): "Coming soon" until there is a list to show -->
    <ScrollViewer x:Name="MarketView" Grid.Row="2" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-    <Grid Margin="13,10,13,13" MaxWidth="560" VerticalAlignment="Center">
-     <Border CornerRadius="37" Background="{DynamicResource Shade}" Margin="1,5,0,0"/>
-     <Border CornerRadius="37" Background="{DynamicResource Paper}" BorderBrush="{DynamicResource Edge}" BorderThickness="2"/>
-     <Border CornerRadius="37" Background="{DynamicResource PaperMarks}" Opacity="0.24" IsHitTestVisible="False"/>
-     <StackPanel Margin="35,30,35,34">
-      <TextBlock Text="Marketplace" FontSize="29" FontWeight="Bold" HorizontalAlignment="Center"/>
-      <Border Background="{DynamicResource Gold}" BorderBrush="{DynamicResource ButtonEdge}" BorderThickness="1.5" CornerRadius="17" Padding="20,6" Margin="0,14,0,14" HorizontalAlignment="Center">
-       <TextBlock Text="Coming soon" FontSize="17" FontWeight="Bold" Foreground="{DynamicResource GoldInk}"/>
-      </Border>
-      <TextBlock Text="A place to find, install and share mods, right here in the launcher." FontSize="16" TextAlignment="Center" TextWrapping="Wrap"/>
-      <TextBlock Text="Until it opens: get a mod's .ltdlmod file, then use Install on the Installed page." Foreground="{DynamicResource Muted}" FontSize="14" TextAlignment="Center" TextWrapping="Wrap" Margin="0,8,0,0"/>
-     </StackPanel>
+    <Grid>
+     <Grid x:Name="MarketSoon" Margin="13,10,13,13" MaxWidth="560" VerticalAlignment="Center">
+      <Border CornerRadius="37" Background="{DynamicResource Shade}" Margin="1,5,0,0"/>
+      <Border CornerRadius="37" Background="{DynamicResource Paper}" BorderBrush="{DynamicResource Edge}" BorderThickness="2"/>
+      <Border CornerRadius="37" Background="{DynamicResource PaperMarks}" Opacity="0.24" IsHitTestVisible="False"/>
+      <StackPanel Margin="35,30,35,34">
+       <TextBlock Text="Marketplace" FontSize="29" FontWeight="Bold" HorizontalAlignment="Center"/>
+       <Border Background="{DynamicResource Gold}" BorderBrush="{DynamicResource ButtonEdge}" BorderThickness="1.5" CornerRadius="17" Padding="20,6" Margin="0,14,0,14" HorizontalAlignment="Center">
+        <TextBlock x:Name="MarketSoonTitle" Text="Coming soon" FontSize="17" FontWeight="Bold" Foreground="{DynamicResource GoldInk}"/>
+       </Border>
+       <TextBlock x:Name="MarketSoonWords" Text="A place to find, install and share mods, right here in the launcher." FontSize="16" TextAlignment="Center" TextWrapping="Wrap"/>
+       <TextBlock Text="Until it opens: get a mod's .ltdlmod file, then use Install on the Installed page." Foreground="{DynamicResource Muted}" FontSize="14" TextAlignment="Center" TextWrapping="Wrap" Margin="0,8,0,0"/>
+      </StackPanel>
+     </Grid>
+
+     <!-- the shop: awning, window, categories, shelf -->
+     <Grid x:Name="MarketShop" Visibility="Collapsed" MaxWidth="1040" Margin="6,8,6,14" VerticalAlignment="Top">
+      <Border CornerRadius="0,0,34,34" Background="{DynamicResource Shade}" Margin="15,24,13,-4"/>
+      <Border CornerRadius="0,0,34,34" Background="{DynamicResource Paper}" BorderBrush="{DynamicResource Edge}" BorderThickness="2" Margin="14,20,14,0"/>
+      <Border CornerRadius="0,0,34,34" Background="{DynamicResource PaperMarks}" Opacity="0.24" IsHitTestVisible="False" Margin="14,20,14,0"/>
+      <local:Awning Height="56" VerticalAlignment="Top"/>
+      <StackPanel Margin="36,68,36,26" SizeChanged="Market_SizeChanged">
+       <Grid Margin="0,0,0,14">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+         <TextBlock Text="Marketplace" FontSize="27" FontWeight="Bold" VerticalAlignment="Center"/>
+         <Border x:Name="MarketPreview" Visibility="Collapsed" Background="{DynamicResource Badge}" BorderBrush="{DynamicResource Edge}" BorderThickness="1.2" CornerRadius="12" Padding="10,3" Margin="10,3,0,0" VerticalAlignment="Center"
+                 ToolTip="The mods here are placeholders.">
+          <TextBlock Text="Preview" FontSize="12" FontWeight="Bold"/>
+         </Border>
+        </StackPanel>
+        <Border x:Name="MarketSearchBox" Grid.Column="1" CornerRadius="19" Background="{DynamicResource Cream}" BorderBrush="{DynamicResource FieldEdge}" BorderThickness="1.5" Height="38" Margin="22,0,10,0">
+         <DockPanel Margin="13,0,10,0">
+          <Path DockPanel.Dock="Left" Data="M7,1 A6,6 0 1 1 6.99,1 M11.3,11.3 L16,16" Stroke="{DynamicResource Muted}" StrokeThickness="2.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Width="17" Height="17" VerticalAlignment="Center" Margin="0,0,6,0"/>
+          <Grid>
+           <TextBlock x:Name="MarketHint" Text="Search mods" Foreground="{DynamicResource Muted}" FontSize="14" VerticalAlignment="Center" Margin="3,0,0,0" IsHitTestVisible="False"/>
+           <TextBox x:Name="MarketSearch" Background="Transparent" BorderThickness="0" Padding="0" TextChanged="MarketSearch_Changed" MaxLength="60" AutomationProperties.Name="Search mods"/>
+          </Grid>
+         </DockPanel>
+        </Border>
+        <ComboBox x:Name="MarketOrder" Grid.Column="2" Width="176" Height="38" SelectionChanged="MarketOrder_Changed" AutomationProperties.Name="Order"/>
+       </Grid>
+
+       <Border x:Name="MarketWindow" Visibility="Collapsed" CornerRadius="24" Background="{DynamicResource Card}" BorderBrush="{DynamicResource Edge}" BorderThickness="1.5" Padding="12" Margin="0,0,0,16">
+        <Grid>
+         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition x:Name="MarketWindowSide" Width="430"/></Grid.ColumnDefinitions>
+         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+         <Button Style="{StaticResource MarketFrame}" Click="MarketCard_Click" Focusable="False" VerticalAlignment="Center" AutomationProperties.Name="{Binding OpenName}">
+          <Grid>
+           <local:MarketPicture Source="{Binding Picture}" Kind="{Binding Kind}" Round="16"/>
+           <Border Background="{DynamicResource Gold}" BorderBrush="{DynamicResource ButtonEdge}" BorderThickness="1.5" CornerRadius="13" Padding="13,4" Margin="12" HorizontalAlignment="Left" VerticalAlignment="Top">
+            <TextBlock Text="Featured" FontSize="14" FontWeight="Bold" Foreground="{DynamicResource GoldInk}"/>
+           </Border>
+          </Grid>
+         </Button>
+         <StackPanel x:Name="MarketWindowText" Grid.Column="1" Margin="22,0,0,0" VerticalAlignment="Center">
+          <TextBlock Text="{Binding Name}" FontSize="27" FontWeight="Bold" TextWrapping="Wrap"/>
+          <TextBlock Text="{Binding By}" FontSize="14" Foreground="{DynamicResource Muted}" TextWrapping="Wrap" Margin="0,1,0,0"/>
+          <TextBlock Text="{Binding Short}" FontSize="16" TextWrapping="Wrap" Margin="0,12,0,0"/>
+          <TextBlock Text="{Binding Downloads}" FontSize="13" Foreground="{DynamicResource Muted}" Margin="0,10,0,0"/>
+          <Button x:Name="MarketWindowOpen" Content="Take a look" Click="MarketCard_Click" Tag="wave" FontSize="18" Height="50" Width="190" HorizontalAlignment="Left" Margin="-2,14,0,0" Background="{DynamicResource Gold}" Foreground="{DynamicResource GoldInk}"/>
+         </StackPanel>
+        </Grid>
+       </Border>
+
+       <StackPanel x:Name="MarketAccount" Visibility="Collapsed" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,0,10">
+        <Button x:Name="MarketUpload" Content="Upload a mod" Click="MarketUpload_Click" Width="150" Height="42" FontSize="15" Margin="0,0,8,0"/>
+        <Button x:Name="MarketMine" Content="Sign in" Click="MarketMine_Click" Width="120" Height="42" FontSize="15"/>
+       </StackPanel>
+
+       <UniformGrid x:Name="MarketShelves" Columns="5" Margin="-4,0,-4,8"/>
+
+       <ItemsControl x:Name="MarketCards" Margin="-6,0,-6,0" Focusable="False">
+        <ItemsControl.ItemsPanel><ItemsPanelTemplate><UniformGrid VerticalAlignment="Top" Columns="{Binding MarketColumns, RelativeSource={RelativeSource AncestorType=local:MainWindow}}"/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+        <ItemsControl.ItemTemplate>
+         <DataTemplate>
+          <Button Style="{StaticResource MarketCardButton}" Click="MarketCard_Click" AutomationProperties.Name="{Binding OpenName}">
+           <DockPanel>
+            <Grid DockPanel.Dock="Top">
+             <local:MarketPicture Source="{Binding Picture}" Kind="{Binding Kind}" Round="16.5,16.5,0,0"/>
+             <Border Background="{Binding KindColour}" CornerRadius="0,11,0,0" Padding="9,4,11,3" HorizontalAlignment="Left" VerticalAlignment="Bottom">
+              <StackPanel Orientation="Horizontal">
+               <Path Data="{Binding KindShape}" Fill="#082840" Stretch="Uniform" Width="13" Height="13" Margin="0,0,6,0" VerticalAlignment="Center"/>
+               <TextBlock Text="{Binding Kind}" Foreground="#082840" FontSize="12" FontWeight="Bold" VerticalAlignment="Center"/>
+              </StackPanel>
+             </Border>
+             <Border Visibility="{Binding AiVisibility}" Background="{DynamicResource Cream}" CornerRadius="11,0,0,0" Padding="11,4,9,3" HorizontalAlignment="Right" VerticalAlignment="Bottom">
+              <TextBlock Text="Made with AI" Foreground="{DynamicResource Ink}" FontSize="12" FontWeight="Bold"/>
+             </Border>
+            </Grid>
+            <DockPanel DockPanel.Dock="Bottom" Margin="14,4,14,12">
+             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Visibility="{Binding HereVisibility}">
+              <Path Data="M0,5 L4,9 L11,1" Stroke="{DynamicResource PickedEdge}" StrokeThickness="2.6" Width="12" Height="11" VerticalAlignment="Center" Margin="0,0,5,0"/>
+              <TextBlock Text="Installed" FontSize="12" FontWeight="Bold" VerticalAlignment="Center"/>
+             </StackPanel>
+             <TextBlock Text="{Binding Downloads}" FontSize="12" Foreground="{DynamicResource Muted}"/>
+            </DockPanel>
+            <StackPanel Margin="14,10,14,0" VerticalAlignment="Top">
+             <TextBlock Text="{Binding Name}" FontSize="17" FontWeight="Bold" TextWrapping="Wrap"/>
+             <TextBlock Text="{Binding By}" FontSize="12" Foreground="{DynamicResource Muted}" TextTrimming="CharacterEllipsis"/>
+             <TextBlock Text="{Binding Short}" FontSize="13" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="52" Margin="0,6,0,4"/>
+            </StackPanel>
+           </DockPanel>
+          </Button>
+         </DataTemplate>
+        </ItemsControl.ItemTemplate>
+       </ItemsControl>
+       <TextBlock x:Name="MarketNothing" Visibility="Collapsed" FontSize="16" TextAlignment="Center" TextWrapping="Wrap" Margin="20,34,20,40" AutomationProperties.LiveSetting="Polite"/>
+      </StackPanel>
+     </Grid>
+
+     <!-- signing in, uploads, one's own mods (MainWindow.MarketDesk.cs) -->
+     <Grid x:Name="MarketDesk" Visibility="Collapsed" MaxWidth="760" Margin="6,8,6,14" VerticalAlignment="Top">
+      <Border CornerRadius="34" Background="{DynamicResource Shade}" Margin="1,5,0,-4"/>
+      <Border CornerRadius="34" Background="{DynamicResource Paper}" BorderBrush="{DynamicResource Edge}" BorderThickness="2"/>
+      <Border CornerRadius="34" Background="{DynamicResource PaperMarks}" Opacity="0.24" IsHitTestVisible="False"/>
+      <StackPanel Margin="26,18,26,26">
+       <DockPanel Margin="0,0,0,14">
+        <Button x:Name="MarketDeskBack" DockPanel.Dock="Left" Content="Back" Click="MarketBack_Click" Width="100" Height="42" VerticalAlignment="Center"/>
+        <TextBlock x:Name="MarketDeskTitle" FontSize="27" FontWeight="Bold" TextWrapping="Wrap" Margin="18,0,0,0" VerticalAlignment="Center"/>
+       </DockPanel>
+       <StackPanel x:Name="MarketDeskBody"/>
+      </StackPanel>
+     </Grid>
+
+     <!-- one mod -->
+     <Grid x:Name="MarketPage" Visibility="Collapsed" MaxWidth="1040" Margin="6,8,6,14" VerticalAlignment="Top">
+      <Border CornerRadius="34" Background="{DynamicResource Shade}" Margin="1,5,0,-4"/>
+      <Border CornerRadius="34" Background="{DynamicResource Paper}" BorderBrush="{DynamicResource Edge}" BorderThickness="2"/>
+      <Border CornerRadius="34" Background="{DynamicResource PaperMarks}" Opacity="0.24" IsHitTestVisible="False"/>
+      <StackPanel Margin="26,18,26,26" SizeChanged="Market_SizeChanged">
+       <DockPanel Margin="0,0,0,14">
+        <Button x:Name="MarketBack" DockPanel.Dock="Left" Content="Back" Click="MarketBack_Click" Width="100" Height="42" VerticalAlignment="Center"/>
+        <StackPanel Margin="18,0,0,0" VerticalAlignment="Center">
+         <TextBlock Text="{Binding Name}" FontSize="27" FontWeight="Bold" TextWrapping="Wrap"/>
+         <TextBlock Text="{Binding By}" FontSize="14" Foreground="{DynamicResource Muted}" TextWrapping="Wrap"/>
+        </StackPanel>
+       </DockPanel>
+       <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition x:Name="MarketPageSide" Width="290"/></Grid.ColumnDefinitions>
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <StackPanel>
+         <Border CornerRadius="20" Background="{DynamicResource Card}" BorderBrush="{DynamicResource Edge}" BorderThickness="1.5" Padding="6">
+          <local:MarketPicture x:Name="MarketBig" Kind="{Binding Kind}" Round="14"/>
+         </Border>
+         <WrapPanel x:Name="MarketThumbs" Margin="-3,8,-3,0"/>
+        </StackPanel>
+        <StackPanel x:Name="MarketPageInfo" Grid.Column="1" Margin="22,0,0,0">
+         <Button x:Name="MarketGet" Content="Get" Click="MarketGet_Click" Tag="wave" FontSize="22" Height="60" Background="{DynamicResource Gold}" Foreground="{DynamicResource GoldInk}"/>
+         <TextBlock x:Name="MarketGetNote" Visibility="Collapsed" FontSize="13" Foreground="{DynamicResource Muted}" TextAlignment="Center" TextWrapping="Wrap" Margin="4,5,4,0" AutomationProperties.LiveSetting="Polite"/>
+         <UniformGrid Columns="2" Margin="-3,8,-3,0">
+          <Button x:Name="MarketLike" Content="Like" Click="MarketLike_Click" Visibility="Collapsed" Height="40" FontSize="15" Margin="3,0"/>
+          <Button x:Name="MarketReport" Content="Report" Click="MarketReport_Click" Visibility="Collapsed" Height="40" FontSize="15" Margin="3,0"/>
+         </UniformGrid>
+         <Border CornerRadius="17" Background="{DynamicResource Card}" BorderBrush="{DynamicResource Edge}" BorderThickness="1.5" Padding="15,12,15,7" Margin="0,12,0,0">
+          <StackPanel>
+           <Border Background="{Binding KindColour}" CornerRadius="12" Padding="11,5" HorizontalAlignment="Left" Margin="-2,0,0,11">
+            <StackPanel Orientation="Horizontal">
+             <Path Data="{Binding KindShape}" Fill="#082840" Stretch="Uniform" Width="15" Height="15" Margin="0,0,7,0" VerticalAlignment="Center"/>
+             <TextBlock Text="{Binding Kind}" Foreground="#082840" FontSize="13" FontWeight="Bold" VerticalAlignment="Center"/>
+            </StackPanel>
+           </Border>
+           <Border Visibility="{Binding AiVisibility}" Background="{DynamicResource Cream}" BorderBrush="{DynamicResource Edge}" BorderThickness="1.2" CornerRadius="12" Padding="10,4" HorizontalAlignment="Left" Margin="-2,-3,0,11">
+            <TextBlock Text="Made with AI" FontSize="13" FontWeight="Bold"/>
+           </Border>
+           <StackPanel x:Name="MarketFacts"/>
+          </StackPanel>
+         </Border>
+         <Border x:Name="MarketCode" CornerRadius="17" Background="{DynamicResource GoldNote}" BorderBrush="{DynamicResource Edge}" BorderThickness="1.5" Padding="15,10" Margin="0,10,0,0">
+          <TextBlock Text="This mod contains code. The launcher asks you before it runs." FontSize="13" TextWrapping="Wrap"/>
+         </Border>
+        </StackPanel>
+       </Grid>
+       <TextBlock Text="About this mod" Style="{StaticResource CardTitle}" Margin="2,20,0,6"/>
+       <TextBlock x:Name="MarketAbout" FontSize="15" LineHeight="22" TextWrapping="Wrap" MaxWidth="720" HorizontalAlignment="Left" Margin="2,0,0,0"/>
+      </StackPanel>
+     </Grid>
     </Grid>
    </ScrollViewer>
 
@@ -410,17 +572,6 @@
        </DockPanel>
       </Border>
       <StackPanel x:Name="GameSettingsPanel"/>
-
-      <!-- Experimental fixes for this PC -->
-      <Border x:Name="FixesCard" Style="{StaticResource SettingsCard}">
-       <StackPanel>
-        <TextBlock Text="Renderer fixes" Style="{StaticResource CardTitle}"/>
-        <TextBlock Style="{StaticResource CardHint}" Text="Empty Mii portraits, freezes and black flashes, mostly on AMD graphics. The launcher's own extras need them too: FPS in the game, going inside from anywhere, fast-forward that stays on, and Switch 2 controllers. Leave them on, unless the picture is wrong."/>
-        <CheckBox x:Name="AmdFixesToggle" Content="Use LTDLauncher's renderer fixes" Margin="0,9,0,0"
-           Checked="AmdFixes_Changed" Unchecked="AmdFixes_Changed"/>
-        <TextBlock x:Name="AmdFixesStatus" Style="{StaticResource CardHint}" Margin="36,3,0,0"/>
-       </StackPanel>
-      </Border>
 
       <!-- Launcher -->
       <Border x:Name="LauncherCard" Style="{StaticResource SettingsCard}">

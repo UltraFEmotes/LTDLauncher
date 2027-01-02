@@ -70,6 +70,24 @@ ltdkit model build .\my-moves --mod .\mod-kit\MyMod
 * The change is the same for every Mii. For a file with a new name, a new animation is added, and something has to ask for it, for example an [AI tree](behaviour.md).
 * You cannot add bones to a Mii.
 
+### A move with a name of its own
+
+AI trees ask for moves by the names in a list of the game. Put yours in that list with a file in a folder `moves`:
+
+```json
+{
+  "take": {"AnimationDemoDM104071": ["SwimBreaststroke*"]},
+  "moves": {"MyMod_Wave": "MyModWave", "MyMod_Swim": "SwimBreaststrokeLpH0W0"}
+}
+```
+
+```powershell
+ltdkit move build .\moves --mod .\mod-kit\MyMod
+```
+
+* `moves`: the name for the trees, and the animation it plays. Build your own animations first (`model build`).
+* `take` is only needed for animations of the game's scenes: everyday moves can only play what is in `AnimationProduct`. They are copied on the player's PC, from the player's own game.
+
 ## Good to know
 
 * The pictures stay where the UV map puts them. A new piece needs a UV map too: put it on a spot with the colour you want.

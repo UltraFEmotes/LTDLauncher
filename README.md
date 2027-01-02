@@ -10,6 +10,7 @@ An unofficial launcher and modding kit for the PC port of *Tomodachi Life: Livin
 
 - **Sets up the game** from your own files, with a progress bar. You can stop and go on later.
 - **Mods:** drop a `.ltdlmod`, or the `.zip` it came in, on the window to install it. Mods that change the same file are combined.
+- **Marketplace:** find mods, install them with one click, and share your own.
 - **Saves:** separate islands you can import, export and edit. Every change is backed up first. Each one can have a shortcut that opens it right away.
 - **Miis:** export residents, and put Mii files (`.ltdmii`, or ShareMii's `.ltd`) over the ones on your island.
 - **Look:** the game's moving menu background in any colour, themes, and your own picture or font.

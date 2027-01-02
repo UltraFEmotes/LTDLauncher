@@ -9,6 +9,9 @@ public enum SessionOutcome { Clean, Stalls, Froze, Crashed, Failed, Unknown }
 /// <summary>What the last game session did, read from the native build's own log (and crash report) after it ended.</summary>
 public sealed record SessionReport(SessionOutcome Outcome, string Title, IReadOnlyList<string> Details, string? LogPath)
 {
+    /// <summary>v0.3.4: the graphics card was lost (VK_ERROR_DEVICE_LOST) and the renderer gave up.</summary>
+    public bool LostCard { get; init; }
+
     public string Summary => Details.Count == 0 ? Title : Title + " - " + Details[0];
 
     private static readonly Regex Stall = new(@"NO FRAME PRESENTED FOR ([0-9.]+) s", RegexOptions.Compiled);
@@ -30,7 +33,7 @@ public sealed record SessionReport(SessionOutcome Outcome, string Title, IReadOn
     {
         var details = new List<string>();
         double maxStall = 0, lastRecovered = 0;
-        bool closedByUser = false, shutdownClean = false, stillStalled = false, notImplemented = false;
+        bool closedByUser = false, shutdownClean = false, stillStalled = false, notImplemented = false, lostCard = false;
         long frames = -1;
         string? rescueLine = null, remembered = null, crashLine = null, fatal = null;
         if (logPath is not null && File.Exists(logPath))
@@ -50,6 +53,7 @@ public sealed record SessionReport(SessionOutcome Outcome, string Title, IReadOn
                     { lastRecovered = Math.Max(lastRecovered, r); stillStalled = false; }
                 }
                 else if (line.Contains(": FATAL: ", StringComparison.Ordinal)) fatal = line[(line.IndexOf(": FATAL: ", StringComparison.Ordinal) + 9)..].Trim();
+                else if (line.StartsWith("nvn_vk: ", StringComparison.Ordinal) && line.EndsWith(" failed: VK_ERROR_DEVICE_LOST", StringComparison.Ordinal)) lostCard = true;
                 else if (line.StartsWith("window closed by the user", StringComparison.Ordinal)) closedByUser = true;
                 else if (line.StartsWith("nvn_vk: shutdown clean", StringComparison.Ordinal)) shutdownClean = true;
                 else if (line.Contains("NOT IMPLEMENTED in the Vulkan back end", StringComparison.Ordinal)) notImplemented = true;
@@ -86,6 +90,7 @@ public sealed record SessionReport(SessionOutcome Outcome, string Title, IReadOn
         if (remembered is not null) details.Add("AMD fix: a shader the driver never finished was remembered; the next start skips it");
         if (notImplemented) details.Add("The renderer met an operation it does not implement (see the log)");
 
+        if (lostCard) details.Insert(0, "The graphics card stopped answering");
         if (fatal is not null)                          // v0.2.0: the reason the game itself gave, in front of the rest
             details.Insert(0, fatal.StartsWith(GameFiles.Compiler + " cannot be loaded", StringComparison.Ordinal) ? GameFiles.RuntimeText + " Get it from microsoft.com, then try again."
                 : fatal.Length > 200 ? fatal[..200] + "..." : fatal);
@@ -123,6 +128,32 @@ public sealed record SessionReport(SessionOutcome Outcome, string Title, IReadOn
             outcome = SessionOutcome.Unknown;
             title = logPath is null ? "Ended (no game log found)" : "Ended";
         }
-        return new SessionReport(outcome, title, details, logPath);
+        return new SessionReport(outcome, title, details, logPath) { LostCard = lostCard };
     }
+}
+
+/// <summary>v0.3.4: which cards this PC has, asked the way the game asks (nvn_gl.c, gpu_has_nvidia).</summary>
+public static class GraphicsCards
+{
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private struct Display
+    {
+        public int Size;
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 128)] public string Text;
+        public int Flags;
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 128)] public string Id;
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 128)] public string Key;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern bool EnumDisplayDevicesW(string? device, uint number, ref Display display, uint flags);
+
+    public static IEnumerable<string> Ids()
+    {
+        var d = new Display { Size = System.Runtime.InteropServices.Marshal.SizeOf<Display>() };
+        for (uint i = 0; i < 64 && EnumDisplayDevicesW(null, i, ref d, 0); i++) yield return d.Id;
+    }
+
+    public static bool HasNvidia() => Ids().Any(id => id.Contains("VEN_10DE", StringComparison.OrdinalIgnoreCase));
 }

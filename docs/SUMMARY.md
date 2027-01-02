@@ -13,6 +13,7 @@
 
 ## The launcher
 
+* [Marketplace](launcher/marketplace.md)
 * [Saves](launcher/saves.md)
 * [Miis](launcher/miis.md)
 * [Look](launcher/look.md)

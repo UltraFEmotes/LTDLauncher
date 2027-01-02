@@ -137,6 +137,57 @@
     </ControlTemplate>
    </Setter.Value></Setter>
   </Style>
+  <!-- the marketplace: a card on the shelf, a category, the window's picture and the small pictures -->
+  <Style x:Key="MarketCardButton" TargetType="Button">
+   <Setter Property="Cursor" Value="{DynamicResource HandCursor}"/><Setter Property="Margin" Value="6"/>
+   <Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="FontFamily" Value="{DynamicResource MenuFont}"/>
+   <Setter Property="Template"><Setter.Value>
+    <ControlTemplate TargetType="Button">
+     <Grid>
+      <Border CornerRadius="18" Background="{DynamicResource Shade}" Opacity="0.55" Margin="1,4,1,-3"/>
+      <Grid x:Name="Lift">
+       <Border CornerRadius="18" Background="{DynamicResource Card}"/>
+       <ContentPresenter Margin="1.5"/>
+       <Border x:Name="Edge" CornerRadius="18" BorderBrush="{DynamicResource Edge}" BorderThickness="1.5" IsHitTestVisible="False"/>
+      </Grid>
+     </Grid>
+     <ControlTemplate.Triggers>
+      <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Edge" Property="BorderBrush" Value="{DynamicResource PickedEdge}"/><Setter TargetName="Edge" Property="BorderThickness" Value="2.5"/>
+       <Setter TargetName="Lift" Property="RenderTransform"><Setter.Value><TranslateTransform Y="-3"/></Setter.Value></Setter></Trigger>
+      <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Edge" Property="BorderBrush" Value="{DynamicResource Ink}"/><Setter TargetName="Edge" Property="BorderThickness" Value="2.5"/></Trigger>
+      <Trigger Property="IsPressed" Value="True"><Setter TargetName="Lift" Property="RenderTransform"><Setter.Value><TranslateTransform Y="2"/></Setter.Value></Setter></Trigger>
+     </ControlTemplate.Triggers>
+    </ControlTemplate>
+   </Setter.Value></Setter>
+  </Style>
+  <Style x:Key="MarketShelfButton" TargetType="Button">
+   <Setter Property="Cursor" Value="{DynamicResource HandCursor}"/><Setter Property="Margin" Value="4,0,4,8"/><Setter Property="FontFamily" Value="{DynamicResource MenuFont}"/>
+   <Setter Property="Template"><Setter.Value>
+    <ControlTemplate TargetType="Button">
+     <Border x:Name="Plate" Height="38" CornerRadius="19" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1.5" Padding="6,0"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+     <ControlTemplate.Triggers>
+      <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Plate" Property="BorderBrush" Value="{DynamicResource PickedEdge}"/></Trigger>
+      <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Plate" Property="BorderBrush" Value="{DynamicResource Ink}"/></Trigger>
+     </ControlTemplate.Triggers>
+    </ControlTemplate>
+   </Setter.Value></Setter>
+  </Style>
+  <Style x:Key="MarketFrame" TargetType="Button">
+   <Setter Property="Cursor" Value="{DynamicResource HandCursor}"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button"><ContentPresenter/></ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key="MarketThumb" TargetType="Button">
+   <Setter Property="Cursor" Value="{DynamicResource HandCursor}"/><Setter Property="Margin" Value="3"/>
+   <Setter Property="Template"><Setter.Value>
+    <ControlTemplate TargetType="Button">
+     <Border x:Name="Plate" CornerRadius="12" Background="{DynamicResource Card}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="2.5" Padding="2"><ContentPresenter/></Border>
+     <ControlTemplate.Triggers>
+      <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Plate" Property="BorderBrush" Value="{DynamicResource PickedEdge}"/></Trigger>
+      <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Plate" Property="BorderBrush" Value="{DynamicResource Ink}"/></Trigger>
+     </ControlTemplate.Triggers>
+    </ControlTemplate>
+   </Setter.Value></Setter>
+  </Style>
   <Style x:Key="CardTitle" TargetType="TextBlock">
    <Setter Property="FontSize" Value="19"/><Setter Property="FontWeight" Value="Bold"/><Setter Property="TextWrapping" Value="Wrap"/>
   </Style>

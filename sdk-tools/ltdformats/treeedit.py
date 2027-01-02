@@ -19,6 +19,10 @@ A node is its number in the "from" tree (ltdkit ai tree lists them), or the name
     {"do": "link", "node": 4, "kind": "transition", "n": 0, "to": 18}
     {"do": "choice", "node": 4, "answer": "Choice02", "to": 20}       one more answer that leads to a node
     {"do": "ask", "node": "pick", "query": "roll", "inputs": {"Input": 0}}   inputs that take a query's outputs
+    {"do": "branch", "node": "group", "to": "pick", "like": {"of": "dice", "node": 4, "n": 0}, "when": 3}
+          one more child of a node, of the same make as a child link of the game (without "of": of the "from" tree as it was);
+          "when": the number a selector chooses it by
+    {"do": "start", "node": "group", "command": 0}                    the tree (or one of its commands) starts at this node
 
 It holds only names and numbers, never a piece of the game's file."""
 import re
@@ -35,6 +39,8 @@ FIELDS = {                                         # do -> (needed, allowed besi
     "link": ({"node", "kind", "to"}, {"n"}),
     "choice": ({"node", "answer", "to"}, set()),
     "ask": ({"node", "query", "inputs"}, set()),
+    "branch": ({"node", "to", "like"}, {"when"}),
+    "start": ({"node"}, {"command"}),
 }
 
 
@@ -68,6 +74,7 @@ def build(spec, read_tree):
     if spec["tree"] != spec["from"]:
         doc.header[1] = doc.string(full_name(spec["tree"]))      # the file's own name
     others = {k: AinbDoc.parse(read_tree(v)) for k, v in spec.get("uses", {}).items()}
+    before = AinbDoc.parse(read_tree(spec["from"]))
     names = {}
 
     def node(v):
@@ -128,6 +135,28 @@ def build(spec, read_tree):
                 if first is None:
                     raise AinbError("one of the inputs must take output 0")
                 doc.use_query(node(e["node"]), node(e["query"]), first, more=[(k, o) for k, o in takes.items() if k != first])
+            elif do == "branch":
+                like = e["like"]
+                if not isinstance(like, dict) or "node" not in like or set(like) - {"of", "node", "n"} or "of" in like and like["of"] not in others:
+                    raise AinbError('"like" is {"node": number, "n": which child link} and perhaps "of": a name in "uses"')
+                src, at, n = others[like["of"]] if "of" in like else before, like["node"], like.get("n", 0)
+                if isinstance(at, bool) or not isinstance(at, int) or not 0 <= at < len(src.nodes):
+                    raise AinbError("no node %r to be like" % (at,))
+                links = src.plugs(at, "child")
+                if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n < len(links):
+                    raise AinbError("node %d has %d child link(s), no number %r" % (at, len(links), n))
+                raw = bytearray(links[n][1])
+                struct.pack_into("<iI", raw, 0, node(e["to"]), doc.string(src.pool_text(struct.unpack_from("<I", raw, 4)[0])))
+                if "when" in e:
+                    if len(raw) < 16:
+                        raise AinbError("a link like that one has no number to choose it by")
+                    struct.pack_into("<i", raw, 12, e["when"])
+                doc.add_plug(node(e["node"]), "child", raw)
+            elif do == "start":
+                command = e.get("command", 0)
+                if isinstance(command, bool) or not isinstance(command, int) or not 0 <= command < len(doc.commands):
+                    raise AinbError("the tree has %d command(s), no number %r" % (len(doc.commands), command))
+                doc.set_root(node(e["node"]), command)
         except (AinbError, TypeError, AttributeError, struct.error, ValueError) as err:
             raise AinbError("edit %d %s: %s" % (i, e if isinstance(e, dict) else repr(e), err)) from None
     return doc.build()

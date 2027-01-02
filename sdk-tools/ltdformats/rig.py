@@ -174,8 +174,9 @@ class Rig:
     def copy(self, at, size, room=0):
         """The same bytes again, pointers included; `room` for more after them."""
         out = self.add(bytes(self.data[at:at + size]) + bytes(room))
+        old = self.pointers()
         for k in range(0, size, 8):
-            section = self.pointers().get(at + k, self.new.get(at + k))
+            section = old.get(at + k, self.new.get(at + k))
             if section is not None:
                 self.new[out + k] = section
         return out
@@ -211,12 +212,14 @@ class Rig:
         for k, (ptr, pos, length, _, _) in enumerate(self.sections):
             raw = self.entries[k]
             at = sorted(a for a, s in self.new.items() if s == k)
-            while at:                                          # neighbours share an entry
+            more, i = [], 0
+            while i < len(at):                                 # neighbours share an entry
                 n = 1
-                while n < len(at) and n < 255 and at[n] == at[0] + 8 * n:
+                while i + n < len(at) and n < 255 and at[i + n] == at[i] + 8 * n:
                     n += 1
-                raw += struct.pack("<IH2B", at[0], 1, n, 0)
-                at = at[n:]
+                more.append(struct.pack("<IH2B", at[i], 1, n, 0))
+                i += n
+            raw += b"".join(more)
             rows += struct.pack("<Q4I", ptr, pos + shift if k else pos, length if k else size, len(entries) // 8, len(raw) // 8)
             entries += raw
         out = bytes(self.data) + bytes(self.behind + shift - size) + bytes(self.rest) + b"_RLT" + struct.pack("<3I", table, len(self.sections), 0) + rows + entries

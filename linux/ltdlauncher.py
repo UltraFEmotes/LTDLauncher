@@ -366,10 +366,6 @@ def window(first_file=None, first_tab=0):
         tk.Checkbutton(set_list, text="Next start only: allow the in-game F1 page (to remap buttons)", variable=f1_page, bg=CARD, fg=INK, activeforeground=INK, activebackground=CARD,
                        highlightthickness=0, selectcolor=CARD).pack(anchor="w")
         button(set_list, "Open controllers.ini", lambda: open_path(core.CONTROLS)).pack(anchor="w", pady=(2, 0))
-        fixes = tk.BooleanVar(value=core.options().get("renderer_fixes", True))
-        tk.Label(set_list, text="Renderer", bg=CARD, fg=GOLD, font=F(12, "bold")).pack(anchor="w", pady=(12, 2))
-        tk.Checkbutton(set_list, text="LTDLauncher's renderer fixes (leave on, unless the picture is wrong)", variable=fixes, bg=CARD, fg=INK, activeforeground=INK, activebackground=CARD,
-                       highlightthickness=0, selectcolor=CARD, command=lambda: core.set_option("renderer_fixes", bool(fixes.get()))).pack(anchor="w", pady=(0, 16))
 
     # ---- islands
     isl_bar, isl_list = scroll_tab("Islands")

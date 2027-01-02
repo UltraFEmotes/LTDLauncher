@@ -105,8 +105,9 @@ import zlib
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from ltdformats import dreams, pages, bflyt, bfres, gltf, rig, walls, zs, sarc, msbt, msbp, msbpcolor, byml, bymljson, restbl, bntx, bwav, opus, bars, bfont, gamedata, miifile, miilook, modsettings, ainb, ainbtree, treeedit, talktree  # noqa: E402
+from ltdformats import moves  # noqa: E402
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 WINDOWS = os.name == "nt"
 PLUGIN = "plugin.dll" if WINDOWS else "plugin.so"      # the built file of a code mod; mod.json says plugin.dll on both
 LANGS = ["USen", "USes", "USfr", "EUen", "EUde", "EUes", "EUfr", "EUit", "EUnl", "JPja", "KRko", "CNzh", "TWzh"]
@@ -416,6 +417,8 @@ def sync_restbl(mod, romfs):
         grow = max(0, zs.size(f) - zs.size(stock))
         if rel.endswith(".bfres.zs") and zs.size(f) != zs.size(stock):
             grow += model_growth(f, stock)
+        if rel == moves.LIST and grow:
+            grow += moves.room(f.read_bytes(), stock.read_bytes())
         if grow > 0:
             table.set(rel, entry + grow)
             raised.append((rel, entry, entry + grow))
@@ -3942,6 +3945,7 @@ def cmd_place_unlock(a):
 # AI/<Key>.root.ainb in Pack/AI.Product.100.pack.zs; AinParam). An object takes part through its MapObjectAITargetParam
 # (AIAffordanceKey and murmur3 AIAffordanceHash lists, in its pack and in RSDB). Research and checks: README, 19 Dec 2026.
 AI_PACK = "Pack/AI.Product.100.pack.zs"
+MOVES_MODEL = "Model/AnimationProduct.bfres.zs"
 AIN_MSBT = "ProgramMsg/Ai/Ain.msbt"
 
 
@@ -4245,6 +4249,78 @@ def cmd_ai_build(a):
         print("AI tree %s from %s: %d edit(s), %d KB" % (spec["tree"], spec["from"], len(spec.get("edit", [])), (len(data) + 1023) // 1024))
     write_mod_file(a.mod, AI_PACK, pack.build())
     finish_mod(a.mod, romfs, a, [AI_PACK], "your .json files")
+    return 0
+
+
+def move_specs(folder):
+    """{name for the AI trees: animation}, {file of the game: animations to take from it} of the files in a folder, checked."""
+    out, take = {}, {}
+    for p in sorted(Path(folder).rglob("*.json")):
+        try:
+            found, some = moves.check(json.loads(p.read_text(encoding="utf-8")))
+        except ValueError as e:
+            raise SystemExit("%s: %s" % (p, e))
+        twice = set(found) & set(out)
+        if twice:
+            raise SystemExit("%s: %s is in another file, too." % (p, ", ".join(sorted(twice))))
+        out.update(found)
+        for file, names in some.items():
+            take[file] = take.get(file, []) + names
+    if not out and not take:
+        raise SystemExit("No .json files in %s." % folder)
+    return out, take
+
+
+def take_films(romfs, film, take):
+    """Puts animations of other files of the game into film (AnimationProduct, a Rig); their names."""
+    done, have = [], set(film.animations())
+    for file, some in take.items():
+        source = Path(romfs) / "Model" / (file + ".bfres.zs")
+        if not source.is_file():
+            raise SystemExit("The game has no file %s." % file)
+        data = rig.Rig(zs.read(source))
+        names = data.animations()
+        for pattern in some:
+            found = [n for n in names if fnmatch.fnmatchcase(n, pattern)]
+            if not found:
+                raise SystemExit("%s has no animation %s." % (file, pattern))
+            for name in found:
+                if name in done:
+                    continue
+                if name in have:
+                    raise SystemExit("There is an animation %s already." % name)
+                film.set_animation(name, *names[name][1:], data.tracks(name))
+                done.append(name)
+                print("Took %s from %s" % (name, file))
+    return done
+
+
+def cmd_move_build(a):
+    romfs = Path(find_romfs(a.romfs))
+    wanted, take = move_specs(a.dir)
+    film, written = rig.Rig(table_current(romfs, a.mod, MOVES_MODEL)), []
+    if take_films(romfs, film, take):
+        written.append(MOVES_MODEL)
+    have = set(film.animations())
+    missing = sorted(set(wanted.values()) - have)
+    if missing:
+        raise SystemExit("There is no animation %s. Put your own in first (ltdkit model build)." % ", ".join(missing))
+    if written:
+        write_mod_file(a.mod, MOVES_MODEL, film.build())
+    if not wanted:
+        finish_mod(a.mod, romfs, a, written, "your .json files")
+        return 0
+    own = Path(a.mod) / "romfs" / moves.LIST
+    owner = (read_manifest(Path(a.mod)) or {}).get("id") or a.id or Path(a.mod).resolve().name
+    try:
+        data = moves.add((own if own.is_file() else romfs / moves.LIST).read_bytes(), wanted, owner)
+    except ValueError as e:
+        raise SystemExit(str(e))
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.write_bytes(data)
+    for name, plays in sorted(wanted.items()):
+        print("Move %s plays %s" % (name, plays))
+    finish_mod(a.mod, romfs, a, written + [moves.LIST], "your .json files")
     return 0
 
 
@@ -4926,6 +5002,9 @@ CODE_040 = re.compile(rb"ltdevents\.h|ltdpage\.h|ltdanswers\.h|\bltd_(?:type|rem
 def needs_newer(recipe, files):
     """The LTDSDK a package needs when 0.2.0 cannot build it; None when it can."""
     numbers = lambda v: isinstance(v, list) and any(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v)
+    trees = tuple(s["dir"] + "/" for s in recipe["steps"] if s["do"] == "ai build")
+    if any(s["do"] == "move build" for s in recipe["steps"]) or trees and any(n.startswith(trees) and re.search(rb'"do":\s*"(branch|start)"', raw) for n, raw in files.items()):
+        return "0.4.2"
     if any(n.startswith("code/src/") and CODE_040.search(raw) for n, raw in files.items()):
         return "0.4.0"
     if any(s["do"] in ("dream build", "page add") for s in recipe["steps"]) or any(s.get("accent") in ("japanese", "korean", "chinese", "taiwanese") for s in recipe["steps"]):
@@ -4963,6 +5042,7 @@ RECIPE_STEPS = {                                  # do -> (ltdkit words, positio
     "layout clone": (["layout", "clone"], "source", None),
     "ai clone": (["ai", "clone"], "behaviour", None),
     "ai build": (["ai", "build"], "dir", "dir"),
+    "move build": (["move", "build"], "dir", "dir"),
     "dream build": (["dream", "build"], "dir", "dir"),
     "page add": (["page", "add"], "page", None),
     "tex clone": (["tex", "clone"], "source", None),
@@ -4975,7 +5055,7 @@ RECIPE_STEPS = {                                  # do -> (ltdkit words, positio
     "code build": (None, None, None),
     "files": (None, "dir", "dir"),
 }
-PACK_TYPES = {"text build": (".txt",), "data build": (".json",), "tex build": (".png",), "model build": (".obj", ".glb"), "sound build": SOUND_TYPES, "font build": (".ttf", ".otf"), "cloth sign": (".png",), "ai build": (".json",), "dream build": (".json",),
+PACK_TYPES = {"text build": (".txt",), "data build": (".json",), "tex build": (".png",), "model build": (".obj", ".glb"), "sound build": SOUND_TYPES, "font build": (".ttf", ".otf"), "cloth sign": (".png",), "ai build": (".json",), "move build": (".json",), "dream build": (".json",),
               "files": None}          # files: any type, but never a copy of a game file
 CODE_TYPES = (".c", ".cpp", ".h", ".hpp")
 PACK_EXTRA = ("README.md", "README.txt", "LICENSE", "LICENSE.txt", "icon.png", "clock.txt", "settings.txt", "settings.json", "probe.txt")
@@ -5040,7 +5120,7 @@ def default_recipe(src):
     if text.is_dir():
         for lang in sorted(p.name for p in text.iterdir() if p.is_dir() and p.name in LANGS):
             steps.append({"do": "text build", "dir": "text/" + lang, "lang": lang})
-    for do, folder in (("data build", "data"), ("tex build", "tex"), ("model build", "model"), ("sound build", "sound"), ("font build", "font"), ("ai build", "ai"), ("dream build", "dreams"), ("files", "files")):
+    for do, folder in (("data build", "data"), ("tex build", "tex"), ("model build", "model"), ("sound build", "sound"), ("font build", "font"), ("move build", "moves"), ("ai build", "ai"), ("dream build", "dreams"), ("files", "files")):
         if (src / folder).is_dir():
             steps.append({"do": do, "dir": folder})
     steps += last
@@ -5385,6 +5465,10 @@ def pack_mod(a, base):
             for p, _ in tree_specs(folder):
                 files[d + "/" + p.relative_to(folder).as_posix()] = p.read_bytes()
             report.append("AI trees: %d" % sum(1 for k in files if k.startswith(d + "/")))
+        elif do == "move build":
+            report.append("moves: %d" % len(move_specs(folder)[0]))
+            for p in sorted(folder.rglob("*.json")):
+                files[d + "/" + p.relative_to(folder).as_posix()] = p.read_bytes()
         elif do == "dream build":
             for p, _ in dream_specs(folder):
                 files[d + "/" + p.relative_to(folder).as_posix()] = p.read_bytes()
@@ -6067,6 +6151,12 @@ def main(argv=None):
     aib.add_argument("dir"); aib.add_argument("--mod", required=True)
     aib.add_argument("--id"); aib.add_argument("--name"); aib.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"])
     aib.set_defaults(fn=cmd_ai_build)
+
+    mv = top.add_parser("move", help="Mii moves: let AI trees play animations of your own").add_subparsers(dest="cmd", required=True)
+    mvb = mv.add_parser("build", help="put the moves of your .json files into the game's list of moves")
+    mvb.add_argument("dir", help='a folder with files like {"moves": {"MyMod_Wave": "MyModWave"}}: the name for the trees (ASName), and the animation'); mvb.add_argument("--mod", required=True)
+    mvb.add_argument("--id"); mvb.add_argument("--name"); mvb.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"])
+    mvb.set_defaults(fn=cmd_move_build)
 
     dr = top.add_parser("dream", help="dreams: see the game's, make your own").add_subparsers(dest="cmd", required=True)
     drl = dr.add_parser("list", help="the game's dreams; with a name: its poses, outfits and effects")

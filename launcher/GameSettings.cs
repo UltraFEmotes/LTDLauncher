@@ -142,7 +142,7 @@ public sealed class GameSettings
 
         new("profile", Graphics, "Quality profile", "Low sets 540p and a steady clock for weak or integrated GPUs (overrides those three settings).", "choice", "custom",
             C("custom", "Custom", "low", "Low (weak GPU)")),
-        new("renderer", Graphics, "Renderer", "Automatic: OpenGL on NVIDIA, Vulkan elsewhere. The launcher starts Vulkan unless you choose OpenGL.", "choice", "auto",
+        new("renderer", Graphics, "Renderer", "Automatic: Vulkan. If your NVIDIA card cannot run the game with it, the launcher changes this to OpenGL.", "choice", "auto",
             C("auto", "Automatic", "always_vulkan", "Vulkan", "opengl", "OpenGL (NVIDIA cards)")),
         new("gpu", Graphics, "Graphics card", "auto, a number from the game log, or part of the name (Intel, RTX...).", "text", "auto", []),
         new("anisotropic_filtering", Graphics, "Texture filtering", "Sharper textures at flat angles. 'Game' keeps the game's own values.", "choice", "game",

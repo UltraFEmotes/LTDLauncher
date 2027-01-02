@@ -464,7 +464,7 @@ public partial class MainWindow : Window
     {
         if (new SetupWindow(this, project!).ShowDialog() == true)
         {
-            Save(profile with { AmdFixes = Fixes?.Available == true }, "The game is ready. Press Visit Island.");      // (the renderer with the fixes, when it came along)
+            SetStatus("The game is ready. Press Visit Island.");
             LoadGameCursor();                                 // the game's logo, background, font and pointer can be read now
         }
         Refresh();
@@ -472,22 +472,18 @@ public partial class MainWindow : Window
 
     // ---------------------------------------------------------------- v0.6.0: Settings > the game's PC settings
     private FixesHost? Fixes => project is null ? null : new FixesHost(project);
-    private bool FixesActive => projectSelected && profile.AmdFixes && Fixes?.Available == true;
+    /// <summary>v0.3.4: the renderer with our fixes starts the game whenever it came along. Two exceptions: OpenGL is chosen (the
+    /// fixes are Vulkan fixes), and launcher\local-data\renderer-fixes.txt says "off" (for finding a problem).</summary>
+    private bool FixesActive => projectSelected && project is not null && Fixes?.Available == true && !OpenGlChosen(project)
+        && !FixesHost.LocalSwitch(project, "renderer-fixes.txt", "off");
+    private static bool OpenGlChosen(NativeProject project)
+    {
+        try { return new GameSettings(project.GraphicsIni).WantsOpenGl(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { return false; }
+    }
 
     private void RefreshPcSettings(bool hasProject, bool busy)
     {
-        var fixes = Fixes;
-        bool fixesAvailable = fixes?.Available == true;
-        loadingSettings = true;
-        AmdFixesToggle.IsChecked = profile.AmdFixes;
-        loadingSettings = false;
-        AmdFixesToggle.IsEnabled = hasProject && fixesAvailable && !busy;
-        AmdFixesStatus.Text = !hasProject ? "Only for the project build (Versions)."
-            : !fixesAvailable ? "This copy of the launcher came without them."
-            : profile.AmdFixes ? "On. Your settings, controls and island are the same with and without them."
-            : "Off: Visit Island starts the normal renderer.";
-        FixesBadge.Visibility = FixesActive ? Visibility.Visible : Visibility.Collapsed;
-
         if (!hasProject || project is null)
         {
             GameSettingsPanel.Visibility = Visibility.Collapsed;
@@ -531,12 +527,12 @@ public partial class MainWindow : Window
         ShowSection(shownSection);
     }
 
-    // v0.3.3: the Settings page shows one section at a time: Look, the groups of the game's settings, Renderer fixes, Launcher
+    // v0.3.3: the Settings page shows one section at a time: Look, the groups of the game's settings, Launcher
     private string shownSection = "Look";
 
     private void BuildSectionButtons()
     {
-        foreach (var section in new[] { "Look" }.Concat(GameSettings.Sections).Append("Renderer fixes").Append("Launcher"))
+        foreach (var section in new[] { "Look" }.Concat(GameSettings.Sections).Append("Launcher"))
         {
             var button = new Button { Content = section == "Performance and shaders" ? "Performance" : section, Uid = section, FontSize = 13, MinHeight = 34, Padding = new Thickness(6, 4, 6, 4), Margin = new Thickness(3, 0, 3, 6) };
             button.Click += (_, _) => { ShowSection(section); SettingsView.ScrollToTop(); };
@@ -553,7 +549,6 @@ public partial class MainWindow : Window
         LookCard.Visibility = When(section == "Look");
         GameSettingsCard.Visibility = When(GameSettings.Sections.Contains(section));
         foreach (var (name, card) in sectionCards) card.Visibility = When(name == section);
-        FixesCard.Visibility = When(section == "Renderer fixes");
         LauncherCard.Visibility = DiagnosticsCard.Visibility = When(section == "Launcher");
     }
 
@@ -716,14 +711,6 @@ public partial class MainWindow : Window
     private void OpenControllers_Click(object sender, RoutedEventArgs e) { if (project is not null) OpenPath(project.ControllersIni, false); }
     private void OpenLogs_Click(object sender, RoutedEventArgs e) { if (project is not null) OpenPath(project.LogsFolder, true); }
     private void OpenLastLog_Click(object sender, RoutedEventArgs e) { if (lastReport?.LogPath is string log) OpenPath(log, false); }
-
-    private void AmdFixes_Changed(object sender, RoutedEventArgs e)
-    {
-        if (loadingSettings || runningGame is not null) return;
-        bool on = AmdFixesToggle.IsChecked == true;
-        if (on == profile.AmdFixes) return;
-        Save(profile with { AmdFixes = on }, on ? "Renderer fixes on, from the next visit." : "Renderer fixes off, from the next visit.");
-    }
 
     /// <summary>v0.2.0: what the game cannot start without, told before the start instead of at the end of its log.</summary>
     private bool GameFilesReady(NativeProject native)
@@ -920,6 +907,7 @@ public partial class MainWindow : Window
             MarkTab(tab, active);
             if (active)
             {
+                if (id == "market") OpenMarket();
                 if (id == "miis") LoadMiiSaves();
                 if (id == "saves") LoadSaves();
                 if (id == "controls") StartPads();
@@ -940,7 +928,8 @@ public partial class MainWindow : Window
     protected override void OnPreviewKeyDown(System.Windows.Input.KeyEventArgs e)
     {
         if (PadKey(e)) return;
-        if (e.Key == System.Windows.Input.Key.Escape && HomeView.Visibility != Visibility.Visible && !ListOpen)      // (an open list closes first)
+        if (e.Key == System.Windows.Input.Key.Escape && MarketModOpen && !ListOpen) { CloseMarketMod(back: true); e.Handled = true; }   // (back to the shelf first)
+        else if (e.Key == System.Windows.Input.Key.Escape && HomeView.Visibility != Visibility.Visible && !ListOpen)      // (an open list closes first)
         {
             ShowPage("play");
             e.Handled = true;
@@ -1161,11 +1150,9 @@ public partial class MainWindow : Window
                 if (AskAboutMissingMods(native, selected) is not { } answer) { SetStatus("Not started."); return; }
                 selected = answer;
             }
-            bool useFixes = native is not null && FixesActive;
+            bool useFixes = native is not null && FixesActive && !selected.Any(c => NativeBridgeGate.IsReservedId(c.Mod.Manifest.Id));
             // v0.11: code mods (plugin.dll, LTDSDK ltdkit code) run with the fixed renderer too: it has the same plugin loader
             // (tomo.c, plugin api 2). Only the reviewed SDK packages stay pinned to the normal renderer's runtime hash.
-            if (useFixes && selected.Any(c => NativeBridgeGate.IsReservedId(c.Mod.Manifest.Id)))
-                throw new InvalidOperationException("The reviewed SDK packages are checked against the normal renderer only. Turn off the renderer fixes (Settings) for that visit, or untick them.");
             if (native is null) start = LauncherCore.BuildLaunch(profile);
             else if (selected.Length == 0)
             {
@@ -1290,6 +1277,11 @@ public partial class MainWindow : Window
                 var report = await Task.Run(() => SessionReport.Analyze(log, exitCode, started, ended, native.Work));
                 ShowReport(report);
                 SetStatus("Last session: " + report.Summary);
+                if (report.LostCard && (ended - started).TotalMinutes < 3 && !OpenGlChosen(native) && GraphicsCards.HasNvidia())
+                {   // v0.3.4: some NVIDIA cards cannot run the game with Vulkan at all (a player's card, two days of it); OpenGL works there
+                    new GameSettings(native.GraphicsIni).Set("renderer", "opengl");
+                    SetStatus("Your graphics card stopped with Vulkan, so the game now uses OpenGL. Press Visit Island again. (Settings > Graphics > Renderer switches back.)");
+                }
             }
         }
         catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or IOException or UnauthorizedAccessException)

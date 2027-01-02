@@ -109,8 +109,16 @@ public static class ModFileInstall
     {
         var into = Path.Combine(project.ProjectRoot, "mod-kit");
         var (code, output) = new MiiManager(project).RunFor(15 * 60 * 1000, "compile", path, "--into", into);
-        if (code != 0) throw new InvalidOperationException(output.Split('\n').LastOrDefault(l => l.Trim().Length > 0)?.Trim() ?? "The mod could not be built.");
+        if (code != 0) throw new InvalidOperationException(Why(output));
         return output;
+    }
+
+    /// <summary>The reason in ltdkit's last line; a step it does not know means the mod was made with a newer LTDSDK.</summary>
+    public static string Why(string output)
+    {
+        var last = output.Split('\n').LastOrDefault(l => l.Trim().Length > 0)?.Trim();
+        return last is null ? "The mod could not be built."
+            : last.Contains("\"do\" is one of") ? "This mod was made with a newer LTDSDK than the one you have. Update LTDLauncher and try again." : last;
     }
 
     private const string ProgId = "LTDLauncher.ltdlmod";

@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace LTDLauncher;
 
-public sealed record LaunchProfile(string? Executable = null, string? ModsFolder = null, string? SelectedBuild = null, bool AmdFixes = false);
+public sealed record LaunchProfile(string? Executable = null, string? ModsFolder = null, string? SelectedBuild = null, bool AmdFixes = false);      // (AmdFixes: read by nothing since v0.3.4, kept so that older launchers read the same file)
 public sealed record ModCard(string Name, string Contents);
 
 public static class LauncherCore

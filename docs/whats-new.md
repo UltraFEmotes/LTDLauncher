@@ -1,5 +1,24 @@
 # What's new
 
+## LTDLauncher 0.3.4
+
+**New**
+
+* **The marketplace is open.** Find mods under **Mods > Marketplace** and install them with one click. Made one yourself? Upload it there. See [Marketplace](launcher/marketplace.md).
+* **If an NVIDIA card cannot run the game with Vulkan,** the launcher now switches to OpenGL by itself.
+
+**Changed**
+
+* **The renderer fixes are always on.** There is no switch for them any more. They step aside when you choose OpenGL.
+
+**Update:** close the launcher. Unpack the download over your LTDLauncher folder. Your game, islands and mods stay, and nothing has to be built again. On Linux, run `linux/install.sh` again, and on macOS `mac/install.sh`, with the same files as before.
+
+## LTDSDK 0.4.2
+
+* **Own moves:** `move build` gives your animations a name that AI trees can play, and can take animations out of the game's scenes.
+* **AI trees:** the `.json` files can add branches to a tree and choose where it starts.
+* **Faster:** mods with new animations build several times faster.
+
 ## LTDSDK 0.4.1
 
 **New**

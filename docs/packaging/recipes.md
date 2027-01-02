@@ -27,6 +27,8 @@ Goods and quirks: `{"do": "goods clone", "source": "Guitar", "as": "CatGuitar", 
 
 Dreams: `{"do": "dream build", "dir": "dreams"}`, after the steps that make their prizes.
 
+Moves: `{"do": "move build", "dir": "moves"}`, after the `model build` that adds their animations.
+
 A menu page that your code fills: `{"do": "page add", "page": "WeatherPage"}`.
 
 Newer steps and options: `{"do": "place play", "key": "FacilityMyShop"}`, `"shop"` and `"code"` for `place clone`, `"resize": true` and `"format": "ASTC_4x4"` for `tex build`, and `"lang": "all"` for `text build`, which puts your text into all 13 languages.

@@ -21,7 +21,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from ltdformats import ainbtree, talktree, bflyt, bfont, bfres, gltf, rig, walls, zs, sarc, msbt, msbp, byml, bymljson, restbl, bntx, texenc, ltdtex, bwav, opus, bars, ainb, gamedata, miifile, miilook, modsettings  # noqa: E402
+from ltdformats import ainbtree, talktree, bflyt, bfont, bfres, gltf, rig, walls, zs, sarc, msbt, msbp, byml, bymljson, restbl, bntx, texenc, ltdtex, bwav, opus, bars, ainb, gamedata, miifile, miilook, modsettings, moves  # noqa: E402
 import ltdkit  # noqa: E402
 
 PASSED = 0
@@ -592,6 +592,40 @@ def trees(romfs, tmp):
         check(False, "ai build refuses a tree that is there already")
     except SystemExit as e:
         check("already" in str(e.code), "ai build refuses a tree that is there already")
+    # a tree of the game with one more branch, and another first node
+    up = AinbDoc.parse(read("BePickedUpRoot"))
+    here = [struct.unpack_from("<iI3i", r.ljust(20, b"\0")) for _, r in up.plugs(1, "child")]
+    more = {"tree": "BePickedUpRoot", "from": "BePickedUpRoot", "uses": {"lost": "FailsafeGoHomeRoot"}, "edit": [
+        {"do": "copy", "node": 3, "as": "wave", "links": False}, {"do": "input", "node": "wave", "name": "ASName", "value": "TestMove_Wave"},
+        {"do": "copy", "node": 4, "as": "group", "links": False}, {"do": "branch", "node": "group", "to": "wave", "like": {"node": 4, "n": 0}},
+        {"do": "branch", "node": 1, "to": "group", "like": {"node": 1, "n": 0}, "when": 77}, {"do": "start", "node": "group"}]}
+    d = AinbDoc.parse(treeedit.build(more, read))
+    last = d.plugs(1, "child")[-1][1]
+    check(len(d.plugs(1, "child")) == len(here) + 1 and struct.unpack_from("<i", last, 0)[0] == len(up.nodes) + 1 and struct.unpack_from("<i", last, 12)[0] == 77
+          and [struct.unpack_from("<i", r, 0)[0] for _, r in d.plugs(len(up.nodes) + 1, "child")] == [len(up.nodes)], "ai build adds branches, with the number a selector chooses them by")
+    check(struct.unpack_from("<H", d.commands[0], 20)[0] == len(up.nodes) + 1, "and lets a tree start at another node")
+    edit = lambda *e: dict(more, edit=list(e))
+    wrong = [edit({"do": "branch", "node": 1, "to": 4, "like": {"node": 1, "n": 99}}), edit({"do": "branch", "node": 1, "to": 4, "like": {"node": 9999}}), edit({"do": "branch", "node": 1, "to": 4, "like": {"of": "nobody", "node": 1}}),
+             edit({"do": "branch", "node": 1, "to": 9999, "like": {"node": 1}}), edit({"do": "branch", "node": 1, "to": 4, "like": 3}), edit({"do": "start", "node": 1, "command": 9}), edit({"do": "start", "node": "nobody"})]
+    check(all(refused(treeedit.build, w, read) for w in wrong), "ai build refuses branches that make no sense")
+    # moves: an animation out of one of the game's scenes, and two names for the trees
+    mvs = tmp / "mvs"
+    (mvs / "moves").mkdir(parents=True)
+    (mvs / "mod.json").write_text(json.dumps({"id": "TestMoves", "name": "Test moves", "version": "1.0.0", "gameVersion": "1.0.0", "kind": "romfs", "entryPoint": "romfs"}), encoding="utf-8")
+    (mvs / "moves/a.json").write_text(json.dumps({"take": {"AnimationDemoDM104071": ["SwimBreaststrokeLpH0*"]}, "moves": {"TestMove_Swim": "SwimBreaststrokeLpH0W0", "TestMove_Lie": "LieBehindHead"}}), encoding="utf-8")
+    ltdkit.main(["--romfs", romfs, "pack", str(mvs), "--out", str(tmp / "mvs.ltdlmod")])
+    ltdkit.main(["--romfs", romfs, "compile", str(tmp / "mvs.ltdlmod"), "--into", str(tmp / "mvsout")])
+    got, old = (tmp / "mvsout/TestMoves/romfs" / moves.LIST).read_bytes(), (Path(romfs) / moves.LIST).read_bytes()
+    check(sorted(set(moves.names(got)) - set(moves.names(old))) == ["TestMove_Lie", "TestMove_Swim"] and moves.names(got) == sorted(moves.names(got)) and moves.count(got) == moves.count(old) + 2, "move build adds moves to the game's list, in its order")
+    film, scene, before = (rig.Rig(zs.read(Path(x) / "Model" / (f + ".bfres.zs"))) for x, f in ((tmp / "mvsout/TestMoves/romfs", "AnimationProduct"), (romfs, "AnimationDemoDM104071"), (romfs, "AnimationProduct")))
+    near = lambda p, q: p[2] == q[2] and set(p[1]) == set(q[1]) and all(a is b or abs(a - b) < 1e-5 for a, b in zip(p[0], q[0])) and all(len(p[1][k]) == len(q[1][k]) and all(abs(a - b) < 2e-3 for u, v in zip(p[1][k], q[1][k]) for a, b in zip(u, v)) for k in p[1])
+    a, b = film.tracks("SwimBreaststrokeLpH0W0"), scene.tracks("SwimBreaststrokeLpH0W0")
+    check(set(film.animations()) - set(before.animations()) == {"SwimBreaststrokeLpH0W0", "SwimBreaststrokeLpH0W127"} and set(a) == set(b) and all(near(a[k], b[k]) for k in a), "and takes animations out of the player's own scenes")
+    table, stock = (restbl.Restbl.parse(zs.read(Path(x) / ltdkit.RESTBL_PATH)) for x in (tmp / "mvsout/TestMoves/romfs", romfs))
+    check(table.get(moves.LIST) >= stock.get(moves.LIST) + len(got) - len(old) + 0x4000, "with room in memory for the longer list")
+    check("0.4.2" in json.loads(zipfile.ZipFile(tmp / "mvs.ltdlmod").read("mod.json"))["description"], "a mod with moves says which LTDSDK it needs")
+    bad = [{"moves": {"a b": "x"}}, {"moves": {}}, {"moves": {"a": 3}}, {"take": {"../x": ["a"]}}, {"take": {"AnimationDemoDM104071": "a"}}, {"moves": {"a": "b"}, "more": 1}, []]
+    check(all(refused(moves.check, x) for x in bad) and refused(moves.add, old, {moves.names(old)[5]: "LieBehindHead"}, "x"), "move build refuses files that make no sense, and names the game has")
     icon = "Icon/Treasure_9VDryBattery.bntx.zs"
     ltdkit.main(["--romfs", romfs, "tex", "clone", icon, "--as", "Treasure_Test", "--mod", str(mod)])
     b = bntx.Bntx.parse(zs.read(mod / "romfs/Icon/Treasure_Test.bntx.zs"))
