@@ -139,7 +139,8 @@ int tolower(int c); int toupper(int c); int isalpha(int c); int isdigit(int c); 
 void qsort(void *p, size_t n, size_t size, int (*order)(const void *, const void *));
 void *bsearch(const void *key, const void *p, size_t n, size_t size, int (*order)(const void *, const void *));
 int rand(void); void srand(unsigned seed); int abs(int v);
-float sqrtf(float x); float sinf(float x); float cosf(float x); float floorf(float x); float fabsf(float x);
+float sqrtf(float x); float sinf(float x); float cosf(float x); float floorf(float x);
+#define fabsf __builtin_fabsf                        /* ucrtbase.dll has no function of that name */
 double sqrt(double x); double sin(double x); double cos(double x); double floor(double x); double fabs(double x);
 float powf(float x, float y); float expf(float x); float logf(float x); float log2f(float x); float log10f(float x);
 float fmodf(float x, float y); float tanf(float x); float asinf(float x); float acosf(float x); float atanf(float x); float atan2f(float y, float x);

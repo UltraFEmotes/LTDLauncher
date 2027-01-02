@@ -44,6 +44,9 @@ Clothing (added next to the game's own clothes, never in place of them):
     cloth clone "Cat cap" --as ClothHeadwearMine --mod MODDIR [--title TEXT] [--price N] [--colors N] [--give N]
                                                        a new piece with its own pictures, icons, name and price
                                                        (see-through parts of its picture are cut out of it)
+    cloth cutouts                                      which parts of the body clothes can hide, so that the body never pokes through
+    cloth cutout ClothTopsMine --hide chest,arm --mod MODDIR
+                                                       the same for a piece you already have (also: cloth clone ... --hide chest,arm)
     cloth sign DIR --as ClothHeadwearMine --mod MODDIR  a flat sign above the head, from one PNG
 
 What Miis eat, get and do (all of it added, never in place of the game's):
@@ -103,7 +106,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from ltdformats import dreams, pages, bflyt, bfres, gltf, rig, walls, zs, sarc, msbt, msbp, msbpcolor, byml, bymljson, restbl, bntx, bwav, opus, bars, bfont, gamedata, miifile, miilook, modsettings, ainb, ainbtree, treeedit, talktree  # noqa: E402
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 WINDOWS = os.name == "nt"
 PLUGIN = "plugin.dll" if WINDOWS else "plugin.so"      # the built file of a code mod; mod.json says plugin.dll on both
 LANGS = ["USen", "USes", "USfr", "EUen", "EUde", "EUes", "EUfr", "EUit", "EUnl", "JPja", "KRko", "CNzh", "TWzh"]
@@ -2835,6 +2838,123 @@ def row_order(r):
     return (0, k, b"") if isinstance(k, int) else (1, 0, k.encode())
 
 
+# Under its clothes a Mii's body (Model/BodyBaseDefault) has 12 parts, and every piece of clothing hides some of them, so that the
+# body does not poke through: ClothModelParam's BodyBaseCutline names one of the lists in the Miis' system file. The game's code
+# knows these 18 lists and ignores any other, so a new list would do nothing. Our names for them, by the game's number:
+CUTOUTS_FILE = "Parameter/MiiSystem/System.mii__SystemParam.bgyml"
+BODY_PARTS = ("shoulder", "chest", "arm", "elbow", "hand", "waist", "hip", "thigh", "knee", "leg", "foot", "sole")
+CUTOUT_NAMES = {2895499086: "none", 7773049: "puff-sleeves", 3312601720: "sleeves", 3671851183: "vest", 889516920: "jacket", 3296514992: "shorts",
+                213267116: "wide-trousers", 1044857014: "long-skirt", 4028861998: "dress", 877064112: "puff-dress", 4005144861: "sleeved-dress",
+                710665026: "long-dress", 381437363: "sleeved-long-dress", 3342633258: "kimono", 1032020994: "shoes", 1655958036: "boots",
+                753424487: "all-but-hands", 1517876668: "everything"}
+
+
+def cutouts(romfs):
+    """{name: (the game's number, the parts of the body it hides)}, as the game's own file says."""
+    parts = {murmur3_32(("Body" + p.capitalize()).encode()): p for p in BODY_PARTS}
+    game = byml.Document.parse((Path(romfs) / CUTOUTS_FILE).read_bytes()).root["BodyBaseCutline"]
+    return {CUTOUT_NAMES.get(h, "0x%08x" % h): (h, tuple(sorted((parts[m] for m in row["Mesh"]), key=BODY_PARTS.index))) for h, row in
+            sorted(game.items(), key=lambda x: (len(x[1]["Mesh"]), x[0]))}
+
+
+def cloth_row(romfs, mod, wanted):
+    """A piece of clothing of the mod or the game by its key or English name; None if there is none."""
+    rows = {r["__RowId"]: r for r in table_now(romfs, mod, "RSDB/Cloth.Product.100.rstbl.byml.zs").root}
+    return rows.get(wanted) or next((rows[k] for k, n in cloth_names(romfs).items() if k in rows and n.lower() == wanted.strip().lower()), None)
+
+
+def cloth_model(romfs, mod, row):
+    return next(r for r in table_now(romfs, mod, "RSDB/ClothModelParam.Product.100.rstbl.byml.zs").root if r["__RowId"] == row["ModelHash"])
+
+
+def cutout_of(romfs, mod, wanted):
+    """(the game's number, name, hidden parts) for a cutout's name, a list of parts (chest,arm), or a piece of clothing that has the right one."""
+    known = cutouts(romfs)
+    said = lambda parts: ", ".join(parts) or "nothing"
+    word = wanted.strip().lower()
+    if word in known:
+        return known[word][0], word, known[word][1]
+    parts = [p.strip() for p in word.split(",") if p.strip()]
+    parts = [p if p in BODY_PARTS else {"feet": "foot", "calves": "leg", "calf": "leg", "hips": "hip"}.get(p, p[:-1]) for p in parts]
+    if parts and all(p in BODY_PARTS for p in parts):
+        want = set(parts)
+        for name, (h, has) in known.items():
+            if set(has) == want:
+                return h, name, has
+        less = max((x for x in known.items() if set(x[1][1]) < want), key=lambda x: len(x[1][1]))
+        more = min((x for x in known.items() if set(x[1][1]) > want), key=lambda x: len(x[1][1]))
+        raise SystemExit("The game has no cutout that hides exactly %s. The closest ones:\n  --hide %s   hides %s\n  --hide %s   hides %s\nltdkit cloth cutouts shows all of them."
+                         % (said(sorted(want, key=BODY_PARTS.index)), less[0], said(less[1][1]), more[0], said(more[1][1])))
+    row = cloth_row(romfs, mod, wanted)
+    if row is None:
+        raise SystemExit("--hide %s: that is no cutout (ltdkit cloth cutouts), no list of parts (%s) and no clothing (ltdkit cloth list)." % (wanted, ",".join(BODY_PARTS)))
+    h = cloth_model(romfs, mod, row)["BodyBaseCutline"]
+    return next((int(h), name, has) for name, (x, has) in known.items() if x == h)
+
+
+def cmd_cloth_cutouts(a):
+    romfs = find_romfs(a.romfs)
+    names = cloth_names(romfs)
+    models = {r["__RowId"]: r["BodyBaseCutline"] for r in load_rsdb(romfs, "ClothModelParam").root}
+    users = {}
+    for r in load_rsdb(romfs, "Cloth").root:
+        if r["Usage"] == "Cloth" and names.get(r["__RowId"]):
+            users.setdefault(models[r["ModelHash"]], []).append(names[r["__RowId"]])
+    print("%-19s %7s  %-62s %s" % ("cutout", "clothes", "hides", "for example"))
+    for name, (h, parts) in cutouts(romfs).items():
+        own = users.get(h, [])
+        print("%-19s %7d  %-62s %s" % (name, len(own), ", ".join(parts) or "nothing", ", ".join(own[:2])))
+    print("Use one: ltdkit cloth clone ... --hide <cutout>, or for a piece you have: ltdkit cloth cutout <key> --hide <cutout> --mod <folder>")
+    print("--hide also takes the parts (chest,arm) or a piece of clothing that has the right one.")
+    return 0
+
+
+def cmd_cloth_cutout(a):
+    romfs = find_romfs(a.romfs)
+    row = cloth_row(romfs, a.mod, a.key)
+    if row is None:
+        raise SystemExit("No clothing %r in the game or in %s. ltdkit cloth list shows the game's." % (a.key, a.mod))
+    h, name, parts = cutout_of(romfs, a.mod, a.hide)
+    rel = "RSDB/ClothModelParam.Product.100.rstbl.byml.zs"
+    old = table_now(romfs, a.mod, rel)
+    model = cloth_model(romfs, a.mod, row)
+    if model["BodyBaseCutline"] == h:
+        print("%s has the cutout %s already: it hides %s." % (row["__RowId"], name, ", ".join(parts) or "nothing"))
+        return 0
+    doc = byml.Document([dict(r, BodyBaseCutline=type(r["BodyBaseCutline"])(h)) if r is model else r for r in old.root], old.version, old.big_endian, old.share)
+    doc.source = getattr(old, "source", None)
+    path = write_mod_file(a.mod, rel, doc.build())
+    PARSED[path] = ((path.stat().st_mtime_ns, path.stat().st_size), doc)
+    finish_mod(a.mod, romfs, a, [rel], "the commands you ran")
+    print("%s: cutout %s, hides %s." % (row["__RowId"], name, ", ".join(parts) or "nothing"))
+    return 0
+
+
+def pack_cutouts(romfs, mod, steps):
+    """The recipe with its cutouts as changes of table rows, which every LTDSDK since 0.2.0 can build; and the files with them."""
+    out, files = [], {}
+    for s in steps:
+        if s["do"] not in ("cloth clone", "cloth cutout") or not s.get("hide"):
+            out.append(s)
+            continue
+        if s["do"] == "cloth clone":
+            out.append({k: v for k, v in s.items() if k != "hide"})
+            key, model = s["as"], murmur3_32((CLOTH_ROWS["ModelHash"][1] % s["as"]).encode())
+        else:
+            row = cloth_row(romfs, mod, s["key"])
+            own = next((x for x in steps if x["do"] in ("cloth clone", "cloth sign") and x.get("as") == s["key"]), None)
+            if row is None and own is None:
+                raise SystemExit("cloth cutout: no clothing %r in the game or in this mod." % s["key"])
+            key, model = s["key"] if own else row["__RowId"], murmur3_32((CLOTH_ROWS["ModelHash"][1] % s["key"]).encode()) if own else int(row["ModelHash"])
+        folder = "cutouts/" + key
+        files[folder + "/ClothModelParam" + ROWS_SUFFIX] = (bymljson.dumps({"table": "RSDB/ClothModelParam.Product.100.rstbl.byml.zs",
+            "change": byml.HashDict({model: {"BodyBaseCutline": byml.U32(cutout_of(romfs, mod, s["hide"])[0])}}, 32)}) + "\n").encode("utf-8")
+        step = {"do": "data build", "dir": folder}
+        if step not in out:
+            out.append(step)
+    return out, files
+
+
 def cmd_cloth_clone(a):
     romfs = Path(find_romfs(a.romfs))
     new = a.new_key
@@ -2867,6 +2987,7 @@ def cmd_cloth_clone(a):
             raise SystemExit("All %d free clothing slots are used by this mod." % (CLOTH_SLOTS - first))
 
     model = next(r for r in table_look(rsdb_path(romfs, "ClothModelParam")).root if r["__RowId"] == row["ModelHash"])
+    hide = cutout_of(romfs, a.mod, a.hide) if a.hide else None
     colours = len(model["ColorVariation"])
     if a.colors is not None:
         if not 1 <= a.colors <= colours:
@@ -2918,6 +3039,8 @@ def cmd_cloth_clone(a):
         copy = dict(base, __RowId=type(base["__RowId"])(added[field]))
         if name == "ClothModelParam":
             copy["ModelUnit"], copy["ColorVariation"] = unit, base["ColorVariation"][:colours]
+            if hide:
+                copy["BodyBaseCutline"] = type(base["BodyBaseCutline"])(hide[0])
         written.append(add_rows(romfs, a.mod, name, [copy]))
     written.append(add_rows(romfs, a.mod, "Cloth", [added]))
     price = next((r for r in table_look(rsdb_path(romfs, "Price")).root if r["__RowId"] == CLOTH_PRICE % row["PriceKey"]), None)
@@ -2953,6 +3076,8 @@ def cmd_cloth_clone(a):
 
     print("%s -> %s: slot %d, %d colour(s), %s, %d picture file(s)." % (src, new, index, colours, "the shared model %s" % unit["ModelResName"] if shared and unit["ModelResName"]
           else "no model (it is painted on the body)" if shared else "a model of its own (%s)" % look, pictures))
+    if hide:
+        print("Cutout %s: under it the Mii's body hides %s." % (hide[1], ", ".join(hide[2]) or "nothing"))
     if not renamed_icons:
         print("Note: the icons' textures keep their names: they are not called %s_NN." % src)
     print("Paint it:   ltdkit tex export \"Tex/%s_*\" --mod %s --out <folder>, edit the PNGs (same size), then ltdkit tex build <folder> --mod %s" % (look, a.mod, a.mod))
@@ -4829,6 +4954,7 @@ RECIPE_STEPS = {                                  # do -> (ltdkit words, positio
     "place play": (["place", "play"], "key", None),
     "place walls": (["place", "walls"], "key", None),
     "cloth clone": (["cloth", "clone"], "source", None),
+    "cloth cutout": (["cloth", "cutout"], "key", None),
     "part clone": (["part", "clone"], "source", None),
     "food clone": (["food", "clone"], "source", None),
     "goods clone": (["goods", "clone"], "source", None),
@@ -5185,8 +5311,10 @@ def pack_mod(a, base):
     if not MOD_ID.fullmatch(m["id"]):
         raise SystemExit("mod.json \"id\": letters, digits, _ . - (up to 64).")
     recipe = read_recipe(src)
-    files = {}                                    # package path -> bytes
-    report = []
+    made = [step_id(s) for s in recipe["steps"]]
+    recipe["steps"], files = pack_cutouts(romfs, src, recipe["steps"])      # files: package path -> bytes
+    hidden = set(files)
+    report = ["cutouts: %d" % len(files)] if files else []
     for step in recipe["steps"]:
         do, d = step["do"], step.get("dir")
         if do == "code build":
@@ -5200,6 +5328,8 @@ def pack_mod(a, base):
             report.append("code: %d source file(s)%s" % (len(srcs), " + plugin.dll" if "plugin.dll" in files else ""))
             continue
         if d is None:
+            continue
+        if do == "data build" and any(k.startswith(d + "/") for k in hidden):
             continue
         folder = src / d
         if not folder.is_dir():
@@ -5273,7 +5403,7 @@ def pack_mod(a, base):
             report.append("files: %d of the mod's own" % n)
     used = {str(s.get("dir", "")).replace("\\", "/").split("/")[0] for s in recipe["steps"]} | {"code" for s in recipe["steps"] if s["do"] == "code build"}
     left = [x for x in sorted({s["dir"].split("/")[0] for s in default_recipe(src)["steps"] if "dir" in s} | ({"code"} if (src / "code" / "src").is_dir() else set())) if x not in used]
-    has = {step_id(s) for s in recipe["steps"]}
+    has = set(made)
     left += ["%s %s" % step_id(s)[:2] for s in steps_made(src) if step_id(s) not in has]
     if left:
         report.append("NOT in the package, because recipe.json has no step for it: " + ", ".join(left))
@@ -5989,9 +6119,15 @@ def main(argv=None):
     clc.add_argument("--lang", choices=LANGS, help="write the name for this language only (default: all of them)")
     clc.add_argument("--price", type=int, help="its price, as in ltdkit cloth list"); clc.add_argument("--colors", type=int, help="keep only the first N colours")
     clc.add_argument("--give", type=int, default=3, help="how many of each colour the island gets at the first visit (default 3)")
+    clc.add_argument("--hide", metavar="CUTOUT", help="the parts of the body it hides, so that none pokes through: a name from ltdkit cloth cutouts, parts (chest,arm), or clothing that has the right one (default: as the original)")
     clc.add_argument("--index", type=int, help="its slot in the save (default: chosen from the key)")
     clc.add_argument("--id"); clc.add_argument("--name"); clc.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"])
     clc.set_defaults(fn=cmd_cloth_clone)
+    clh = cl.add_parser("cutouts", help="which parts of the body clothes can hide, and which clothes do"); clh.set_defaults(fn=cmd_cloth_cutouts)
+    clt = cl.add_parser("cutout", help="the parts of the body that a piece of clothing hides")
+    clt.add_argument("key", help="the piece: one of this mod's, or one of the game's (then it changes that one)")
+    clt.add_argument("--hide", required=True, metavar="CUTOUT", help="a name from ltdkit cloth cutouts, parts (chest,arm), or clothing that has the right one"); clt.add_argument("--mod", required=True)
+    clt.add_argument("--id"); clt.add_argument("--name"); clt.add_argument("--game-version", default="1.0.0", choices=["1.0.0", "1.0.4"]); clt.set_defaults(fn=cmd_cloth_cutout)
     clu = cl.add_parser("unlock", help="put mods' clothes in an island's wardrobe (LTDLauncher does this before a visit)")
     clu.add_argument("--mod", action="append", required=True, help="a mod folder with clothes in its mod.json (repeatable)")
     clu.add_argument("--profile", required=True, help="the profile folder (holding save\\Player.sav)"); clu.set_defaults(fn=cmd_cloth_unlock)

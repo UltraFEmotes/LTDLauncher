@@ -32,6 +32,26 @@ This works for nearly all clothes. `tex build` tells you when a piece cannot hav
 Clothes that players paint in the game's Palette House cannot have see-through parts. The game fills those spots with plain fabric.
 {% endhint %}
 
+## When the body pokes through
+
+Under its clothes, a Mii's body has 12 parts: shoulder, chest, arm, elbow, hand, waist, hip, thigh, knee, leg, foot and sole. Each piece of clothing can hide some of them. This is called its cutout. A copy has the cutout of the original. If the body pokes through your own model, choose another one:
+
+```powershell
+ltdkit cloth cutouts
+ltdkit cloth clone "flames tee" --as ClothTopsMine --hide jacket --mod .\mod-kit\MyClothes
+ltdkit cloth cutout ClothTopsMine --hide chest,arm --mod .\mod-kit\MyClothes
+```
+
+* `cloth cutouts` shows all 18 cutouts, what they hide and which clothes use them.
+* `--hide` takes a cutout (`jacket`), a list of parts (`chest,arm`) or a piece of clothing that has the right one (`"semi-formal kimono"`).
+* The second command sets it while copying, the third one for a piece you already have. In Python it is `hide="chest,arm"`.
+
+Only hide what your model covers. Hidden parts are gone, so a short sleeve with the `jacket` cutout leaves a gap at the elbow.
+
+{% hint style="info" %}
+The game only knows its own 18 cutouts. If no cutout hides exactly the parts you list, `ltdkit` shows you the closest ones.
+{% endhint %}
+
 ## A flat sign above the head
 
 ```powershell

@@ -671,6 +671,32 @@ def clothes(romfs, tmp):
             check(False, "cloth refuses " + what)
         except SystemExit as e:
             check(isinstance(e.code, str), "cloth refuses " + what)
+    hidden = ltdkit.cutouts(romfs)
+    number = lambda root, key: next(r for r in rows("ClothModelParam", root) if r["__RowId"] == next(c for c in rows("Cloth", root) if c["__RowId"] == key)["ModelHash"])["BodyBaseCutline"]
+    check(len(hidden) == 18 and set(hidden) == set(ltdkit.CUTOUT_NAMES.values()) and hidden["none"][1] == () and len(hidden["everything"][1]) == 12 and hidden["sleeves"][1] == ("chest", "arm")
+          and len({x for _, x in hidden.values()}) == 18, "the game's 18 cutouts, each with its name and the parts it hides")
+    cut = tmp / "cut"
+    run("clone", "ClothTopsYshirtLongCollege", "--as", "ClothTestCut", "--hide", "waist,chest,arms,elbow", "--mod", cut, "--id", "CutTest", "--lang", "USen")
+    first = number(cut / "romfs", "ClothTestCut")
+    run("cutout", "ClothTestCut", "--hide", "semi-formal kimono", "--mod", cut)
+    run("cutout", "ClothTopsTshirtHalfSimple", "--hide", "none", "--mod", cut)
+    stock, now = rows("ClothModelParam", romfs), rows("ClothModelParam", cut / "romfs")
+    check(first == hidden["jacket"][0] and number(cut / "romfs", "ClothTestCut") == hidden["kimono"][0] and number(cut / "romfs", "ClothTopsTshirtHalfSimple") == hidden["none"][0]
+          and len([r for r in now if r not in stock]) == 2 and number(out, "ClothTestShirt") == number(romfs, "ClothTopsYshirtLongCollege"),
+          "--hide takes parts, a cutout's name or other clothes, and changes only that piece; without it a copy keeps the original's")
+    for wanted, hint in (("hand,chest", "--hide puff-sleeves"), ("wings", "no list of parts")):
+        try:
+            run("cutout", "ClothTestCut", "--hide", wanted, "--mod", cut)
+            check(False, "a cutout the game does not have: " + wanted)
+        except SystemExit as e:
+            check(hint in str(e.code), "a cutout the game does not have is refused, with the closest ones: " + wanted)
+    ltdkit.main(["--romfs", romfs, "pack", str(cut), "--out", str(tmp / "cut.ltdlmod")])
+    with zipfile.ZipFile(tmp / "cut.ltdlmod") as z:
+        steps = json.loads(z.read("recipe.json"))["steps"]
+        check([s["do"] for s in steps] == ["cloth clone", "data build", "data build"] and "hide" not in steps[0] and "LTDSDK" not in json.loads(z.read("mod.json")).get("description", ""),
+              "packed, a cutout is a change of one table row, so older launchers can build it, too")
+    ltdkit.main(["--romfs", romfs, "compile", str(tmp / "cut.ltdlmod"), "--into", str(tmp / "cuti")])
+    check(rows("ClothModelParam", tmp / "cuti/CutTest/romfs") == now, "and the player's PC makes the same table")
     tex = tmp / "cm" / "tex"
     ltdkit.main(["--romfs", romfs, "tex", "export", "Tex/%s_Body_Alb*" % look, "--mod", str(mod), "--out", str(tex)])
     check(len(list(tex.rglob("*.png"))) == 2 and not ltdkit.pack_tex(romfs, mod, tex), "pack leaves out copied pictures nobody painted (they are the game's)")
@@ -1461,6 +1487,18 @@ def rigs(romfs, tmp):
     run("model", "build", out, "--mod", mod)
     c = rig.Rig(raw("AnimationProduct", mod / "romfs"))
     check(set(c.animations()) - set(a.animations()) == {"WalkMine"} and c.animations()["WalkMine"][1] == a.animations()["Walk"][1], "a file with a new name adds an animation")
+
+    def still(doc, body):                                      # a bone without a movement, as Blender leaves it out
+        node = next(k for k, x in enumerate(doc["nodes"]) if x["name"] == "Waist")
+        moves = doc["animations"][0]
+        moves["channels"] = [c for c in moves["channels"] if c["target"]["node"] != node]
+    mine = walk.with_name("WalkMine.glb")
+    mine.with_name("WalkStill.glb").write_bytes(edited(mine.read_bytes(), still))
+    run("model", "build", out, "--mod", mod)
+    full = rig.Rig(raw("AnimationProduct", mod / "romfs"))
+    check(set(full.tracks("WalkStill")) == set(x) and not full.tracks("WalkStill")["Waist"][1], "a new animation names every bone, also the ones that keep still (or they stay as the animation before left them)")
+    check(run("model", "build", out, "--mod", mod) == 1, "and building it again changes nothing")
+    mine.with_name("WalkStill.glb").unlink()
 
     def more(doc, body):
         doc["nodes"].append({"name": "Tail"})

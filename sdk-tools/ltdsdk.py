@@ -262,8 +262,9 @@ class Mod:
     def food(self, source, key, title=None, price=None, about=None, taste=None, kind=None, plural=None, paint=None):
         return self.step("food clone", source, key, paint, title=title, price=price, about=about, taste=taste, kind=kind, plural=plural)
 
-    def clothing(self, source, key, title=None, price=None, colors=None, give=None, paint=None):
-        return self.step("cloth clone", source, key, paint, title=title, price=price, colors=colors, give=give)
+    def clothing(self, source, key, title=None, price=None, colors=None, give=None, hide=None, paint=None):
+        """hide: the parts of the body under it that are not drawn, e.g. "chest,arm" (ltdkit cloth cutouts shows all)."""
+        return self.step("cloth clone", source, key, paint, title=title, price=price, colors=colors, give=give, hide=hide)
 
     def goods(self, source, key, title=None, about=None, say=None, paint=None, **more):
         return self.step("goods clone", source, key, paint, title=title, about=about, say=say, **more)

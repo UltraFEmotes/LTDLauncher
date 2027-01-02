@@ -9,7 +9,7 @@
 | `tex find / info / export / build` | [Textures](../guides/textures.md) |
 | `sound list / export / build / pack` | [Sounds](../guides/sounds.md) |
 | `place list / clone / look / play / walls / unlock` | [Places and objects](../guides/places.md) |
-| `cloth list / clone / sign / unlock` | [Clothing](../guides/clothing.md) |
+| `cloth list / clone / cutouts / cutout / sign / unlock` | [Clothing](../guides/clothing.md) |
 | `part list / clone` | [Mii parts](../guides/mii-parts.md) |
 | `model list / export / build` | [3D models](../guides/models.md) |
 | `layout show / clone` | [Menus](../guides/menus.md) |

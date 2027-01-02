@@ -564,6 +564,18 @@ class Changes:
                 here = {self.bones[b][0] for b in rows}
                 for bone in set(was) - here:
                     tracks[bone] = (was[bone][0], {k: rig.fit([rig.value(c, f) for f in range(frames + 1)], close[k]) for k, c in was[bone][1].items()}, was[bone][2])
+            if name not in old:                                # a new one names every bone, as the game's own do: one that is
+                like = film.tracks(next(iter(old))) if old else {}         # left out keeps the turn of the animation before it
+                rest = {bone: still for bone, _, still in (b[:3] for b in self.bones)}
+                for bone in like or rest:
+                    if bone in tracks:
+                        continue
+                    if bone in rest:
+                        parts = like[bone][0] if like else (0,) * 9
+                        tracks[bone] = ([None if x is None else y for x, y in zip(parts, tidy(rest[bone]))], {}, alone.get(bone, 0))
+                    else:                              # (two that only say how much room a Mii takes)
+                        numbers, curves, flag = like[bone]
+                        tracks[bone] = ([rig.value(curves[k], 0) if k in curves else x for k, x in enumerate(numbers)], {}, flag)
             if differs:
                 self.animations[name] = (frames, old[name][2] if name in old else True, tracks, name not in old)
                 self.moved[name] = moved

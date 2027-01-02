@@ -1,5 +1,18 @@
 # What's new
 
+## LTDSDK 0.4.1
+
+**New**
+
+* **Cutouts for clothes.** Choose which parts of the body a piece of clothing hides, so the body no longer pokes through your own models. Use any of the game's 18 cutouts. See [Clothing](guides/clothing.md#when-the-body-pokes-through).
+
+**Fixed**
+
+* **New animations kept parts of an old pose.** An animation you made now sets every bone.
+* **Code mods that used `fabsf` did not load on Windows.**
+
+**For mod makers:** clothes with a cutout work for everybody with LTDLauncher 0.3.3. The two fixes only help on your own PC for now. Players get them with the next launcher, because it builds mods on their PC.
+
 ## LTDLauncher 0.3.3
 
 **New**

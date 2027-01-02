@@ -27,7 +27,6 @@ EXPORTS
     sinf
     cosf
     floorf
-    fabsf
     sqrt
     sin
     cos
